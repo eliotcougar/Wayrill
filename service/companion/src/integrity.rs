@@ -39,10 +39,18 @@ fn sha256(path: &Path) -> io::Result<String> {
 }
 
 pub(crate) fn verified(name: &str) -> io::Result<PathBuf> {
+    if name == "timezone/wayrill-timezone.exe" {
+        if let Some(root) = installed_root() {
+            return checked_path(&root, "Service/timezone/wayrill-timezone.exe");
+        }
+    }
     verified_from(&runtime()?, name)
 }
 
 pub(crate) fn desktop() -> io::Result<PathBuf> {
+    if let Some(root) = installed_root() {
+        return checked_path(&root, "wayrill.exe");
+    }
     let root = runtime()?.canonicalize()?;
     let manifest = load(&root)?;
     // The normal installation needs its sibling tools and service files.
@@ -61,6 +69,16 @@ pub(crate) fn desktop() -> io::Result<PathBuf> {
         }
     }
     verify_file(&root, &manifest, "wayrill.exe")
+}
+
+fn installed_root() -> Option<PathBuf> {
+    let program_files = crate::desktop::program_files()?.canonicalize().ok()?;
+    let host = checked_path(&program_files, "Wayrill/Service/wayrill-companion.exe").ok()?;
+    if std::env::current_exe().ok()?.canonicalize().ok()? == host {
+        Some(program_files.join("Wayrill"))
+    } else {
+        None
+    }
 }
 
 fn runtime() -> io::Result<PathBuf> {
@@ -84,12 +102,7 @@ fn load(root: &Path) -> io::Result<Manifest> {
     Ok(manifest)
 }
 
-fn verify_file(root: &Path, manifest: &Manifest, name: &str) -> io::Result<PathBuf> {
-    let expected = manifest
-        .files
-        .get(name)
-        .filter(|hash| hash.len() == 64 && hash.bytes().all(|byte| byte.is_ascii_hexdigit()))
-        .ok_or_else(|| invalid("Companion helper is not registered."))?;
+fn checked_path(root: &Path, name: &str) -> io::Result<PathBuf> {
     let path = root.join(name);
     for part in path.ancestors().take_while(|part| *part != root) {
         if std::fs::symlink_metadata(part)?.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
@@ -100,6 +113,19 @@ fn verify_file(root: &Path, manifest: &Manifest, name: &str) -> io::Result<PathB
     if !canonical.starts_with(root) {
         return Err(invalid("Companion helper escapes its runtime directory."));
     }
+    if !canonical.is_file() {
+        return Err(invalid("Companion helper is not a file."));
+    }
+    Ok(canonical)
+}
+
+fn verify_file(root: &Path, manifest: &Manifest, name: &str) -> io::Result<PathBuf> {
+    let expected = manifest
+        .files
+        .get(name)
+        .filter(|hash| hash.len() == 64 && hash.bytes().all(|byte| byte.is_ascii_hexdigit()))
+        .ok_or_else(|| invalid("Companion helper is not registered."))?;
+    let canonical = checked_path(root, name)?;
     if sha256(&canonical)?.eq_ignore_ascii_case(expected) {
         Ok(canonical)
     } else {

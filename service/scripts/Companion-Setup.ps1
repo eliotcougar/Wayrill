@@ -165,9 +165,42 @@ function Get-CompanionMachineIssues {
   'An administrator-installed '+$slot.family+' connection also exists. Disconnect manages this Windows user only.'
  }
 }
+function Test-CompanionInstalledHost([string]$HostPath) {
+ try{
+  $programFiles=[Environment]::GetFolderPath('ProgramFiles')
+  $app=Join-Path $programFiles 'Wayrill'
+  $service=Join-Path $app 'Service'
+  $installed=Join-Path $service 'wayrill-companion.exe'
+  if(-not(Test-CompanionLocalPath $HostPath) -or [IO.Path]::GetFullPath($HostPath) -ine $installed){return $false}
+  $trusted=@('S-1-5-18','S-1-5-32-544','S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464')
+  # Standard Program Files remains updateable by Setup. Refuse this shortcut
+  # when any ancestor or the executable grants another principal write access.
+  $writeMask=0x50000000 -bor [int]([Security.AccessControl.FileSystemRights]::Write -bor
+   [Security.AccessControl.FileSystemRights]::DeleteSubdirectoriesAndFiles -bor [Security.AccessControl.FileSystemRights]::Delete -bor
+   [Security.AccessControl.FileSystemRights]::ChangePermissions -bor [Security.AccessControl.FileSystemRights]::TakeOwnership)
+  $paths=@($programFiles,$app,$service,$installed,(Join-Path $app 'wayrill.exe'))
+  $timezone=Join-Path $service 'timezone'
+  if(Test-Path -LiteralPath $timezone){$paths+=@($timezone,(Join-Path $timezone 'wayrill-timezone.exe'))}
+  foreach($path in $paths){
+   Assert-CompanionNoReparsePath $path
+   $acl=Get-Acl -LiteralPath $path
+   if($acl.GetOwner([Security.Principal.SecurityIdentifier]).Value -notin $trusted){return $false}
+   foreach($rule in $acl.GetAccessRules($true,$true,[Security.Principal.SecurityIdentifier])){
+    if($rule.AccessControlType -eq [Security.AccessControl.AccessControlType]::Allow -and
+       -not($rule.PropagationFlags -band [Security.AccessControl.PropagationFlags]::InheritOnly) -and
+       ([int]$rule.FileSystemRights -band $writeMask) -and $rule.IdentityReference.Value -notin $trusted){return $false}
+   }
+  }
+  return $true
+ }catch{return $false}
+}
 function Test-CompanionRuntime([string]$HostPath) {
  try{
   Assert-CompanionDirectory
+  if(Test-CompanionInstalledHost $HostPath){
+   Assert-CompanionProtectedPath $script:CompanionRoot
+   return $true
+  }
   if(-not(Test-CompanionLocalPath $HostPath)){return $false}
   $runtime=Split-Path $HostPath -Parent
   if((Split-Path $runtime -Parent) -ine $script:CompanionRoot -or
@@ -242,7 +275,8 @@ function Find-CompanionBinary([string[]]$Paths){
  return $null
 }
 function Publish-CompanionBinaries {
- $programFiles=if($env:ProgramW6432){$env:ProgramW6432}else{$env:ProgramFiles}
+ if(Test-CompanionInstalledHost $script:CompanionHostSource){return $script:CompanionHostSource}
+ $programFiles=[Environment]::GetFolderPath('ProgramFiles')
  $hostDirectory=Split-Path $script:CompanionHostSource -Parent
  $sources=[ordered]@{'wayrill-companion.exe'=$script:CompanionHostSource}
  $timezoneSource=Find-CompanionBinary @((Join-Path $hostDirectory 'timezone/wayrill-timezone.exe'),$(if($programFiles){Join-Path $programFiles 'Wayrill/Service/timezone/wayrill-timezone.exe'}))

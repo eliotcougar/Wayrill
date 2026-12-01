@@ -84,10 +84,11 @@ powershell -NoProfile -ExecutionPolicy Bypass -File tools/Register-Companion.ps1
 Load the package's `extension` folder unpacked. Its ID is stable across paths.
 The script registers the same shared bridge as the app; `-ExtensionId` optionally
 connects an older/custom copy, and `-HostPath` selects the portable host to copy.
-Setup snapshots the host and any available timezone/editor executables into a
-protected LocalAppData runtime and records their hashes. It finishes preparing
-the runtime before switching browser registrations. Repair registration after
-updating the host. The current script can disconnect all old
+Setup keeps a protected installation under Program Files registered in place
+so installer upgrades take effect automatically. For a portable package, Setup
+prepares a protected LocalAppData runtime and records its executable hashes
+before switching browser registrations. Repair registration after updating a
+portable package. The current script can disconnect all old
 registrations without the former files:
 
 ```powershell
