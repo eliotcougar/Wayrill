@@ -83,8 +83,11 @@ powershell -NoProfile -ExecutionPolicy Bypass -File tools/Register-Companion.ps1
 
 Load the package's `extension` folder unpacked. Its ID is stable across paths.
 The script registers the same shared bridge as the app; `-ExtensionId` optionally
-connects an older/custom copy, and `-HostPath` selects a portable host. Repair
-registration after moving the host. The current script can disconnect all old
+connects an older/custom copy, and `-HostPath` selects the portable host to copy.
+Setup snapshots the host and any available timezone/editor executables into an
+owner-protected LocalAppData runtime and pins their hashes; the browser never
+launches executables from the extracted package. Repair registration after
+updating the host. The current script can disconnect all old
 registrations without the former files:
 
 ```powershell
@@ -92,7 +95,8 @@ powershell -NoProfile -ExecutionPolicy Bypass -File tools/Register-Companion.ps1
 ```
 
 The standalone bridge can open the rule editor in a normally installed Wayrill.
-For a portable app, keep the bridge beside `wayrill.exe` or in its `Service` folder.
+For a portable app, keep the bridge beside `wayrill.exe` or in its `Service` folder
+when registering; setup copies the editor into the protected runtime as well.
 
 Scripts support Windows PowerShell 5.1 and PowerShell 7. Start routing with the
 browser included in Local capture or pointed at a Wayrill Proxy inbound. Reload a

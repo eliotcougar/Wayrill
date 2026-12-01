@@ -14,17 +14,52 @@ $script:CompanionName='com.wayrill.companion'
 $script:CompanionFamilies=[ordered]@{chrome='Software\Google\Chrome';edge='Software\Microsoft\Edge';chromium='Software\Chromium';brave='Software\BraveSoftware\Brave-Browser';firefox='Software\Mozilla'}
 if(-not $PackageRoot){$PackageRoot=Split-Path $PSScriptRoot -Parent}
 $script:CompanionPackage=[IO.Path]::GetFullPath($PackageRoot)
-$script:CompanionHost=if($HostPath){[IO.Path]::GetFullPath($HostPath)}else{Join-Path $script:CompanionPackage 'wayrill-companion.exe'}
+$script:CompanionHostSource=if($HostPath){[IO.Path]::GetFullPath($HostPath)}else{Join-Path $script:CompanionPackage 'wayrill-companion.exe'}
 $script:CompanionExtension=Join-Path $script:CompanionPackage 'companion-extension'
 $script:CompanionFirefox=Join-Path $script:CompanionPackage 'companion-firefox.xpi'
 if(-not(Test-Path -LiteralPath $script:CompanionExtension)){$script:CompanionExtension=Join-Path $script:CompanionPackage 'extension'}
 $script:CompanionRoot=Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'Wayrill\Companion'
+$script:CompanionHost=Join-Path $script:CompanionRoot 'wayrill-companion.exe'
 function Test-CompanionId([string]$Id){return $Id -cmatch '^[a-p]{32}$'}
 function Test-CompanionLocalPath([string]$Path){return $Path -match '^[a-zA-Z]:[\\/]' -and $Path -notmatch '\x00'}
-function Assert-CompanionDirectory {
- foreach($path in @((Split-Path $script:CompanionRoot -Parent),$script:CompanionRoot)){
-  if((Test-Path -LiteralPath $path) -and ((Get-Item -LiteralPath $path -Force).Attributes -band [IO.FileAttributes]::ReparsePoint)){throw 'Companion setup directory is a reparse point. Existing files were preserved.'}
+function Assert-CompanionNoReparsePath([string]$Path) {
+ $full=[IO.Path]::GetFullPath($Path)
+ if(-not(Test-CompanionLocalPath $full)){throw 'Companion files must use a local drive path.'}
+ $root=[IO.Path]::GetPathRoot($full);$current=$root
+ if((Get-Item -LiteralPath $root -Force).Attributes -band [IO.FileAttributes]::ReparsePoint){throw 'A Companion path contains a reparse point. Existing files were preserved.'}
+ foreach($part in $full.Substring($root.Length).Split([char[]]'\/',[StringSplitOptions]::RemoveEmptyEntries)){
+  $current=Join-Path $current $part
+  if((Test-Path -LiteralPath $current) -and ((Get-Item -LiteralPath $current -Force).Attributes -band [IO.FileAttributes]::ReparsePoint)){
+   throw 'A Companion path contains a reparse point. Existing files were preserved.'
+  }
  }
+}
+function Assert-CompanionProtectedPath([string]$Path) {
+ $owner=[Security.Principal.WindowsIdentity]::GetCurrent().User
+ $acl=Get-Acl -LiteralPath $Path
+ if(([IO.Path]::GetFullPath($Path).TrimEnd('\') -ieq [IO.Path]::GetFullPath($script:CompanionRoot).TrimEnd('\')) -and -not $acl.AreAccessRulesProtected){throw 'The Companion runtime inherits permissions from another directory.'}
+ if($acl.GetOwner([Security.Principal.SecurityIdentifier]).Value -ne $owner.Value){throw 'The Companion runtime is not owned by this Windows user.'}
+ $allowed=@($owner.Value,'S-1-5-18')
+ foreach($rule in $acl.GetAccessRules($true,$true,[Security.Principal.SecurityIdentifier])){
+  if($rule.AccessControlType -eq [Security.AccessControl.AccessControlType]::Allow -and $rule.IdentityReference.Value -notin $allowed){
+   throw 'Another Windows principal can access the Companion runtime.'
+  }
+ }
+}
+function Protect-CompanionDirectory([string]$Path) {
+ Assert-CompanionNoReparsePath $Path
+ New-Item -ItemType Directory -Path $Path -Force|Out-Null
+ $owner=[Security.Principal.WindowsIdentity]::GetCurrent().User
+ $acl=[Security.AccessControl.DirectorySecurity]::new()
+ $acl.SetAccessRuleProtection($true,$false);$acl.SetOwner($owner)
+ foreach($principal in @($owner,[Security.Principal.SecurityIdentifier]::new('S-1-5-18'))){
+  $acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new($principal,[Security.AccessControl.FileSystemRights]::FullControl,([Security.AccessControl.InheritanceFlags]::ContainerInherit -bor [Security.AccessControl.InheritanceFlags]::ObjectInherit),[Security.AccessControl.PropagationFlags]::None,[Security.AccessControl.AccessControlType]::Allow))
+ }
+ Set-Acl -LiteralPath $Path -AclObject $acl
+ Assert-CompanionProtectedPath $Path
+}
+function Assert-CompanionDirectory {
+ Assert-CompanionNoReparsePath $script:CompanionRoot
 }
 function Read-CompanionSlot($Key) {
  $value=if($Key){$Key.GetValue('',$null,[Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)}else{$null}
@@ -125,6 +160,24 @@ function Get-CompanionMachineIssues {
   'An administrator-installed '+$slot.family+' connection also exists. Disconnect manages this Windows user only.'
  }
 }
+function Test-CompanionRuntime {
+ try{
+  Assert-CompanionDirectory
+  foreach($path in @($script:CompanionRoot,$script:CompanionHost,(Join-Path $script:CompanionRoot 'binaries.json'))){
+   if(-not(Test-Path -LiteralPath $path)){return $false}
+   Assert-CompanionNoReparsePath $path
+   Assert-CompanionProtectedPath $path
+  }
+  $integrity=Get-Content -LiteralPath (Join-Path $script:CompanionRoot 'binaries.json') -Raw -Encoding UTF8|ConvertFrom-Json
+  $expected=[string]$integrity.files.'wayrill-companion.exe'
+  if($integrity.version -ne 1 -or $expected -notmatch '^[a-f0-9]{64}$' -or (Get-FileHash -LiteralPath $script:CompanionHost -Algorithm SHA256).Hash -ine $expected){return $false}
+  if(Test-Path -LiteralPath $script:CompanionHostSource -PathType Leaf){
+   Assert-CompanionNoReparsePath $script:CompanionHostSource
+   if((Get-FileHash -LiteralPath $script:CompanionHostSource -Algorithm SHA256).Hash -ine $expected){return $false}
+  }
+  return $true
+ }catch{return $false}
+}
 function Get-CompanionState([string[]]$RecoveryIssues=@()) {
  $slots=@(Get-CompanionSlots);$origins=@();$issues=@(Get-CompanionMachineIssues|Sort-Object -Unique)+$RecoveryIssues
  $registered=$true;$owned=0
@@ -137,7 +190,8 @@ function Get-CompanionState([string[]]$RecoveryIssues=@()) {
   if(-not $manifest -or $manifest.path -ine $script:CompanionHost -or $manifest.name -ne $script:CompanionName -or $manifest.type -ne 'stdio' -or -not $authorized){$registered=$false}
  }
  $manifest=Read-CompanionManifest (Join-Path $script:CompanionExtension 'manifest.json')
- $available=(Test-Path -LiteralPath $script:CompanionHost -PathType Leaf) -and $manifest.name -eq 'Wayrill Companion' -and [bool]$manifest.key
+ $available=(Test-Path -LiteralPath $script:CompanionHostSource -PathType Leaf) -and $manifest.name -eq 'Wayrill Companion' -and [bool]$manifest.key
+ if($owned -gt 0 -and -not(Test-CompanionRuntime)){$registered=$false;$issues+='The registered Companion runtime is unprotected, differs from the current package, or failed its integrity check.'}
  return [ordered]@{extensionId=$script:CompanionId;version=if($manifest){$manifest.version}else{''};extensionPath=$script:CompanionExtension;firefoxPath=if(Test-Path -LiteralPath $script:CompanionFirefox -PathType Leaf){$script:CompanionFirefox}else{''};hostPath=$script:CompanionHost;available=[bool]$available;registered=[bool]$registered;partial=(-not $registered -and $owned -gt 0);origins=@($origins|Sort-Object -Unique);issues=$issues;browsers=@(foreach($id in @('edge','chrome','opera','brave','vivaldi','chromium','firefox')){[ordered]@{id=$id;name=@{edge='Microsoft Edge';chrome='Google Chrome';opera='Opera';brave='Brave';vivaldi='Vivaldi';chromium='Chromium';firefox='Mozilla Firefox'}[$id];installed=[bool](Find-CompanionBrowser $id)}})}
 }
 function Write-CompanionFile([string]$Path,[byte[]]$Bytes){
@@ -148,6 +202,89 @@ function Write-CompanionFile([string]$Path,[byte[]]$Bytes){
   try{$stream.Write($Bytes,0,$Bytes.Length);$stream.Flush($true)}finally{$stream.Dispose()}
   if(Test-Path -LiteralPath $Path){[IO.File]::Replace($temporary,$Path,$backup)}else{[IO.File]::Move($temporary,$Path)}
  }finally{foreach($file in @($temporary,$backup)){if(Test-Path -LiteralPath $file){Remove-Item -LiteralPath $file}}}
+}
+function Read-CompanionBinary([string]$Path){
+ Assert-CompanionNoReparsePath $Path
+ $file=Get-Item -LiteralPath $Path -Force -ErrorAction Stop
+ if($file.PSIsContainer -or $file.Length -le 0 -or $file.Length -gt 256MB -or ($file.Attributes -band [IO.FileAttributes]::ReparsePoint)){
+  throw 'A Companion executable is not a regular file of an expected size.'
+ }
+ $stream=[IO.FileStream]::new($file.FullName,[IO.FileMode]::Open,[IO.FileAccess]::Read,[IO.FileShare]::Read)
+ try{
+  $bytes=[byte[]]::new([int]$stream.Length);$offset=0
+  while($offset -lt $bytes.Length){$read=$stream.Read($bytes,$offset,$bytes.Length-$offset);if($read -le 0){throw 'A Companion executable changed while it was being read.'};$offset+=$read}
+ }finally{$stream.Dispose()}
+ $sha=[Security.Cryptography.SHA256]::Create()
+ try{$hash=([BitConverter]::ToString($sha.ComputeHash($bytes))).Replace('-','').ToLowerInvariant()}finally{$sha.Dispose()}
+ return [pscustomobject]@{bytes=$bytes;sha256=$hash}
+}
+function Write-CompanionBinary([string]$Path,[byte[]]$Bytes,[string]$Sha256){
+ Assert-CompanionNoReparsePath $Path
+ if((Test-Path -LiteralPath $Path) -and (Get-Item -LiteralPath $Path -Force).PSIsContainer){throw 'A Companion executable path is occupied by a directory.'}
+ if((Test-Path -LiteralPath $Path -PathType Leaf) -and (Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash -ieq $Sha256){Assert-CompanionProtectedPath $Path;return}
+ $temporary=$Path+'.'+[Guid]::NewGuid().ToString('N')+'.tmp'
+ $retired=$Path+'.'+[Guid]::NewGuid().ToString('N')+'.retired'
+ $moved=$false
+ try{
+  $stream=[IO.FileStream]::new($temporary,[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::None)
+  try{$stream.Write($Bytes,0,$Bytes.Length);$stream.Flush($true)}finally{$stream.Dispose()}
+  if((Get-FileHash -LiteralPath $temporary -Algorithm SHA256).Hash -ine $Sha256){throw 'Companion executable copy failed its integrity check.'}
+  if(Test-Path -LiteralPath $Path){Move-Item -LiteralPath $Path -Destination $retired;$moved=$true}
+  Move-Item -LiteralPath $temporary -Destination $Path
+  Assert-CompanionProtectedPath $Path
+ }catch{
+  if($moved -and -not(Test-Path -LiteralPath $Path) -and (Test-Path -LiteralPath $retired)){Move-Item -LiteralPath $retired -Destination $Path}
+  throw
+ }finally{
+  if(Test-Path -LiteralPath $temporary){Remove-Item -LiteralPath $temporary -Force}
+  if(Test-Path -LiteralPath $retired){try{Remove-Item -LiteralPath $retired -Force -ErrorAction Stop}catch{}}
+ }
+}
+function Find-CompanionBinary([string[]]$Paths){
+ foreach($path in $Paths|Where-Object {$_}|Select-Object -Unique){
+  if((Test-CompanionLocalPath $path) -and (Test-Path -LiteralPath $path -PathType Leaf)){
+   Assert-CompanionNoReparsePath $path
+   return [IO.Path]::GetFullPath($path)
+  }
+ }
+ return $null
+}
+function Publish-CompanionBinaries {
+ Protect-CompanionDirectory $script:CompanionRoot
+ $timezone=Join-Path $script:CompanionRoot 'timezone'
+ Protect-CompanionDirectory $timezone
+ $programFiles=if($env:ProgramW6432){$env:ProgramW6432}else{$env:ProgramFiles}
+ $hostDirectory=Split-Path $script:CompanionHostSource -Parent
+ $sources=[ordered]@{'wayrill-companion.exe'=$script:CompanionHostSource}
+ $timezoneSource=Find-CompanionBinary @((Join-Path $hostDirectory 'timezone/wayrill-timezone.exe'),$(if($programFiles){Join-Path $programFiles 'Wayrill/Service/timezone/wayrill-timezone.exe'}))
+ if($timezoneSource){
+  $assetSource=Join-Path (Split-Path $timezoneSource -Parent) 'asset.txt'
+  Assert-CompanionNoReparsePath $assetSource
+  $assetFile=Get-Item -LiteralPath $assetSource -Force -ErrorAction Stop
+  if($assetFile.PSIsContainer -or $assetFile.Length -gt 128 -or ($assetFile.Attributes -band [IO.FileAttributes]::ReparsePoint)){throw 'The timezone asset selection is invalid.'}
+  $assetName=([IO.File]::ReadAllText($assetFile.FullName)).Trim()
+  if($assetName -cnotmatch '^wayrill-timezone-[a-f0-9]{16}\.dll$'){throw 'The timezone asset selection is invalid.'}
+  $sources['timezone/wayrill-timezone.exe']=$timezoneSource
+  $sources['timezone/asset.txt']=$assetSource
+  $sources['timezone/'+$assetName]=Join-Path (Split-Path $timezoneSource -Parent) $assetName
+ }
+ $sources['wayrill.exe']=Find-CompanionBinary @((Join-Path $hostDirectory 'wayrill.exe'),(Join-Path (Split-Path $hostDirectory -Parent) 'wayrill.exe'),$(if($programFiles){Join-Path $programFiles 'Wayrill/wayrill.exe'}))
+ $files=[ordered]@{}
+ foreach($name in $sources.Keys){
+  $source=$sources[$name]
+  if(-not $source){continue}
+  $binary=Read-CompanionBinary $source
+  $destination=Join-Path $script:CompanionRoot $name
+  Write-CompanionBinary $destination $binary.bytes $binary.sha256
+  $files[$name]=$binary.sha256
+ }
+ if(-not $files.Contains('wayrill-companion.exe')){throw 'The Companion host is unavailable.'}
+ $manifest=[ordered]@{version=1;files=$files}|ConvertTo-Json -Depth 4 -Compress
+ $manifestPath=Join-Path $script:CompanionRoot 'binaries.json'
+ Write-CompanionFile $manifestPath ([Text.UTF8Encoding]::new($false).GetBytes($manifest))
+ foreach($path in @($script:CompanionRoot,$timezone,$script:CompanionHost,$manifestPath)+@($files.Keys|ForEach-Object {Join-Path $script:CompanionRoot $_})){
+  Assert-CompanionNoReparsePath $path;Assert-CompanionProtectedPath $path
+ }
 }
 function Read-CompanionBytes([string]$Path,[int]$Limit=65536){
  if(-not(Test-Path -LiteralPath $Path)){return $null}
@@ -340,10 +477,12 @@ function New-CompanionSetupPlan([switch]$Remove,[string]$Id) {
 function Set-CompanionRegistration([switch]$Remove,[string]$Id){
  Assert-CompanionDirectory
  if($Id -and -not(Test-CompanionId $Id)){throw 'Extension IDs must contain exactly 32 lowercase letters from a to p.'}
+ if((Test-Path -LiteralPath $script:CompanionRoot) -or -not $Remove){Protect-CompanionDirectory $script:CompanionRoot}
  $recovery=@(Complete-CompanionSetup)
  # The user's next explicit action can make a new plan after they have seen
  # conflicts from recovery. This call must not overwrite a preserved edit.
  if($recovery.Count){return Get-CompanionState $recovery}
+ if(-not $Remove){Publish-CompanionBinaries}
  $journal=New-CompanionSetupPlan -Remove:$Remove -Id $Id
  New-Item -ItemType Directory -Path $script:CompanionRoot -Force|Out-Null
  Write-CompanionSetupJournal $journal

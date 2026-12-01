@@ -5,6 +5,7 @@ use std::io::{self, Read, Write};
 use wayrill_protocol::{companion::Lookup, ApiError, Result};
 mod browser_timezone;
 mod desktop;
+mod integrity;
 
 const MAX_INPUT: usize = 64 * 1024;
 const MAX_OUTPUT: usize = 1024 * 1024;
@@ -114,16 +115,7 @@ async fn timezone(params: Value) -> Result<Value> {
     }
 }
 fn edit_domain(params: &Value, firefox: bool) -> Result<Value> {
-    let exe = std::env::current_exe()
-        .map_err(|_| ApiError::new("DESKTOP_UNAVAILABLE", "Cannot locate Wayrill."))?;
-    let directory = exe
-        .parent()
-        .ok_or_else(|| ApiError::new("DESKTOP_UNAVAILABLE", "Cannot locate Wayrill."))?;
-    // The separately distributed Companion can be registered from its extracted
-    // folder. Its editor still belongs to the installed app, not that folder.
-    let program_files =
-        std::env::var_os("ProgramW6432").or_else(|| std::env::var_os("ProgramFiles"));
-    let desktop = desktop::locate(directory, program_files.as_deref()).ok_or_else(|| {
+    let desktop = integrity::verified("wayrill.exe").map_err(|_| {
         ApiError::new(
             "DESKTOP_UNAVAILABLE",
             "Install Wayrill to use its rule editor.",
@@ -265,27 +257,60 @@ mod tests {
     use super::*;
     use std::process::{Command, Stdio};
     #[test]
-    fn standalone_bridge_finds_installed_desktop_and_prefers_its_own_bundle() {
+    fn companion_launches_only_hash_pinned_staged_helpers() {
+        use sha2::{Digest, Sha256};
         let root =
             std::env::temp_dir().join(format!("wayrill-desktop-location-{}", std::process::id()));
-        let extracted = root.join("download/Companion");
-        let installed = root.join("Program Files/Wayrill");
-        std::fs::create_dir_all(&extracted).unwrap();
-        std::fs::create_dir_all(&installed).unwrap();
-        let program_files = installed.parent().unwrap().as_os_str();
-        assert!(desktop::locate(&extracted, Some(program_files)).is_none());
-        let app = installed.join("wayrill.exe");
-        std::fs::write(&app, b"installed").unwrap();
-        assert_eq!(desktop::locate(&extracted, Some(program_files)), Some(app));
-        let portable = extracted.parent().unwrap().join("wayrill.exe");
-        std::fs::write(&portable, b"portable").unwrap();
+        std::fs::create_dir_all(&root).unwrap();
+        let app = root.join("wayrill.exe");
+        let bytes = b"staged desktop";
+        std::fs::write(&app, bytes).unwrap();
+        let hash = |bytes: &[u8]| -> String {
+            Sha256::digest(bytes)
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect()
+        };
+        let timezone = root.join("timezone");
+        std::fs::create_dir_all(&timezone).unwrap();
+        let timezone_exe = b"timezone executable";
+        let asset = b"wayrill-timezone-0123456789abcdef.dll";
+        let timezone_dll = b"timezone library";
+        std::fs::write(timezone.join("wayrill-timezone.exe"), timezone_exe).unwrap();
+        std::fs::write(timezone.join("asset.txt"), asset).unwrap();
+        std::fs::write(
+            timezone.join("wayrill-timezone-0123456789abcdef.dll"),
+            timezone_dll,
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("binaries.json"),
+            serde_json::to_vec(&json!({"version":1,"files":{
+                "wayrill.exe":hash(bytes),
+                "timezone/wayrill-timezone.exe":hash(timezone_exe),
+                "timezone/asset.txt":hash(asset),
+                "timezone/wayrill-timezone-0123456789abcdef.dll":hash(timezone_dll)
+            }}))
+            .unwrap(),
+        )
+        .unwrap();
         assert_eq!(
-            desktop::locate(&extracted, Some(program_files)),
-            Some(portable)
+            integrity::verified_from(&root, "wayrill.exe").unwrap(),
+            app.canonicalize().unwrap()
         );
-        let bundled = extracted.join("wayrill.exe");
-        std::fs::write(&bundled, b"bundled").unwrap();
-        assert_eq!(desktop::locate(&extracted, None), Some(bundled));
+        assert_eq!(
+            integrity::verified_timezone_from(&root).unwrap(),
+            timezone.join("wayrill-timezone.exe").canonicalize().unwrap()
+        );
+        std::fs::write(
+            timezone.join("wayrill-timezone-0123456789abcdef.dll"),
+            b"replaced library",
+        )
+        .unwrap();
+        assert!(integrity::verified_timezone_from(&root).is_err());
+        std::fs::write(&app, b"replaced desktop").unwrap();
+        assert!(integrity::verified_from(&root, "wayrill.exe").is_err());
+        assert!(integrity::verified_from(&root, "../wayrill.exe").is_err());
         std::fs::remove_dir_all(root).unwrap();
     }
     #[test]
