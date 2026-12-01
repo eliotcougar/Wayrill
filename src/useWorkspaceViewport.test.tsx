@@ -12,7 +12,7 @@ const mock = vi.hoisted(() => ({
 vi.mock('@xyflow/react', () => ({
   useNodesInitialized: () => mock.measured,
   useReactFlow: () => mock.flow,
-  useStore: (select: (state: { nodes: { id: string }[] }) => boolean) =>
+  useNodesStore: (select: (state: { nodes: { id: string }[] }) => boolean) =>
     select({ nodes: mock.nodeIds.map((id) => ({ id })) }),
 }));
 let root: Root, container: HTMLDivElement;

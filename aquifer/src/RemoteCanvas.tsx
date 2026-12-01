@@ -9,7 +9,6 @@ import {
 } from 'react';
 import {
   ReactFlow,
-  applyNodeChanges,
   useInternalNode,
   useNodesInitialized,
   useReactFlow,
@@ -127,9 +126,9 @@ function RoutedCanvas({
   );
   const onNodesChange: OnNodesChange<ViewNode> = useCallback(
     (changes) => {
-      setNodes((current) => applyNodeChanges(changes, current));
+      setNodes((current) => changes.applyTo(current));
       const positions = Object.fromEntries(
-        changes.flatMap((change) =>
+        Array.from(changes).flatMap((change) =>
           change.type === 'position' && change.position && change.dragging !== true
             ? [[change.id, change.position]]
             : [],

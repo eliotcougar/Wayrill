@@ -17,17 +17,10 @@ const jobs = vi.hoisted(
       complete: (paths: ReadonlyMap<string, EdgePath>, error: string) => void;
     }[],
 );
-let selected: RoutingGeometry | undefined;
 vi.mock('@xyflow/react', async (importOriginal) => ({
   ...(await importOriginal<typeof import('@xyflow/react')>()),
-  useStore: (
-    select: (s: typeof store) => RoutingGeometry,
-    equal: (a: RoutingGeometry, b: RoutingGeometry) => boolean,
-  ) => {
-    const next = select(store);
-    if (!selected || !equal(selected, next)) selected = next;
-    return selected;
-  },
+  useEdgesStore: (select: (s: Pick<typeof store, 'edges'>) => unknown) => select(store),
+  useNodesStore: (select: (s: Pick<typeof store, 'nodeLookup'>) => unknown) => select(store),
 }));
 vi.mock('@wayrill/ui/schematic/edgeRoutingClient', () => ({
   EdgeRoutingClient: class {
@@ -54,6 +47,7 @@ function node(id: string, x: number): InternalNode {
     internals: {
       positionAbsolute: { x, y: 0 },
       z: 0,
+      isParent: false,
       userNode: n,
       handleBounds: {
         source: [
@@ -90,7 +84,6 @@ beforeEach(() => {
   document.body.append(host);
   root = createRoot(host);
   frames = [];
-  selected = undefined;
   jobs.length = 0;
   store = {
     edges: [{ id: 'wire', source: 'a', target: 'b' }],

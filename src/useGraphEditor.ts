@@ -2,13 +2,7 @@ import { normalizeMainOutbound } from './quickSwitch';
 import { editGraphNode } from './graph/nodeEditing';
 import { clearNodePosition } from './graph/placement';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import {
-  applyEdgeChanges,
-  applyNodeChanges,
-  type EdgeChange,
-  type NodeChange,
-  type Viewport,
-} from '@xyflow/react';
+import type { EdgeChangeset, NodeChangeset, Viewport } from '@xyflow/react';
 import { makeEditorNode, uniqueInboundTag, uniqueOutboundTag } from './graph/catalog';
 import { syncXrayConnections } from './graph/xrayCompiler';
 import { updateImportedCoreDefaults } from './graph/nativeCore';
@@ -191,17 +185,18 @@ export default function useGraphEditor(
     }
   }, [stash, storage.ready, publish, blocked]);
 
-  function onNodesChange(changes: NodeChange<RuleNode>[]) {
+  function onNodesChange(changes: NodeChangeset<RuleNode>) {
+    const items = [...changes];
     if (
       drawDrag &&
       dragStart.current &&
-      changes.length &&
-      changes.every((item) => item.type === 'position' && item.dragging === true)
+      items.length &&
+      items.every((item) => item.type === 'position' && item.dragging === true)
     ) {
       if (storage.loading || locked.current) return;
       const previous = current.current;
       const graph = previous.present.graph;
-      const nodes = applyNodeChanges(changes, graph.nodes);
+      const nodes = changes.applyTo(graph.nodes);
       // Keep the current draft available to synchronous commands, but only
       // publish to the rest of the editor and save when the gesture ends.
       current.current = {
@@ -211,27 +206,27 @@ export default function useGraphEditor(
       drawDrag(nodes);
       return;
     }
-    const record = changes.some(
+    const record = items.some(
       (item) =>
         item.type === 'remove' ||
         item.type === 'add' ||
         item.type === 'replace' ||
         (item.type === 'position' && dragStart.current === null),
     );
-    change((graph) => ({ ...graph, nodes: applyNodeChanges(changes, graph.nodes) }), record);
+    change((graph) => ({ ...graph, nodes: changes.applyTo(graph.nodes) }), record);
     // React Flow sends the final positions first. Its aborted drag path can
     // emit this batch without calling the drag-stop callback.
     if (
       dragStart.current &&
-      changes.some((item) => item.type === 'position' && item.dragging === false)
+      items.some((item) => item.type === 'position' && item.dragging === false)
     )
       endDrag();
   }
-  function onEdgesChange(changes: EdgeChange<RuleEdge>[]) {
-    const record = changes.some(
+  function onEdgesChange(changes: EdgeChangeset<RuleEdge>) {
+    const record = [...changes].some(
       (item) => item.type === 'remove' || item.type === 'add' || item.type === 'replace',
     );
-    change((graph) => ({ ...graph, edges: applyEdgeChanges(changes, graph.edges) }), record);
+    change((graph) => ({ ...graph, edges: changes.applyTo(graph.edges) }), record);
   }
   function beginFieldEdit() {
     editStart.current ??= current.current.present;
