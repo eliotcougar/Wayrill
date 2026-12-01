@@ -21,6 +21,8 @@ updates:
         patterns: ['*']
       routine-updates:
         patterns: ['*']
+        # Review the WASM API and matching redistributable sources together.
+        exclude-patterns: ['libavoid-js']
         update-types: [minor, patch]
   - package-ecosystem: cargo
     directories:
