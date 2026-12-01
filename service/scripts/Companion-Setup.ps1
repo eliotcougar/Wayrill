@@ -216,20 +216,21 @@ function Write-CompanionFile([string]$Path,[byte[]]$Bytes){
   if(Test-Path -LiteralPath $Path){[IO.File]::Replace($temporary,$Path,$backup)}else{[IO.File]::Move($temporary,$Path)}
  }finally{foreach($file in @($temporary,$backup)){if(Test-Path -LiteralPath $file){Remove-Item -LiteralPath $file}}}
 }
-function Read-CompanionBinary([string]$Path){
- Assert-CompanionNoReparsePath $Path
- $file=Get-Item -LiteralPath $Path -Force -ErrorAction Stop
- if($file.PSIsContainer -or $file.Length -le 0 -or $file.Length -gt 256MB -or ($file.Attributes -band [IO.FileAttributes]::ReparsePoint)){
+function Copy-CompanionBinary([string]$Source,[string]$Destination,[string]$ExpectedHash){
+ Assert-CompanionNoReparsePath $Source
+ $file=Get-Item -LiteralPath $Source -Force -ErrorAction Stop
+ if($file.PSIsContainer -or ($file.Attributes -band [IO.FileAttributes]::ReparsePoint)){
   throw 'A Companion executable is not a regular file of an expected size.'
  }
  $stream=[IO.FileStream]::new($file.FullName,[IO.FileMode]::Open,[IO.FileAccess]::Read,[IO.FileShare]::Read)
  try{
-  $bytes=[byte[]]::new([int]$stream.Length);$offset=0
-  while($offset -lt $bytes.Length){$read=$stream.Read($bytes,$offset,$bytes.Length-$offset);if($read -le 0){throw 'A Companion executable changed while it was being read.'};$offset+=$read}
+  if($stream.Length -le 0 -or $stream.Length -gt 256MB){throw 'A Companion executable has an unexpected size.'}
+  $copy=[IO.FileStream]::new($Destination,[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::None)
+  try{$stream.CopyTo($copy);$copy.Flush($true)}finally{$copy.Dispose()}
  }finally{$stream.Dispose()}
- $sha=[Security.Cryptography.SHA256]::Create()
- try{$hash=([BitConverter]::ToString($sha.ComputeHash($bytes))).Replace('-','').ToLowerInvariant()}finally{$sha.Dispose()}
- return [pscustomobject]@{bytes=$bytes;sha256=$hash}
+ if((Get-FileHash -LiteralPath $Destination -Algorithm SHA256).Hash -ine $ExpectedHash){
+  throw 'A Companion component changed during setup. Retry registration.'
+ }
 }
 function Find-CompanionBinary([string[]]$Paths){
  foreach($path in $Paths|Where-Object {$_}|Select-Object -Unique){
@@ -284,10 +285,8 @@ function Publish-CompanionBinaries {
   Protect-CompanionDirectory $stage
   if($timezoneSource){Protect-CompanionDirectory (Join-Path $stage 'timezone')}
   foreach($name in $files.Keys){
-   $binary=Read-CompanionBinary $sources[$name]
-   if($binary.sha256 -ine $files[$name]){throw 'A Companion component changed during setup. Retry registration.'}
    $destination=Join-Path $stage $name
-   Write-CompanionFile $destination $binary.bytes
+   Copy-CompanionBinary $sources[$name] $destination $files[$name]
    Assert-CompanionProtectedPath $destination
   }
   $manifestPath=Join-Path $stage 'binaries.json'
