@@ -57,8 +57,8 @@ import {
   ReactFlow,
   SelectionMode,
   useReactFlow,
-  useStore,
-  useStoreApi,
+  useNodesStore,
+  useReactFlowStoreApi,
   type Connection,
   type Edge,
   type Viewport,
@@ -250,13 +250,13 @@ function GraphEditor({ layer, simulation }: AppProps) {
   const switching = useRef(false);
   const graphBlocked =
     !!progress || switchingOutbound || savingLayer || restoringBackup || closeHandoff;
-  const flowStore = useStoreApi<RuleNodeType, RuleEdge>();
+  const flowStore = useReactFlowStoreApi<RuleNodeType, RuleEdge>();
   const editor = useGraphEditor(
     stash.ready ? stash.stash : undefined,
     stash.ready ? stash : undefined,
     graphBlocked,
     (layer ?? simulation)?.graph,
-    (nodes) => flowStore.getState().setNodes(nodes),
+    (nodes) => flowStore.optionsStore.getState().setNodes(nodes),
   );
   const graphFileRead = useFileRead();
   // Opening a different graph supersedes any file read still in progress.
@@ -509,7 +509,7 @@ function GraphEditor({ layer, simulation }: AppProps) {
   );
   const [sharingDismissed, setSharingDismissed] = useState('');
   const [focusNodeIds, setFocusNodeIds] = useState<string[] | null>(null);
-  const focusNodesReady = useStore(
+  const focusNodesReady = useNodesStore(
     (state) =>
       focusNodeIds !== null &&
       focusNodeIds.every((id) => {
@@ -1957,7 +1957,7 @@ function GraphEditor({ layer, simulation }: AppProps) {
                                     selectionMode={SelectionMode.Partial}
                                     snapToGrid
                                     snapGrid={[16, 16]}
-                                    colorMode={theme.resolved}
+                                    forceColorMode={theme.resolved}
                                     elevateEdgesOnSelect={false}
                                     connectionLineStyle={{
                                       stroke: 'var(--node-output)',

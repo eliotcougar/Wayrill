@@ -1,5 +1,6 @@
 // @vitest-environment jsdom
 import { act } from 'react';
+import { NodeChangeset } from '@xyflow/react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import useGraphEditor from './useGraphEditor';
@@ -41,14 +42,16 @@ it('does not serialize a 5,000-candidate graph during dragging, selection or his
   await act(() => editor.beginDrag());
   for (let i = 1; i <= 30; i++) {
     await act(() =>
-      editor.onNodesChange([
-        {
-          type: 'position',
-          id: node.id,
-          position: { x: start.x + i, y: start.y + i },
-          dragging: true,
-        },
-      ]),
+      editor.onNodesChange(
+        new NodeChangeset([
+          {
+            type: 'position',
+            id: node.id,
+            position: { x: start.x + i, y: start.y + i },
+            dragging: true,
+          },
+        ]),
+      ),
     );
   }
   await act(() => editor.endDrag());

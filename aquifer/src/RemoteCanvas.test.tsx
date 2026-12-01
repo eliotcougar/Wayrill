@@ -2,7 +2,7 @@
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
-import type { NodeChange, Viewport } from '@xyflow/react';
+import { NodeChangeset, type OnNodesChange, type Viewport } from '@xyflow/react';
 import RemoteCanvas from './RemoteCanvas';
 import { remoteView, type ViewNode } from './remoteModel';
 import { demoConfig } from './demo';
@@ -12,7 +12,7 @@ interface FlowProps {
   nodes: ViewNode[];
   fitView: boolean;
   defaultViewport?: Viewport;
-  onNodesChange: (changes: NodeChange<ViewNode>[]) => void;
+  onNodesChange: OnNodesChange<ViewNode>;
   onMoveEnd: (event: null, viewport: Viewport) => void;
 }
 const rendered = vi.hoisted(() => ({ current: null as FlowProps | null }));
@@ -95,21 +95,25 @@ it('persists completed drags and keyboard moves, avoiding writes during a drag',
   expect(nginx).toBeDefined();
   expect(nginx?.draggable).not.toBe(false);
   await act(async () =>
-    rendered.current!.onNodesChange([
-      { id: 'native-in-0', type: 'position', position: { x: 100, y: 200 }, dragging: true },
-    ]),
+    rendered.current!.onNodesChange(
+      new NodeChangeset([
+        { id: 'native-in-0', type: 'position', position: { x: 100, y: 200 }, dragging: true },
+      ]),
+    ),
   );
   expect(onLayout).not.toHaveBeenCalled();
   await act(async () =>
-    rendered.current!.onNodesChange([
-      { id: 'native-in-0', type: 'position', position: { x: 120, y: 230 }, dragging: false },
-    ]),
+    rendered.current!.onNodesChange(
+      new NodeChangeset([
+        { id: 'native-in-0', type: 'position', position: { x: 120, y: 230 }, dragging: false },
+      ]),
+    ),
   );
   expect(onLayout).toHaveBeenLastCalledWith({ positions: { 'native-in-0': { x: 120, y: 230 } } });
   await act(async () =>
-    rendered.current!.onNodesChange([
-      { id: nginxNodeId, type: 'position', position: { x: -420, y: 160 } },
-    ]),
+    rendered.current!.onNodesChange(
+      new NodeChangeset([{ id: nginxNodeId, type: 'position', position: { x: -420, y: 160 } }]),
+    ),
   );
   expect(onLayout).toHaveBeenLastCalledWith({
     positions: { ...layout.positions, [nginxNodeId]: { x: -420, y: 160 } },
