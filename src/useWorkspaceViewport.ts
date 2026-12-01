@@ -1,4 +1,4 @@
-import { useNodesInitialized, useReactFlow, useStore, type Viewport } from '@xyflow/react';
+import { useNodesInitialized, useNodesStore, useReactFlow, type Viewport } from '@xyflow/react';
 import { useEffect, useRef } from 'react';
 
 export default function useWorkspaceViewport({
@@ -19,7 +19,7 @@ export default function useWorkspaceViewport({
     pending.current = { loadVersion, viewport, nodeIds: new Set(nodeIds), applied: false };
   }
   // React Flow can still report the previous graph as measured for one render.
-  const loaded = useStore(
+  const loaded = useNodesStore(
     (state) =>
       state.nodes.length === pending.current.nodeIds.size &&
       state.nodes.every((node) => pending.current.nodeIds.has(node.id)),

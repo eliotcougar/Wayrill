@@ -2,7 +2,15 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { previewEdgePaths } from './edgeRoutePreview';
 import type { RoutingGeometry } from './edgeRoutingClient';
 import { EdgeRoutingClient } from './edgeRoutingClient';
-import { Position, useStore, type InternalNode, type ReactFlowState } from '@xyflow/react';
+import {
+  Position,
+  useEdgesStore,
+  useEqualSelector,
+  useNodesStore,
+  type EdgesStore,
+  type InternalNode,
+  type NodesStore,
+} from '@xyflow/react';
 import type { EdgeGeometry } from './edgeGeometry';
 import { type EdgePath, type NodeBounds } from './edgePaths';
 import { connectionTypes, type ConnectionKind } from './connectionKinds';
@@ -26,7 +34,9 @@ function endpoint(node: InternalNode | undefined, type: 'source' | 'target', id?
   };
 }
 
-export function edgeGeometry(state: Pick<ReactFlowState, 'edges' | 'nodeLookup'>): EdgeGeometry[] {
+type RoutingStore = Pick<EdgesStore, 'edges'> & Pick<NodesStore, 'nodeLookup'>;
+
+export function edgeGeometry(state: RoutingStore): EdgeGeometry[] {
   const geometry: EdgeGeometry[] = [];
   for (const edge of state.edges) {
     if (edge.hidden) continue;
@@ -56,7 +66,7 @@ export function edgeGeometry(state: Pick<ReactFlowState, 'edges' | 'nodeLookup'>
   return geometry;
 }
 
-export function routingGeometry(state: Pick<ReactFlowState, 'edges' | 'nodeLookup'>) {
+export function routingGeometry(state: RoutingStore) {
   const nodes: NodeBounds[] = [];
   let dragging = false;
   for (const node of state.nodeLookup.values()) {
@@ -110,7 +120,13 @@ const sameGeometry = (
   );
 
 export default function useEdgeRouting() {
-  const geometry = useStore(routingGeometry, sameGeometry);
+  const edges = useEdgesStore((state) => state.edges);
+  const geometry = useNodesStore(
+    useEqualSelector(
+      ({ nodeLookup }: NodesStore) => routingGeometry({ edges, nodeLookup }),
+      sameGeometry,
+    ),
+  );
   const client = useRef<EdgeRoutingClient | null>(null);
   const [retry, setRetry] = useState(0);
   const retryLayout = useCallback(() => setRetry((current) => current + 1), []);

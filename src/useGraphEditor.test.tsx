@@ -1,5 +1,6 @@
 // @vitest-environment jsdom
 import { act } from 'react';
+import { NodeChangeset } from '@xyflow/react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import useGraphEditor from './useGraphEditor';
@@ -246,12 +247,14 @@ describe('layout history', () => {
     for (const offset of [16, 32, 48]) {
       await act(() =>
         editor.onNodesChange(
-          ids.map((id, index) => ({
-            id,
-            type: 'position',
-            dragging: true,
-            position: { x: positions[index].x + offset, y: positions[index].y },
-          })),
+          new NodeChangeset(
+            ids.map((id, index) => ({
+              id,
+              type: 'position',
+              dragging: true,
+              position: { x: positions[index].x + offset, y: positions[index].y },
+            })),
+          ),
         ),
       );
     }
@@ -265,7 +268,9 @@ describe('layout history', () => {
       parseGraph(editor.serialize()).nodes.find((node) => node.id === ids[0])!.position.x,
     ).toBe(positions[0].x + 48);
     await act(() =>
-      editor.onNodesChange(ids.map((id) => ({ id, type: 'position', dragging: false }))),
+      editor.onNodesChange(
+        new NodeChangeset(ids.map((id) => ({ id, type: 'position', dragging: false }))),
+      ),
     );
     // A cancelled gesture sends the final batch even if drag-stop is absent.
     expect(editor.graph.nodes.find((node) => node.id === ids[0])!.dragging).toBe(false);
@@ -365,7 +370,9 @@ it('freezes edits, imports, keyboard node movement and history during a lifecycl
   await act(() => root.render(<Harness blocked />));
   await act(() => {
     editor.change((g) => ({ ...g, name: 'Changed while blocked' }));
-    editor.onNodesChange([{ id: 'routes', type: 'position', position: { x: 900, y: 800 } }]);
+    editor.onNodesChange(
+      new NodeChangeset([{ id: 'routes', type: 'position', position: { x: 900, y: 800 } }]),
+    );
     editor.updateNode('routes', { label: 'Changed' });
     editor.removeSelected();
     editor.undo();
@@ -430,7 +437,9 @@ it('follows the service’s Pool graph after a drag without writing back the Sta
   const applied = { ...original, name: 'Updated Pool graph' };
   await act(() => {
     editor.beginDrag();
-    editor.onNodesChange([{ id: 'route', type: 'position', position: { x: 25, y: 30 } }]);
+    editor.onNodesChange(
+      new NodeChangeset([{ id: 'route', type: 'position', position: { x: 25, y: 30 } }]),
+    );
     expect(editor.showPoolGraph(applied, 'revision-2')).toBe(false);
     editor.endDrag();
   });
