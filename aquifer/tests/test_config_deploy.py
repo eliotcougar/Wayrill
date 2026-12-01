@@ -59,6 +59,7 @@ class DeploymentTests(unittest.TestCase):
 
     def setUp(self):
         self.ns = load_deployment()
+        self.validate_with_xray = self.ns['deploy_test']
         self.folder = tempfile.TemporaryDirectory()
         self.addCleanup(self.folder.cleanup)
         # deploy_target returns canonical paths, including on short-alias TEMP roots.
@@ -251,6 +252,120 @@ class DeploymentTests(unittest.TestCase):
         result = '\n'.join(self.ns['deploy_scrub'](diagnostic, json.dumps(values)))
         for secret in ('socks-pass', 'inline-key', 'abcd1234', 'fictional-private-mlkem'):
             self.assertNotIn(secret, result)
+
+    def test_validation_restores_target_environment_only_after_identity_drop(self):
+        target_environment = {
+            'PATH': '/attacker-controlled',
+            'LD_PRELOAD': '/tmp/untrusted.so',
+            'XRAY_LOCATION_ASSET': '/srv/xray/assets',
+        }
+        context = dict(pid=4321, uid=1234, gid=5678, groups=[5678, 9012],
+                       executable='/usr/local/bin/xray', environment=target_environment)
+
+        for separate_mount_namespace, uid in ((False, 1234), (True, 1234), (False, 0)):
+            with self.subTest(separate_mount_namespace=separate_mount_namespace, uid=uid):
+                observed = {}
+                def memfd_create(*_args):
+                    temporary = tempfile.TemporaryFile()
+                    self.addCleanup(temporary.close)
+                    return os.dup(temporary.fileno())
+                def run(args, **kwargs):
+                    observed.update(args=args, kwargs=kwargs)
+                    fd = kwargs['pass_fds'][0]
+                    with os.fdopen(os.dup(fd), encoding='utf-8') as source:
+                        observed['target_environment'] = json.load(source)
+                    kwargs['stdout'].write(b'Xray 26.11.9\n')
+                    return types.SimpleNamespace(returncode=0)
+                def readlink(path):
+                    if path == '/proc/self/ns/mnt':
+                        return 'self-namespace'
+                    return 'target-namespace' if separate_mount_namespace else 'self-namespace'
+                def which(command, *, path):
+                    self.assertEqual(path, self.ns['DEPLOY_PRIVILEGED_ENVIRONMENT']['PATH'])
+                    return '/usr/bin/' + command
+
+                with patch.object(os, 'readlink', side_effect=readlink), \
+                     patch.object(os, 'memfd_create', side_effect=memfd_create, create=True), \
+                     patch.object(os, 'MFD_CLOEXEC', 0, create=True), \
+                     patch.dict(sys.modules, {'resource': types.SimpleNamespace(
+                         RLIMIT_FSIZE=1, RLIMIT_CPU=2, setrlimit=lambda *_args: None)}), \
+                     patch('shutil.which', side_effect=which), patch('subprocess.run', side_effect=run):
+                    candidate = b'{"log":{"access":"/var/log/xray/access.log","error":"/var/log/xray/error.log","loglevel":"info"}}'
+                    valid, _, version = self.validate_with_xray(dict(context, uid=uid), candidate)
+
+                self.assertTrue(valid)
+                self.assertEqual(version, '26.11.9')
+                self.assertEqual(json.loads(observed['kwargs']['input'])['log'], {
+                    'access': 'none', 'error': 'none', 'loglevel': 'info',
+                })
+                self.assertEqual(observed['kwargs']['env'], self.ns['DEPLOY_PRIVILEGED_ENVIRONMENT'])
+                self.assertNotIn('LD_PRELOAD', observed['kwargs']['env'])
+                expected_environment = (target_environment if uid else {
+                    **self.ns['DEPLOY_PRIVILEGED_ENVIRONMENT'],
+                    'XRAY_LOCATION_ASSET': target_environment['XRAY_LOCATION_ASSET'],
+                })
+                self.assertEqual(observed['target_environment'], expected_environment)
+                args = observed['args']
+                self.assertEqual(args[0], '/usr/bin/nsenter' if separate_mount_namespace else '/usr/bin/setpriv')
+                self.assertLess(args.index('/usr/bin/setpriv'), args.index(sys.executable))
+                self.assertLess(args.index(sys.executable), args.index(context['executable']))
+                self.assertIn('--reuid=' + str(uid), args)
+                self.assertIn('--regid=5678', args)
+                self.assertIn('--groups=5678,9012', args)
+                self.assertIn('--no-new-privs', args)
+
+    def test_validation_handoff_executes_xray_with_preserved_environment(self):
+        target_environment = {'PATH': '/service/bin', 'XRAY_LOCATION_ASSET': '/srv/xray/assets'}
+        with tempfile.TemporaryFile(mode='w+', encoding='utf-8') as environment:
+            json.dump(target_environment, environment)
+            environment.flush()
+            environment.seek(0)
+            inherited_fd = os.dup(environment.fileno())
+            with patch.object(sys, 'argv', ['-c', str(inherited_fd), '/usr/local/bin/xray',
+                                            'run', '-test']), \
+                 patch.object(os, 'execve', side_effect=RuntimeError('exec intercepted')) as execve, \
+                 self.assertRaisesRegex(RuntimeError, 'exec intercepted'):
+                exec(self.ns['DEPLOY_EXEC_ENVIRONMENT'], {})
+        execve.assert_called_once_with('/usr/local/bin/xray', ['/usr/local/bin/xray', 'run', '-test'],
+                                       target_environment)
+
+    def test_validation_projection_disables_every_log_destination(self):
+        candidate = b'''{
+          // Keep comments valid for unchanged, layout-only deployments.
+          "log": {"access": "/tmp/access", "Error": "/tmp/error", "loglevel": "debug"},
+          "LOG": {"Access": "/tmp/alias-access", "error": "/tmp/alias-error", "dnsLog": true},
+          "outbounds": /* Only the logging destination should change. */ [
+            {"protocol": "freedom", "tag": "https://example.test/*unchanged*/"}
+          ]
+        }'''
+        projected = json.loads(self.ns['deploy_validation_data'](candidate))
+        self.assertEqual(projected['log'], {
+            'access': 'none', 'Error': 'none', 'loglevel': 'debug',
+        })
+        self.assertEqual(projected['LOG'], {
+            'Access': 'none', 'error': 'none', 'dnsLog': True,
+        })
+        self.assertEqual(projected['outbounds'], [
+            {'protocol': 'freedom', 'tag': 'https://example.test/*unchanged*/'},
+        ])
+
+    def test_validation_projection_adds_disabled_destinations_when_log_is_absent_or_null(self):
+        projected = json.loads(self.ns['deploy_validation_data'](b'{"inbounds":[]}'))
+        self.assertEqual(projected, {
+            'inbounds': [], 'log': {'access': 'none', 'error': 'none'},
+        })
+        projected = json.loads(self.ns['deploy_validation_data'](b'{"log":null}'))
+        self.assertEqual(projected, {'log': {'access': 'none', 'error': 'none'}})
+
+    def test_validation_rejects_unsafe_log_shape_before_starting_xray(self):
+        context = dict(pid=123, uid=0, gid=0, groups=[], executable='/usr/bin/xray', environment={})
+        for candidate in (b'{"log":"/var/log/xray/error.log"}', b'{"log":{"access":42}}'):
+            with self.subTest(candidate=candidate), patch.object(self.ns['subprocess'], 'run') as run:
+                valid, lines, version = self.validate_with_xray(context, candidate)
+                self.assertFalse(valid)
+                self.assertIsNone(version)
+                self.assertIn('valid log section', lines[0])
+                run.assert_not_called()
 
     def test_corrupted_candidate_is_rejected_before_replacement(self):
         (self.plan_dir / 'candidate.json').write_bytes(b'corrupt')

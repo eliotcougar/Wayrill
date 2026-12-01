@@ -84,6 +84,22 @@ pub fn fetch(text: &str, stop: &AtomicBool, proxy_port: Option<u16>) -> Result<V
                 WINHTTP_FLAG_SECURE,
             )
         })?;
+        // Resource URLs (including redirects) never carry ambient Windows
+        // credentials. Apply this to the request before any network I/O.
+        let disabled = WINHTTP_DISABLE_AUTHENTICATION;
+        if unsafe {
+            WinHttpSetOption(
+                request.0,
+                WINHTTP_OPTION_DISABLE_FEATURE,
+                (&disabled as *const u32).cast(),
+                size_of::<u32>() as u32,
+            )
+        } == 0
+        {
+            return Err(failure(
+                "Cannot disable automatic Windows authentication for the resource URL.",
+            ));
+        }
         let policy = WINHTTP_OPTION_REDIRECT_POLICY_NEVER;
         if unsafe {
             WinHttpSetOption(

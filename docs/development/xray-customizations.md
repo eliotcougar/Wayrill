@@ -251,9 +251,12 @@ contract also includes occupancy in `GetPools`, combining X04 and X08. This
 does not mean the two independent upstream proposal branches contain each other.
 Wayrill injects `WAYRILL_FAKEDNS` into owned processes and validates pool geometry
 before readiness. Both accepted addresses are loopback and every RPC requires
-the generated secret. Admission, headers/messages, connections and deadlines
-are bounded. Consumer shutdown cancels pending work and closes its connection
-without closing the authority.
+the generated secret. A deadline-bound secret preface is authenticated before a
+connection can enter the bounded gRPC admission pool; invalid and incomplete
+prefaces never consume its slots. Unauthenticated handshakes have a separate
+concurrency limit. RPC streams, headers/messages, authenticated connections,
+and pre-auth/RPC lifetimes remain bounded. Consumer shutdown
+cancels pending work and closes its connection without closing the authority.
 
 The Rust service owns authority retention across compatible Apply/restart and
 rollback, retirement on explicit Stop or pool replacement, and health

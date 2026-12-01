@@ -27,11 +27,32 @@ function Set-CompanionSlot($Slot,$Expected,$Value){
 try{
  New-Item -ItemType Directory -Path $fixture|Out-Null
  $script:CompanionRoot=Join-Path $fixture 'user/Wayrill/Companion'
+ $legacyParent=Split-Path $script:CompanionRoot -Parent
+ Protect-CompanionDirectory $legacyParent
+ $legacyRoot=New-Item -ItemType Directory -Path $script:CompanionRoot
+ $acl=Get-Acl -LiteralPath $legacyRoot.FullName
+ $acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new([Security.Principal.SecurityIdentifier]::new('S-1-5-32-545'),'ReadAndExecute','Allow'))
+ Set-CompanionDirectoryAcl $legacyRoot $acl
+ Expect-CompanionFailure {Assert-CompanionProtectedPath $script:CompanionRoot -SealLegacyRoot}
+ $acl=Get-Acl -LiteralPath $legacyRoot.FullName
+ Assert-Companion (-not $acl.AreAccessRulesProtected) 'Migration preserves an unsafe legacy directory for explicit repair.'
+ $acl.PurgeAccessRules([Security.Principal.SecurityIdentifier]::new('S-1-5-32-545'))
+ Set-CompanionDirectoryAcl $legacyRoot $acl
+ Expect-CompanionFailure {Assert-CompanionProtectedPath $script:CompanionRoot}
+ Assert-CompanionProtectedPath $script:CompanionRoot -SealLegacyRoot
+ Assert-CompanionProtectedPath $script:CompanionRoot
+ Assert-Companion ((Get-Acl -LiteralPath $legacyRoot.FullName).AreAccessRulesProtected) 'Legacy Program Files registration seals a trusted per-user directory without replacing its contents.'
  $script:CompanionPackage=Join-Path $fixture ('package space-'+[char]0x754c)
  $script:CompanionExtension=Join-Path $script:CompanionPackage 'extension'
- $script:CompanionHost=Join-Path $script:CompanionPackage 'wayrill-companion.exe'
+ $script:CompanionHostSource=Join-Path $fixture 'portable/Service/wayrill-companion.exe'
+ $script:CompanionHost=Join-Path $script:CompanionRoot 'wayrill-companion.exe'
  New-Item -ItemType Directory -Path $script:CompanionExtension -Force|Out-Null
- [IO.File]::WriteAllBytes($script:CompanionHost,[byte[]]@(1))
+ New-Item -ItemType Directory -Path (Split-Path $script:CompanionHostSource -Parent) -Force|Out-Null
+ [IO.File]::WriteAllBytes($script:CompanionHostSource,[byte[]]@(1))
+ $timezoneSource=Join-Path (Split-Path $script:CompanionHostSource -Parent) 'timezone'
+ New-Item -ItemType Directory -Path $timezoneSource -Force|Out-Null
+ [IO.File]::WriteAllBytes((Join-Path $timezoneSource 'wayrill-timezone.exe'),[byte[]]@(2))
+ [IO.File]::WriteAllBytes((Join-Path $fixture 'portable/wayrill.exe'),[byte[]]@(3))
  Copy-Item -LiteralPath (Join-Path $project 'extensions/companion/manifest.json') -Destination $script:CompanionExtension
  $manifest=Get-Content -Raw -Encoding UTF8 (Join-Path $script:CompanionExtension 'manifest.json')|ConvertFrom-Json
  $hash=[Security.Cryptography.SHA256]::Create();try{$hex=([BitConverter]::ToString($hash.ComputeHash([Convert]::FromBase64String($manifest.key)))).Replace('-','').Substring(0,32)}finally{$hash.Dispose()}
@@ -43,6 +64,23 @@ try{
   $script:shared=$share;$script:registry=@{};$script:writes=0
   $state=Set-CompanionRegistration
   Assert-Companion $state.registered 'All shared browser families must be registered.'
+  $native=Get-Content -Raw -Encoding UTF8 (Join-Path $script:CompanionRoot 'com.wayrill.companion.chrome.json')|ConvertFrom-Json
+  $runtime=Split-Path $native.path -Parent
+  Assert-Companion ($native.path -ceq $script:CompanionHost -and (Split-Path $runtime -Parent) -ieq $script:CompanionRoot) 'Browser registrations must launch only the protected per-user host copy.'
+  $binaries=Get-Content -Raw -Encoding UTF8 (Join-Path $runtime 'binaries.json')|ConvertFrom-Json
+  Assert-Companion ($binaries.version -eq 1 -and $binaries.files.'wayrill-companion.exe' -match '^[a-f0-9]{64}$' -and $binaries.files.'timezone/wayrill-timezone.exe' -match '^[a-f0-9]{64}$' -and $binaries.files.'wayrill.exe' -match '^[a-f0-9]{64}$') 'The staged host, timezone identity helper and desktop must have pinned hashes.'
+  Assert-Companion (([IO.File]::ReadAllBytes($script:CompanionHost))[0] -eq 1 -and ([IO.File]::ReadAllBytes((Join-Path $runtime 'timezone/wayrill-timezone.exe')))[0] -eq 2 -and ([IO.File]::ReadAllBytes((Join-Path $runtime 'wayrill.exe')))[0] -eq 3) 'Registration must copy every executable away from the mutable package.'
+  Assert-Companion ((Get-Acl -LiteralPath $script:CompanionRoot).AreAccessRulesProtected) 'The staged runtime must not inherit a package or parent directory DACL.'
+  if(-not $share){
+   [IO.File]::WriteAllBytes($script:CompanionHostSource,[byte[]]@(9))
+   $changed=Get-CompanionState
+   Assert-Companion (-not $changed.registered -and ([IO.File]::ReadAllBytes($script:CompanionHost))[0] -eq 1) 'Replacing the package host must not change the launch target and must require explicit repair.'
+   $new=Set-CompanionRegistration
+   Assert-Companion ($new.registered -and $script:CompanionHost -cne $native.path -and ([IO.File]::ReadAllBytes($native.path))[0] -eq 1) 'Repair must publish a complete new generation while leaving the old runtime available for recovery.'
+   [IO.File]::WriteAllBytes($script:CompanionHostSource,[byte[]]@(1))
+   $state=Set-CompanionRegistration
+   Assert-Companion ($state.registered -and $script:CompanionHost -ceq $native.path) 'Repair must reuse an intact generation when returning to the same package.'
+  }
   $firefoxNative=Get-Content -Raw -Encoding UTF8 (Join-Path $script:CompanionRoot 'com.wayrill.companion.firefox.json')|ConvertFrom-Json
   Assert-Companion ($firefoxNative.allowed_extensions.Count -eq 1 -and $firefoxNative.allowed_extensions[0] -ceq $script:CompanionFirefoxId -and -not $firefoxNative.allowed_origins) 'Firefox authorizes only its signed add-on ID, never Chromium origins.'
   Assert-Companion ($state.origins.Count -eq 1 -and $state.origins[0] -ceq $script:CompanionId) 'Only stable origin is enabled by default.'
@@ -117,6 +155,7 @@ try{
  $external=Join-Path $fixture 'old-package-manifest.json'
  [IO.File]::WriteAllText($external,(@{name=$script:CompanionName;description='Wayrill Companion read-only route observations';type='stdio';path='C:\missing-package\wayrill-companion.exe';allowed_origins=@('chrome-extension://'+('d'*32)+'/')}|ConvertTo-Json))
  $script:registry[(SlotId $slot)]=$external
+ Remove-Item -LiteralPath $script:CompanionHostSource
  Remove-Item -LiteralPath $script:CompanionHost
  $state=Set-CompanionRegistration -Remove
  Assert-Companion (-not $state.available -and -not $state.registered) 'Removal works when current and former binaries are missing.'

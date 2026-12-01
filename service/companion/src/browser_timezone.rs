@@ -1,6 +1,6 @@
 use serde::Deserialize;
 use serde_json::{json, Value};
-use std::{os::windows::process::CommandExt, path::PathBuf, process::Command};
+use std::{os::windows::process::CommandExt, process::Command};
 use wayrill_protocol::{ApiError, Result};
 
 #[derive(Deserialize)]
@@ -14,29 +14,21 @@ impl Set {
         self.policy.validate()
     }
 }
-fn helper() -> Result<PathBuf> {
-    let own = std::env::current_exe().map_err(|e| ApiError::io("Locate native bridge", e))?;
-    if let Some(path) = own
-        .parent()
-        .map(|p| p.join("timezone/wayrill-timezone.exe"))
-        .filter(|p| p.is_file())
-    {
-        return Ok(path);
-    }
-    let program = std::env::var_os("ProgramW6432").or_else(|| std::env::var_os("ProgramFiles"));
-    program
-        .map(PathBuf::from)
-        .map(|p| p.join("Wayrill/Service/timezone/wayrill-timezone.exe"))
-        .filter(|p| p.is_file())
-        .ok_or_else(|| {
-            ApiError::new(
-                "TIMEZONE_UNAVAILABLE",
-                "Update Wayrill to use native browser timezones.",
-            )
-        })
+fn helper() -> Result<std::path::PathBuf> {
+    crate::integrity::verified("timezone/wayrill-timezone.exe").map_err(|_| {
+        ApiError::new(
+            "TIMEZONE_UNAVAILABLE",
+            "Update Wayrill to use native browser timezones.",
+        )
+    })
 }
 fn native(args: &[&str]) -> Result<Value> {
-    let output = Command::new(helper()?)
+    let helper = helper()?;
+    let mut command = Command::new(&helper);
+    if let Some(directory) = helper.parent() {
+        command.current_dir(directory);
+    }
+    let output = command
         .args(args)
         .creation_flags(0x08000000)
         .output()
