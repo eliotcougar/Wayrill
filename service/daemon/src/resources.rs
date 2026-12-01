@@ -16,6 +16,8 @@ use std::{
 use wayrill_protocol::{params, ApiError, Result};
 pub const MAX: usize = 128 * 1024 * 1024;
 const MAX_BATCH: usize = 256 * 1024 * 1024;
+const MAX_RETAINED_FILES: usize = 1024;
+const MAX_RETAINED_BYTES: u64 = 1024 * 1024 * 1024;
 const PACKAGED_PREFIXES: [&str; 4] = ["", "ru-", "ir-", "cn-"];
 pub(crate) fn canonical_name(file: &str) -> &str {
     match file {
@@ -146,6 +148,58 @@ pub(crate) fn valid_name(name: &str) -> bool {
                 | "LPT8"
                 | "LPT9"
         )
+}
+fn pool_quota_error() -> ApiError {
+    ApiError::new(
+        "POOL_RESOURCES",
+        "Pool resource storage is limited to 1024 DAT files and 1 GiB. Remove unused Resource files before refreshing this Pool.",
+    )
+}
+fn check_pool_capacity(
+    retained_files: usize,
+    retained_bytes: u64,
+    incoming_files: usize,
+    incoming_bytes: u64,
+) -> Result<()> {
+    let files = retained_files
+        .checked_add(incoming_files)
+        .ok_or_else(pool_quota_error)?;
+    let bytes = retained_bytes
+        .checked_add(incoming_bytes)
+        .ok_or_else(pool_quota_error)?;
+    if files > MAX_RETAINED_FILES || bytes > MAX_RETAINED_BYTES {
+        return Err(pool_quota_error());
+    }
+    Ok(())
+}
+fn retained_resource_usage(assets: &Path) -> Result<(usize, u64)> {
+    let mut files = 0usize;
+    let mut bytes = 0u64;
+    let entries = match fs::read_dir(assets) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok((0, 0)),
+        Err(error) => return Err(ApiError::io("Inspect resource storage", error)),
+    };
+    for entry in entries {
+        let entry = entry.map_err(|e| ApiError::io("Inspect resource storage", e))?;
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        if !valid_name(name) {
+            continue;
+        }
+        let metadata = entry
+            .metadata()
+            .map_err(|e| ApiError::io("Inspect resource file", e))?;
+        if metadata.is_file() {
+            files = files.checked_add(1).ok_or_else(pool_quota_error)?;
+            bytes = bytes
+                .checked_add(metadata.len())
+                .ok_or_else(pool_quota_error)?;
+        }
+    }
+    Ok((files, bytes))
 }
 pub fn validate_plans(files: &[FilePlan]) -> Result<()> {
     if files.len() > 256 {
@@ -886,6 +940,12 @@ impl Manager {
                 && crate::resource_rules::uses_resources(&config, std::slice::from_ref(&plan.file))
         });
         if !files.is_empty() {
+            let (retained_files, retained_bytes) = retained_resource_usage(&self.assets)?;
+            let incoming_bytes = files.iter().try_fold(0u64, |total, (_, bytes)| {
+                let length = u64::try_from(bytes.len()).map_err(|_| pool_quota_error())?;
+                total.checked_add(length).ok_or_else(pool_quota_error)
+            })?;
+            check_pool_capacity(retained_files, retained_bytes, files.len(), incoming_bytes)?;
             commit(&self.assets, &self.data, &files, stop, false, &mut s.stored)?;
         }
         Ok(())
@@ -1795,6 +1855,24 @@ mod tests {
         assert!(validate_plans(std::slice::from_ref(&p)).is_ok());
         assert!(validate_plans(&[p.clone(), p]).is_err());
     }
+    #[test]
+    fn pool_capacity_bounds_cumulative_files_and_bytes() {
+        assert!(check_pool_capacity(MAX_RETAINED_FILES - 1, MAX_RETAINED_BYTES - 1, 1, 1).is_ok());
+        assert_eq!(
+            check_pool_capacity(MAX_RETAINED_FILES, 0, 1, 0)
+                .unwrap_err()
+                .code,
+            "POOL_RESOURCES"
+        );
+        assert_eq!(
+            check_pool_capacity(0, MAX_RETAINED_BYTES, 0, 1)
+                .unwrap_err()
+                .code,
+            "POOL_RESOURCES"
+        );
+        assert!(check_pool_capacity(usize::MAX, 0, 1, 0).is_err());
+        assert!(check_pool_capacity(0, u64::MAX, 0, 1).is_err());
+    }
 }
 
 #[cfg(test)]
@@ -1847,6 +1925,7 @@ mod transactional_tests {
     fn pool_provisions_only_referenced_missing_files_without_requesting_a_reload() {
         let lab = Lab::new();
         let mut manager = lab.manager();
+        fs::remove_dir(&manager.assets).unwrap();
         let geoip = FilePlan {
             file: "ru-geoip.dat".into(),
             url: "https://example.test/geoip.dat".into(),
@@ -1887,6 +1966,31 @@ mod transactional_tests {
             .unwrap();
         assert_eq!(manager.generation(), 1);
         assert!(manager.state.lock().unwrap().stored.files.is_empty());
+    }
+    #[test]
+    fn pool_quota_rejection_keeps_installed_resources_and_generation() {
+        let lab = Lab::new();
+        let mut manager = lab.manager();
+        let bytes = dat();
+        for index in 0..MAX_RETAINED_FILES {
+            fs::write(manager.assets.join(format!("retained-{index}.dat")), &bytes).unwrap();
+        }
+        let file = plan();
+        let config = json!({"dns":{"servers":[{"expectedIPs":["ext:qa.dat:us"]}]}});
+        let error = manager
+            .install_pool_files(
+                &config,
+                vec![(file, bytes.clone())],
+                &AtomicBool::new(false),
+            )
+            .unwrap_err();
+        assert_eq!(error.code, "POOL_RESOURCES");
+        assert_eq!(manager.generation(), 0);
+        assert!(!manager.assets.join("qa.dat").exists());
+        assert_eq!(
+            fs::read(manager.assets.join("retained-0.dat")).unwrap(),
+            bytes
+        );
     }
     #[test]
     fn every_preset_resource_is_catalogued_and_browsable_without_configuration() {
