@@ -1808,10 +1808,10 @@ index 0000000..922cae4
 +}
 diff --git a/app/dns/fakedns/wayrill_request_context_test.go b/app/dns/fakedns/wayrill_request_context_test.go
 new file mode 100644
-index 0000000..90392c8
+index 0000000..b28c8e8
 --- /dev/null
 +++ b/app/dns/fakedns/wayrill_request_context_test.go
-@@ -0,0 +1,90 @@
+@@ -0,0 +1,91 @@
 +package fakedns
 +
 +import (
@@ -1866,8 +1866,9 @@ index 0000000..90392c8
 +	defer server.Stop()
 +	source := &waitingFakeService{started: make(chan struct{}, 32)}
 +	command.RegisterFakeDNSServiceServer(server, source)
-+	go server.Serve(l)
-+	client := sharedTestClient(t, l.Addr().String(), strings.Repeat("a", 64)).(*wayrillRemote)
++	secret := strings.Repeat("a", 64)
++	go server.Serve(wayrillAuthenticatedListener(l, secret))
++	client := sharedTestClient(t, l.Addr().String(), secret).(*wayrillRemote)
 +	var engine dns.FakeDNSEngineContext = client
 +	ctx, cancel := context.WithCancel(context.Background())
 +	defer cancel()
@@ -2255,10 +2256,10 @@ index 0000000..249ac07
 +}
 diff --git a/app/dns/fakedns/wayrill_shared.go b/app/dns/fakedns/wayrill_shared.go
 new file mode 100644
-index 0000000..86aa3eb
+index 0000000..a3ab2b8
 --- /dev/null
 +++ b/app/dns/fakedns/wayrill_shared.go
-@@ -0,0 +1,376 @@
+@@ -0,0 +1,497 @@
 +package fakedns
 +
 +// Private Wayrill integration. The protobuf contract is shared with the general
@@ -2296,6 +2297,7 @@ index 0000000..86aa3eb
 +const wayrillFrame = 32768
 +const wayrillDeadline = 1800 * time.Millisecond
 +const wayrillAuthHeader = "x-wayrill-auth"
++const wayrillAuthPrefix = "WAYRILL-FDNS/1 "
 +
 +func wayrillEndpoint(value string) (string, string, error) {
 +	fields := strings.Split(value, ":")
@@ -2339,6 +2341,43 @@ index 0000000..86aa3eb
 +
 +// The dialer below accepts only a literal loopback endpoint, bypassing proxies.
 +func (wayrillCredential) RequireTransportSecurity() bool { return false }
++
++func wayrillDial(ctx context.Context, address, secret string) (stdnet.Conn, error) {
++	conn, err := (&stdnet.Dialer{}).DialContext(ctx, "tcp4", address)
++	if err != nil {
++		return nil, err
++	}
++	success := false
++	defer func() {
++		if !success {
++			conn.Close()
++		}
++	}()
++	deadline := time.Now().Add(wayrillDeadline)
++	if caller, ok := ctx.Deadline(); ok && caller.Before(deadline) {
++		deadline = caller
++	}
++	if err = conn.SetWriteDeadline(deadline); err != nil {
++		return nil, err
++	}
++	frame := []byte(wayrillAuthPrefix + secret + "\n")
++	for len(frame) > 0 {
++		var written int
++		written, err = conn.Write(frame)
++		if err != nil {
++			return nil, err
++		}
++		if written == 0 {
++			return nil, io.ErrShortWrite
++		}
++		frame = frame[written:]
++	}
++	if err = conn.SetWriteDeadline(time.Time{}); err != nil {
++		return nil, err
++	}
++	success = true
++	return conn, nil
++}
 +
 +type wayrillRemote struct {
 +	dns.FakeDNSEngineRev0
@@ -2384,7 +2423,7 @@ index 0000000..86aa3eb
 +		grpc.WithTransportCredentials(insecure.NewCredentials()),
 +		grpc.WithPerRPCCredentials(wayrillCredential(r.secret)),
 +		grpc.WithContextDialer(func(ctx context.Context, _ string) (stdnet.Conn, error) {
-+			return (&stdnet.Dialer{}).DialContext(ctx, "tcp4", r.address)
++			return wayrillDial(ctx, r.address, r.secret)
 +		}),
 +		grpc.WithDefaultCallOptions(grpc.MaxCallSendMsgSize(2048), grpc.MaxCallRecvMsgSize(wayrillFrame)))
 +	if err != nil {
@@ -2598,8 +2637,88 @@ index 0000000..86aa3eb
 +	return &command.ReverseLookupResponse{Domain: s.engine.GetDomainFromFakeDNS(net.IPAddress(request.Ip))}, nil
 +}
 +
++type wayrillAuthListener struct {
++	stdnet.Listener
++	expected  []byte
++	ready     chan stdnet.Conn
++	failed    chan error
++	closed    chan struct{}
++	closeOnce sync.Once
++}
++
++func wayrillAuthenticatedListener(listener stdnet.Listener, secret string) stdnet.Listener {
++	l := &wayrillAuthListener{
++		Listener: listener,
++		expected: []byte(wayrillAuthPrefix + secret + "\n"),
++		ready:    make(chan stdnet.Conn),
++		failed:   make(chan error, 1),
++		closed:   make(chan struct{}),
++	}
++	go l.accept()
++	return l
++}
++
++func (l *wayrillAuthListener) accept() {
++	for {
++		conn, err := l.Listener.Accept()
++		if err != nil {
++			select {
++			case l.failed <- err:
++			case <-l.closed:
++			}
++			return
++		}
++		go l.authenticate(conn)
++	}
++}
++
++func (l *wayrillAuthListener) authenticate(conn stdnet.Conn) {
++	accepted := false
++	defer func() {
++		if !accepted {
++			conn.Close()
++		}
++	}()
++	if err := conn.SetReadDeadline(time.Now().Add(wayrillDeadline)); err != nil {
++		return
++	}
++	preface := make([]byte, len(l.expected))
++	if _, err := io.ReadFull(conn, preface); err != nil || subtle.ConstantTimeCompare(preface, l.expected) != 1 {
++		return
++	}
++	if err := conn.SetReadDeadline(time.Time{}); err != nil {
++		return
++	}
++	select {
++	case l.ready <- conn:
++		accepted = true
++	case <-l.closed:
++	}
++}
++
++func (l *wayrillAuthListener) Accept() (stdnet.Conn, error) {
++	select {
++	case conn := <-l.ready:
++		return conn, nil
++	case err := <-l.failed:
++		return nil, err
++	case <-l.closed:
++		return nil, stdnet.ErrClosed
++	}
++}
++
++func (l *wayrillAuthListener) Close() error {
++	var err error
++	l.closeOnce.Do(func() {
++		close(l.closed)
++		err = l.Listener.Close()
++	})
++	return err
++}
++
 +// WayrillServe keeps the upstream HolderMulti authoritative: no replicas, reverse
-+// caches or additional allocation/eviction rules.
++// caches or additional allocation/eviction rules. The preface listener admits
++// only authenticated connections to the bounded gRPC connection pool.
 +func WayrillServe(listener stdnet.Listener, secret string, engine dns.FakeDNSEngineRev0) error {
 +	if _, _, err := wayrillEndpoint(listener.Addr().String() + ":" + secret); err != nil {
 +		return err
@@ -2633,19 +2752,21 @@ index 0000000..86aa3eb
 +		}))
 +	defer server.Stop()
 +	command.RegisterFakeDNSServiceServer(server, &wayrillMappingService{engine: engine, pools: wayrillPools(engine)})
-+	return server.Serve(netutil.LimitListener(listener, 64))
++	authenticated := wayrillAuthenticatedListener(listener, secret)
++	limited := netutil.LimitListener(authenticated, 64)
++	defer limited.Close()
++	return server.Serve(limited)
 +}
 diff --git a/app/dns/fakedns/wayrill_shared_test.go b/app/dns/fakedns/wayrill_shared_test.go
 new file mode 100644
-index 0000000..b9e7767
+index 0000000..a81218d
 --- /dev/null
 +++ b/app/dns/fakedns/wayrill_shared_test.go
-@@ -0,0 +1,298 @@
+@@ -0,0 +1,323 @@
 +package fakedns
 +
 +import (
 +	"context"
-+	"errors"
 +	"github.com/xtls/xray-core/app/dns/fakedns/command"
 +	"google.golang.org/grpc"
 +	"google.golang.org/grpc/codes"
@@ -2774,7 +2895,11 @@ index 0000000..b9e7767
 +
 +func TestWayrillSharedFakeDNSRejectsUnauthenticatedAndMalformedRequests(t *testing.T) {
 +	address, secret := sharedTestPool(t)
-+	conn, err := grpc.NewClient("passthrough:///"+address, grpc.WithTransportCredentials(insecure.NewCredentials()))
++	conn, err := grpc.NewClient("passthrough:///wayrill-fakedns",
++		grpc.WithTransportCredentials(insecure.NewCredentials()),
++		grpc.WithContextDialer(func(ctx context.Context, _ string) (net.Conn, error) {
++			return wayrillDial(ctx, address, secret)
++		}))
 +	if err != nil {
 +		t.Fatal(err)
 +	}
@@ -2812,6 +2937,27 @@ index 0000000..b9e7767
 +	healthy := sharedTestClient(t, address, secret)
 +	if len(healthy.GetFakeIPForDomain("healthy.example")) != 2 {
 +		t.Fatal("Rejected requests damaged the pool")
++	}
++}
++
++func TestWayrillSharedFakeDNSUnauthenticatedConnectionsDoNotConsumeAdmission(t *testing.T) {
++	address, secret := sharedTestPool(t)
++	connections := make([]net.Conn, 0, 64)
++	for i := 0; i < cap(connections); i++ {
++		conn, err := net.Dial("tcp4", address)
++		if err != nil {
++			t.Fatal(err)
++		}
++		connections = append(connections, conn)
++	}
++	t.Cleanup(func() {
++		for _, conn := range connections {
++			conn.Close()
++		}
++	})
++	client := sharedTestClient(t, address, secret)
++	if len(client.GetFakeIPForDomain("admitted.example")) != 2 {
++		t.Fatal("authenticated client was excluded by unauthenticated connections")
 +	}
 +}
 +
@@ -2881,8 +3027,9 @@ index 0000000..b9e7767
 +	defer server.Stop()
 +	source := &waitingFakeService{started: make(chan struct{}, 128)}
 +	command.RegisterFakeDNSServiceServer(server, source)
-+	go server.Serve(listener)
-+	client := sharedTestClient(t, listener.Addr().String(), strings.Repeat("a", 64)).(*wayrillRemote)
++	secret := strings.Repeat("a", 64)
++	go server.Serve(wayrillAuthenticatedListener(listener, secret))
++	client := sharedTestClient(t, listener.Addr().String(), secret).(*wayrillRemote)
 +	var group sync.WaitGroup
 +	for i := 0; i < 128; i++ {
 +		group.Add(1)
@@ -2921,8 +3068,8 @@ index 0000000..b9e7767
 +		t.Fatal(err)
 +	}
 +	client := object.(*wayrillRemote)
-+	if err := client.Start(); status.Code(errors.Unwrap(err)) != codes.Unauthenticated {
-+		t.Fatalf("wrong credential: %v", err)
++	if err = client.Start(); err == nil {
++		t.Fatal("wrong credential reached the RPC service")
 +	}
 +	if client.conn != nil || client.client.Load() != nil {
 +		t.Fatal("failed Start published a connection")
