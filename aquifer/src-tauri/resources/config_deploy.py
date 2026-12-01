@@ -256,8 +256,84 @@ def deploy_scrub(output, text):
     return [safe_line(line) for line in output.splitlines() if line.strip()][-40:]
 
 
+def deploy_strip_json_comments(text):
+    """Remove JSONC comments without changing strings or joining adjacent tokens."""
+    output = []
+    index = 0
+    while index < len(text):
+        if text[index] == '"':
+            start = index
+            index += 1
+            while index < len(text):
+                if text[index] == '\\':
+                    index += 2
+                elif text[index] == '"':
+                    index += 1
+                    break
+                else:
+                    index += 1
+            output.append(text[start:index])
+        elif text.startswith('//', index):
+            end = text.find('\n', index + 2)
+            end = len(text) if end < 0 else end
+            output.append(' ' * (end - index))
+            index = end
+        elif text.startswith('/*', index):
+            end = text.find('*/', index + 2)
+            if end < 0:
+                raise ValueError('Unterminated JSON comment.')
+            end += 2
+            output.append(''.join('\n' if char == '\n' else ' ' for char in text[index:end]))
+            index = end
+        else:
+            output.append(text[index])
+            index += 1
+    return ''.join(output)
+
+
+def deploy_validation_data(data):
+    """Build the side-effect-free JSON sent to Xray test mode."""
+    def object_without_duplicates(pairs):
+        value = {}
+        for key, item in pairs:
+            if key in value:
+                raise ValueError('Duplicate JSON property.')
+            value[key] = item
+        return value
+
+    text = data.decode('utf-8-sig', 'strict')
+    config = json.loads(deploy_strip_json_comments(text),
+                        object_pairs_hook=object_without_duplicates)
+    if not isinstance(config, dict):
+        raise ValueError('The Xray configuration must be an object.')
+    logs = [(key, value) for key, value in config.items() if key.casefold() == 'log']
+    for root_key, log in logs:
+        if log is None:
+            config[root_key] = {'access': 'none', 'error': 'none'}
+            continue
+        if not isinstance(log, dict):
+            raise ValueError('The Xray log configuration must be an object.')
+        present = set()
+        for key in list(log):
+            destination = key.casefold()
+            if destination in ('access', 'error'):
+                log[key] = 'none'
+                present.add(destination)
+        for destination in ('access', 'error'):
+            if destination not in present:
+                log[destination] = 'none'
+    if not logs:
+        config['log'] = {'access': 'none', 'error': 'none'}
+    return json.dumps(config, ensure_ascii=True, allow_nan=False,
+                      separators=(',', ':')).encode('utf-8')
+
+
 def deploy_test(context, data):
     import resource
+    try:
+        validation_data = deploy_validation_data(data)
+    except (UnicodeDecodeError, ValueError, RecursionError):
+        return False, ['The draft must be a JSON or JSONC object with an object-valued log section.'], None
     if not shutil.which('setpriv'):
         raise ActionError('CONFIG_TOOLS', 'Validation requires the server’s setpriv utility (util-linux).')
     args = []
@@ -275,7 +351,7 @@ def deploy_test(context, data):
     # become a world-readable temporary file or a journal command line.
     with os.fdopen(os.memfd_create('wayrill-validation', os.MFD_CLOEXEC), 'w+b') as output:
         try:
-            result = subprocess.run(args, input=data, stdout=output, stderr=subprocess.STDOUT,
+            result = subprocess.run(args, input=validation_data, stdout=output, stderr=subprocess.STDOUT,
                                     cwd='/proc/{}/cwd'.format(context['pid']), env=context['environment'],
                                     timeout=25, preexec_fn=limits)
             code = result.returncode

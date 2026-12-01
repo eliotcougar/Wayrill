@@ -252,6 +252,61 @@ class DeploymentTests(unittest.TestCase):
         for secret in ('socks-pass', 'inline-key', 'abcd1234', 'fictional-private-mlkem'):
             self.assertNotIn(secret, result)
 
+    def test_validation_projection_disables_every_log_destination(self):
+        candidate = b'''{
+          // Keep comments valid for unchanged, layout-only deployments.
+          "log": {"access": "/tmp/access", "Error": "/tmp/error", "loglevel": "debug"},
+          "LOG": {"Access": "/tmp/alias-access", "error": "/tmp/alias-error", "dnsLog": true},
+          "outbounds": [{"protocol": "freedom"}]
+        }'''
+        projected = json.loads(self.ns['deploy_validation_data'](candidate))
+        self.assertEqual(projected['log'], {
+            'access': 'none', 'Error': 'none', 'loglevel': 'debug',
+        })
+        self.assertEqual(projected['LOG'], {
+            'Access': 'none', 'error': 'none', 'dnsLog': True,
+        })
+        self.assertEqual(projected['outbounds'], [{'protocol': 'freedom'}])
+
+    def test_validation_projection_adds_disabled_destinations_when_log_is_absent_or_null(self):
+        projected = json.loads(self.ns['deploy_validation_data'](b'{"inbounds":[]}'))
+        self.assertEqual(projected, {
+            'inbounds': [], 'log': {'access': 'none', 'error': 'none'},
+        })
+        projected = json.loads(self.ns['deploy_validation_data'](b'{"log":null}'))
+        self.assertEqual(projected, {'log': {'access': 'none', 'error': 'none'}})
+
+    def test_xray_receives_projection_instead_of_original_log_paths(self):
+        captured = {}
+        def run(args, **kwargs):
+            captured['input'] = kwargs['input']
+            kwargs['stdout'].write(b'Xray 26.11.9\n')
+            return types.SimpleNamespace(returncode=0)
+        context = dict(pid=123, uid=1000, gid=1000, groups=[], executable='/usr/bin/xray',
+                       environment={})
+        candidate = b'{"log":{"access":"/tmp/access","error":"/tmp/error","loglevel":"info"}}'
+        with patch.object(self.ns['shutil'], 'which', return_value='/usr/bin/setpriv'), \
+             patch.object(os, 'readlink', return_value='same-mount'), \
+             patch.object(self.ns['subprocess'], 'run', side_effect=run):
+            valid, _, version = self.ns['deploy_test'](context, candidate)
+        self.assertTrue(valid)
+        self.assertEqual(version, '26.11.9')
+        self.assertEqual(json.loads(captured['input'])['log'], {
+            'access': 'none', 'error': 'none', 'loglevel': 'info',
+        })
+        self.assertIn(b'/tmp/access', candidate)
+
+    def test_validation_rejects_unsafe_log_shape_before_starting_xray(self):
+        with patch.object(self.ns['subprocess'], 'run') as run:
+            valid, lines, version = self.ns['deploy_test'](
+                dict(pid=123, uid=0, gid=0, groups=[], executable='/usr/bin/xray', environment={}),
+                b'{"log":"/tmp/attacker-selected"}',
+            )
+        self.assertFalse(valid)
+        self.assertIsNone(version)
+        self.assertIn('object-valued log section', lines[0])
+        run.assert_not_called()
+
     def test_corrupted_candidate_is_rejected_before_replacement(self):
         (self.plan_dir / 'candidate.json').write_bytes(b'corrupt')
         with self.assertRaises(self.ns['ActionError']) as error:
