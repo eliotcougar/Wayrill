@@ -21,6 +21,24 @@ CONFIG_LIMIT = 16 * 1024 * 1024
 CONFIG_PLAN_SECONDS = 15 * 60
 RESTORE_RETRY_DELAYS = (2, 5)
 BOOT_UNITS = '/etc/systemd/system'
+DEPLOY_PRIVILEGED_ENVIRONMENT = {
+    'PATH': '/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin',
+    'LANG': 'C',
+    'LC_ALL': 'C',
+}
+DEPLOY_ROOT_XRAY_ENVIRONMENT = {
+    'XRAY_LOCATION_ASSET', 'xray.location.asset',
+    'XRAY_LOCATION_CERT', 'xray.location.cert',
+    'XRAY_LOCATION_CONFIG', 'xray.location.config',
+    'XRAY_LOCATION_CONFDIR', 'xray.location.confdir',
+    'SSL_CERT_FILE', 'SSL_CERT_DIR', 'TZ',
+}
+DEPLOY_EXEC_ENVIRONMENT = (
+    'import json, os, sys\n'
+    'with open(int(sys.argv[1]), encoding="utf-8") as source:\n'
+    '    environment = json.load(source)\n'
+    'os.execve(sys.argv[2], sys.argv[2:], environment)\n'
+)
 
 
 def deploy_guard_paths(identifier, service):
@@ -256,27 +274,120 @@ def deploy_scrub(output, text):
     return [safe_line(line) for line in output.splitlines() if line.strip()][-40:]
 
 
+def deploy_strip_json_comments(text):
+    """Remove JSONC comments without changing strings or joining adjacent tokens."""
+    output = []
+    start = 0
+    index = 0
+    while index < len(text):
+        if text[index] == '"':
+            index += 1
+            while index < len(text):
+                if text[index] == '\\':
+                    index += 2
+                elif text[index] == '"':
+                    index += 1
+                    break
+                else:
+                    index += 1
+        elif text.startswith('//', index):
+            output.extend((text[start:index], ' '))
+            index += 2
+            while index < len(text) and text[index] not in '\r\n':
+                index += 1
+            start = index
+        elif text.startswith('/*', index):
+            end = text.find('*/', index + 2)
+            if end < 0:
+                raise ValueError('Unterminated JSON comment.')
+            output.extend((text[start:index], ' '))
+            index = start = end + 2
+        else:
+            index += 1
+    output.append(text[start:])
+    return ''.join(output)
+
+
+def deploy_validation_data(data):
+    """Build the side-effect-free JSON sent to Xray test mode."""
+    def object_without_duplicates(pairs):
+        value = {}
+        for key, item in pairs:
+            if key in value:
+                raise ValueError('Duplicate JSON property.')
+            value[key] = item
+        return value
+
+    text = data.decode('utf-8-sig', 'strict')
+    config = json.loads(deploy_strip_json_comments(text),
+                        object_pairs_hook=object_without_duplicates)
+    if not isinstance(config, dict):
+        raise ValueError('The Xray configuration must be an object.')
+    logs = [(key, value) for key, value in config.items() if key.casefold() == 'log']
+    for root_key, log in logs:
+        if log is None:
+            config[root_key] = {'access': 'none', 'error': 'none'}
+            continue
+        if not isinstance(log, dict):
+            raise ValueError('The Xray log configuration must be an object.')
+        present = set()
+        for key in list(log):
+            destination = key.casefold()
+            if destination in ('access', 'error'):
+                if log[key] is not None and not isinstance(log[key], str):
+                    raise ValueError('Xray log destinations must be strings.')
+                log[key] = 'none'
+                present.add(destination)
+        for destination in ('access', 'error'):
+            if destination not in present:
+                log[destination] = 'none'
+    if not logs:
+        config['log'] = {'access': 'none', 'error': 'none'}
+    return json.dumps(config, ensure_ascii=True, allow_nan=False,
+                      separators=(',', ':')).encode('utf-8')
+
+
 def deploy_test(context, data):
+    try:
+        validation_data = deploy_validation_data(data)
+    except (ValueError, RecursionError):
+        return False, ['The draft must be a JSON or JSONC object with a valid log section. Log destinations must be strings.'], None
     import resource
-    if not shutil.which('setpriv'):
+    trusted_path = DEPLOY_PRIVILEGED_ENVIRONMENT['PATH']
+    setpriv = shutil.which('setpriv', path=trusted_path)
+    if not setpriv:
         raise ActionError('CONFIG_TOOLS', 'Validation requires the server’s setpriv utility (util-linux).')
     args = []
     if os.readlink('/proc/self/ns/mnt') != os.readlink('/proc/{}/ns/mnt'.format(context['pid'])):
-        if not shutil.which('nsenter'):
+        nsenter = shutil.which('nsenter', path=trusted_path)
+        if not nsenter:
             raise ActionError('CONFIG_TOOLS', 'Validation of this service requires nsenter (util-linux).')
-        args = [shutil.which('nsenter'), '--target', str(context['pid']), '--mount', '--']
-    args += [shutil.which('setpriv'), '--reuid=' + str(context['uid']), '--regid=' + str(context['gid'])]
+        args = [nsenter, '--target', str(context['pid']), '--mount', '--']
+    args += [setpriv, '--no-new-privs', '--inh-caps=-all', '--ambient-caps=-all',
+             '--reuid=' + str(context['uid']), '--regid=' + str(context['gid'])]
     args += ['--groups=' + ','.join(map(str, context['groups']))] if context['groups'] else ['--clear-groups']
-    args += ['--', context['executable'], 'run', '-test', '-format', 'json', '-config', 'stdin:']
     def limits():
         resource.setrlimit(resource.RLIMIT_FSIZE, (512 * 1024, 512 * 1024))
         resource.setrlimit(resource.RLIMIT_CPU, (20, 20))
-    # Anonymous memory-backed output; rejected configs and credentials never
-    # become a world-readable temporary file or a journal command line.
-    with os.fdopen(os.memfd_create('wayrill-validation', os.MFD_CLOEXEC), 'w+b') as output:
+    # The root-side namespace and identity transition sees only fixed values.
+    # Restore the environment after switching identity. A root-owned Xray can
+    # retain its configured data locations without inheriting loader settings.
+    target_environment = context['environment']
+    if context['uid'] == 0:
+        target_environment = {**DEPLOY_PRIVILEGED_ENVIRONMENT, **{
+            key: value for key, value in target_environment.items() if key in DEPLOY_ROOT_XRAY_ENVIRONMENT
+        }}
+    with os.fdopen(os.memfd_create('wayrill-validation-env', os.MFD_CLOEXEC), 'w+b') as environment, \
+         os.fdopen(os.memfd_create('wayrill-validation', os.MFD_CLOEXEC), 'w+b') as output:
+        environment.write(json.dumps(target_environment, ensure_ascii=True).encode('ascii'))
+        environment.seek(0)
+        args += ['--', sys.executable, '-I', '-c', DEPLOY_EXEC_ENVIRONMENT,
+                 str(environment.fileno()), context['executable'],
+                 'run', '-test', '-format', 'json', '-config', 'stdin:']
         try:
-            result = subprocess.run(args, input=data, stdout=output, stderr=subprocess.STDOUT,
-                                    cwd='/proc/{}/cwd'.format(context['pid']), env=context['environment'],
+            result = subprocess.run(args, input=validation_data, stdout=output, stderr=subprocess.STDOUT,
+                                    cwd='/proc/{}/cwd'.format(context['pid']),
+                                    env=DEPLOY_PRIVILEGED_ENVIRONMENT, pass_fds=(environment.fileno(),),
                                     timeout=25, preexec_fn=limits)
             code = result.returncode
         except subprocess.TimeoutExpired:
