@@ -1,3 +1,21 @@
+diff --git a/app/dispatcher/default.go b/app/dispatcher/default.go
+index cae9735..7a78317 100644
+--- a/app/dispatcher/default.go
++++ b/app/dispatcher/default.go
+@@ -432,6 +432,13 @@ func sniffer(ctx context.Context, cReader *cachedReader, metadataOnly bool, netw
+ }
+ 
+ func (d *DefaultDispatcher) routedDispatch(ctx context.Context, link *transport.Link, destination net.Destination) {
++	if content := session.ContentFromContext(ctx); content != nil &&
++		content.SniffingRequest.Enabled && unresolvedFakeDNS(d.fdns, content.SniffingRequest, destination.Address) {
++		errors.LogWarning(ctx, "FakeDNS could not recover a domain for ", destination)
++		common.Interrupt(link.Reader)
++		common.Interrupt(link.Writer)
++		return
++	}
+ 	outbounds := session.OutboundsFromContext(ctx)
+ 	ob := outbounds[len(outbounds)-1]
+ 
 diff --git a/app/dispatcher/fakednssniffer.go b/app/dispatcher/fakednssniffer.go
 index 9476288..982cc82 100644
 --- a/app/dispatcher/fakednssniffer.go
@@ -83,6 +101,53 @@ index d6acf0d..5ff367a 100644
  			return result, nil
  		}
  	}
+diff --git a/app/dispatcher/wayrill_fakedns_dispatch_test.go b/app/dispatcher/wayrill_fakedns_dispatch_test.go
+new file mode 100644
+index 0000000..13ad8f9
+--- /dev/null
++++ b/app/dispatcher/wayrill_fakedns_dispatch_test.go
+@@ -0,0 +1,41 @@
++package dispatcher
++
++import (
++	"context"
++	"testing"
++
++	"github.com/xtls/xray-core/common/buf"
++	"github.com/xtls/xray-core/common/net"
++	"github.com/xtls/xray-core/common/session"
++	"github.com/xtls/xray-core/features/dns"
++	"github.com/xtls/xray-core/transport"
++	"github.com/xtls/xray-core/transport/pipe"
++)
++
++type fakeDNSDispatchPool struct {
++	dns.FakeDNSEngineRev0
++	address net.Address
++}
++
++func (e fakeDNSDispatchPool) IsIPInIPPool(address net.Address) bool { return address == e.address }
++
++func TestUnresolvedSyntheticTargetStopsBeforeRouting(t *testing.T) {
++	target := net.TCPDestination(net.ParseAddress("198.18.0.10"), 443)
++	pool := fakeDNSDispatchPool{address: target.Address}
++	d := &DefaultDispatcher{fdns: pool}
++	sniffing := session.SniffingRequest{Enabled: true, OverrideDestinationForProtocol: []string{"fakedns"}}
++	ctx := session.ContextWithContent(context.Background(), &session.Content{SniffingRequest: sniffing})
++	uplink, write := pipe.New()
++	downlink, reply := pipe.New()
++	d.routedDispatch(ctx, &transport.Link{Reader: uplink, Writer: reply}, target)
++	if err := write.WriteMultiBuffer(buf.MultiBuffer{buf.FromBytes([]byte("data"))}); err == nil {
++		t.Fatal("dispatch left the rejected synthetic target's uplink open")
++	}
++	if data, err := downlink.ReadMultiBuffer(); err == nil {
++		buf.ReleaseMulti(data)
++		t.Fatal("dispatch left the rejected synthetic target's downlink open")
++	}
++	if unresolvedFakeDNS(pool, sniffing, net.ParseAddress("recovered.example")) {
++		t.Fatal("dispatch rejected a recovered domain")
++	}
++}
 diff --git a/app/dns/cache_controller.go b/app/dns/cache_controller.go
 index 6e2fd6c..8695a40 100644
 --- a/app/dns/cache_controller.go
@@ -1575,6 +1640,15 @@ index 0000000..6cca61d
 +		t.Fatalf("partial initialization published stats: %+v", stats)
 +	}
 +}
+diff --git a/app/dns/fakedns/wayrill_export_test.go b/app/dns/fakedns/wayrill_export_test.go
+new file mode 100644
+index 0000000..c532bad
+--- /dev/null
++++ b/app/dns/fakedns/wayrill_export_test.go
+@@ -0,0 +1,3 @@
++package fakedns
++
++var WayrillTestAuthListener = wayrillAuthenticatedListener
 diff --git a/app/dns/fakedns/wayrill_lifecycle_test.go b/app/dns/fakedns/wayrill_lifecycle_test.go
 new file mode 100644
 index 0000000..ec94dd1
@@ -1627,10 +1701,10 @@ index 0000000..ec94dd1
 +}
 diff --git a/app/dns/fakedns/wayrill_native_context_test.go b/app/dns/fakedns/wayrill_native_context_test.go
 new file mode 100644
-index 0000000..922cae4
+index 0000000..7a7a1ff
 --- /dev/null
 +++ b/app/dns/fakedns/wayrill_native_context_test.go
-@@ -0,0 +1,175 @@
+@@ -0,0 +1,176 @@
 +package fakedns_test
 +
 +import (
@@ -1691,9 +1765,10 @@ index 0000000..922cae4
 +	}
 +	g := grpc.NewServer()
 +	command.RegisterFakeDNSServiceServer(g, backend)
-+	go g.Serve(l)
++	secret := strings.Repeat("a", 64)
++	go g.Serve(fakedns.WayrillTestAuthListener(l, secret))
 +	t.Cleanup(g.Stop)
-+	t.Setenv("WAYRILL_FAKEDNS", l.Addr().String()+":"+strings.Repeat("a", 64))
++	t.Setenv("WAYRILL_FAKEDNS", l.Addr().String()+":"+secret)
 +	instance, err := core.New(&core.Config{App: []*serial.TypedMessage{serial.ToTypedMessage(&fakedns.FakeDnsPoolMulti{
 +		Pools: []*fakedns.FakeDnsPool{{IpPool: "198.18.0.0/24", LruSize: 4}},
 +	})}})
@@ -1808,10 +1883,10 @@ index 0000000..922cae4
 +}
 diff --git a/app/dns/fakedns/wayrill_request_context_test.go b/app/dns/fakedns/wayrill_request_context_test.go
 new file mode 100644
-index 0000000..90392c8
+index 0000000..b28c8e8
 --- /dev/null
 +++ b/app/dns/fakedns/wayrill_request_context_test.go
-@@ -0,0 +1,90 @@
+@@ -0,0 +1,91 @@
 +package fakedns
 +
 +import (
@@ -1866,8 +1941,9 @@ index 0000000..90392c8
 +	defer server.Stop()
 +	source := &waitingFakeService{started: make(chan struct{}, 32)}
 +	command.RegisterFakeDNSServiceServer(server, source)
-+	go server.Serve(l)
-+	client := sharedTestClient(t, l.Addr().String(), strings.Repeat("a", 64)).(*wayrillRemote)
++	secret := strings.Repeat("a", 64)
++	go server.Serve(wayrillAuthenticatedListener(l, secret))
++	client := sharedTestClient(t, l.Addr().String(), secret).(*wayrillRemote)
 +	var engine dns.FakeDNSEngineContext = client
 +	ctx, cancel := context.WithCancel(context.Background())
 +	defer cancel()
@@ -2255,10 +2331,10 @@ index 0000000..249ac07
 +}
 diff --git a/app/dns/fakedns/wayrill_shared.go b/app/dns/fakedns/wayrill_shared.go
 new file mode 100644
-index 0000000..86aa3eb
+index 0000000..a322242
 --- /dev/null
 +++ b/app/dns/fakedns/wayrill_shared.go
-@@ -0,0 +1,376 @@
+@@ -0,0 +1,512 @@
 +package fakedns
 +
 +// Private Wayrill integration. The protobuf contract is shared with the general
@@ -2296,6 +2372,8 @@ index 0000000..86aa3eb
 +const wayrillFrame = 32768
 +const wayrillDeadline = 1800 * time.Millisecond
 +const wayrillAuthHeader = "x-wayrill-auth"
++const wayrillAuthPrefix = "WAYRILL-FDNS/1 "
++const wayrillPendingPrefaces = 128
 +
 +func wayrillEndpoint(value string) (string, string, error) {
 +	fields := strings.Split(value, ":")
@@ -2339,6 +2417,43 @@ index 0000000..86aa3eb
 +
 +// The dialer below accepts only a literal loopback endpoint, bypassing proxies.
 +func (wayrillCredential) RequireTransportSecurity() bool { return false }
++
++func wayrillDial(ctx context.Context, address, secret string) (stdnet.Conn, error) {
++	conn, err := (&stdnet.Dialer{}).DialContext(ctx, "tcp4", address)
++	if err != nil {
++		return nil, err
++	}
++	success := false
++	defer func() {
++		if !success {
++			conn.Close()
++		}
++	}()
++	deadline := time.Now().Add(wayrillDeadline)
++	if caller, ok := ctx.Deadline(); ok && caller.Before(deadline) {
++		deadline = caller
++	}
++	if err = conn.SetWriteDeadline(deadline); err != nil {
++		return nil, err
++	}
++	frame := []byte(wayrillAuthPrefix + secret + "\n")
++	for len(frame) > 0 {
++		var written int
++		written, err = conn.Write(frame)
++		if err != nil {
++			return nil, err
++		}
++		if written == 0 {
++			return nil, io.ErrShortWrite
++		}
++		frame = frame[written:]
++	}
++	if err = conn.SetWriteDeadline(time.Time{}); err != nil {
++		return nil, err
++	}
++	success = true
++	return conn, nil
++}
 +
 +type wayrillRemote struct {
 +	dns.FakeDNSEngineRev0
@@ -2384,7 +2499,7 @@ index 0000000..86aa3eb
 +		grpc.WithTransportCredentials(insecure.NewCredentials()),
 +		grpc.WithPerRPCCredentials(wayrillCredential(r.secret)),
 +		grpc.WithContextDialer(func(ctx context.Context, _ string) (stdnet.Conn, error) {
-+			return (&stdnet.Dialer{}).DialContext(ctx, "tcp4", r.address)
++			return wayrillDial(ctx, r.address, r.secret)
 +		}),
 +		grpc.WithDefaultCallOptions(grpc.MaxCallSendMsgSize(2048), grpc.MaxCallRecvMsgSize(wayrillFrame)))
 +	if err != nil {
@@ -2598,8 +2713,102 @@ index 0000000..86aa3eb
 +	return &command.ReverseLookupResponse{Domain: s.engine.GetDomainFromFakeDNS(net.IPAddress(request.Ip))}, nil
 +}
 +
++type wayrillAuthListener struct {
++	stdnet.Listener
++	expected  []byte
++	pending   chan struct{}
++	ready     chan stdnet.Conn
++	failed    chan error
++	closed    chan struct{}
++	closeOnce sync.Once
++}
++
++func wayrillAuthenticatedListener(listener stdnet.Listener, secret string) stdnet.Listener {
++	l := &wayrillAuthListener{
++		Listener: listener,
++		expected: []byte(wayrillAuthPrefix + secret + "\n"),
++		pending:  make(chan struct{}, wayrillPendingPrefaces),
++		ready:    make(chan stdnet.Conn),
++		failed:   make(chan error),
++		closed:   make(chan struct{}),
++	}
++	go l.accept()
++	return l
++}
++
++func (l *wayrillAuthListener) accept() {
++	for {
++		conn, err := l.Listener.Accept()
++		if err != nil {
++			select {
++			case l.failed <- err:
++			case <-l.closed:
++				return
++			}
++			// Let the gRPC accept loop apply its normal retry backoff.
++			if temporary, ok := err.(interface{ Temporary() bool }); ok && temporary.Temporary() {
++				continue
++			}
++			l.Close()
++			return
++		}
++		select {
++		case l.pending <- struct{}{}:
++			go l.authenticate(conn)
++		default:
++			conn.Close()
++		}
++	}
++}
++
++func (l *wayrillAuthListener) authenticate(conn stdnet.Conn) {
++	defer func() { <-l.pending }()
++	accepted := false
++	defer func() {
++		if !accepted {
++			conn.Close()
++		}
++	}()
++	if err := conn.SetReadDeadline(time.Now().Add(wayrillDeadline)); err != nil {
++		return
++	}
++	preface := make([]byte, len(l.expected))
++	if _, err := io.ReadFull(conn, preface); err != nil || subtle.ConstantTimeCompare(preface, l.expected) != 1 {
++		return
++	}
++	if err := conn.SetReadDeadline(time.Time{}); err != nil {
++		return
++	}
++	select {
++	case l.ready <- conn:
++		accepted = true
++	case <-l.closed:
++	}
++}
++
++func (l *wayrillAuthListener) Accept() (stdnet.Conn, error) {
++	select {
++	case conn := <-l.ready:
++		return conn, nil
++	case err := <-l.failed:
++		return nil, err
++	case <-l.closed:
++		return nil, stdnet.ErrClosed
++	}
++}
++
++func (l *wayrillAuthListener) Close() error {
++	var err error
++	l.closeOnce.Do(func() {
++		close(l.closed)
++		err = l.Listener.Close()
++	})
++	return err
++}
++
 +// WayrillServe keeps the upstream HolderMulti authoritative: no replicas, reverse
-+// caches or additional allocation/eviction rules.
++// caches or additional allocation/eviction rules. The preface listener admits
++// only authenticated connections to the bounded gRPC connection pool.
 +func WayrillServe(listener stdnet.Listener, secret string, engine dns.FakeDNSEngineRev0) error {
 +	if _, _, err := wayrillEndpoint(listener.Addr().String() + ":" + secret); err != nil {
 +		return err
@@ -2633,19 +2842,21 @@ index 0000000..86aa3eb
 +		}))
 +	defer server.Stop()
 +	command.RegisterFakeDNSServiceServer(server, &wayrillMappingService{engine: engine, pools: wayrillPools(engine)})
-+	return server.Serve(netutil.LimitListener(listener, 64))
++	authenticated := wayrillAuthenticatedListener(listener, secret)
++	limited := netutil.LimitListener(authenticated, 64)
++	defer limited.Close()
++	return server.Serve(limited)
 +}
 diff --git a/app/dns/fakedns/wayrill_shared_test.go b/app/dns/fakedns/wayrill_shared_test.go
 new file mode 100644
-index 0000000..b9e7767
+index 0000000..5ffdfbe
 --- /dev/null
 +++ b/app/dns/fakedns/wayrill_shared_test.go
-@@ -0,0 +1,298 @@
+@@ -0,0 +1,302 @@
 +package fakedns
 +
 +import (
 +	"context"
-+	"errors"
 +	"github.com/xtls/xray-core/app/dns/fakedns/command"
 +	"google.golang.org/grpc"
 +	"google.golang.org/grpc/codes"
@@ -2774,7 +2985,11 @@ index 0000000..b9e7767
 +
 +func TestWayrillSharedFakeDNSRejectsUnauthenticatedAndMalformedRequests(t *testing.T) {
 +	address, secret := sharedTestPool(t)
-+	conn, err := grpc.NewClient("passthrough:///"+address, grpc.WithTransportCredentials(insecure.NewCredentials()))
++	conn, err := grpc.NewClient("passthrough:///wayrill-fakedns",
++		grpc.WithTransportCredentials(insecure.NewCredentials()),
++		grpc.WithContextDialer(func(ctx context.Context, _ string) (net.Conn, error) {
++			return wayrillDial(ctx, address, secret)
++		}))
 +	if err != nil {
 +		t.Fatal(err)
 +	}
@@ -2881,8 +3096,9 @@ index 0000000..b9e7767
 +	defer server.Stop()
 +	source := &waitingFakeService{started: make(chan struct{}, 128)}
 +	command.RegisterFakeDNSServiceServer(server, source)
-+	go server.Serve(listener)
-+	client := sharedTestClient(t, listener.Addr().String(), strings.Repeat("a", 64)).(*wayrillRemote)
++	secret := strings.Repeat("a", 64)
++	go server.Serve(wayrillAuthenticatedListener(listener, secret))
++	client := sharedTestClient(t, listener.Addr().String(), secret).(*wayrillRemote)
 +	var group sync.WaitGroup
 +	for i := 0; i < 128; i++ {
 +		group.Add(1)
@@ -2921,8 +3137,8 @@ index 0000000..b9e7767
 +		t.Fatal(err)
 +	}
 +	client := object.(*wayrillRemote)
-+	if err := client.Start(); status.Code(errors.Unwrap(err)) != codes.Unauthenticated {
-+		t.Fatalf("wrong credential: %v", err)
++	if err = client.Start(); err == nil {
++		t.Fatal("wrong credential reached the RPC service")
 +	}
 +	if client.conn != nil || client.client.Load() != nil {
 +		t.Fatal("failed Start published a connection")
@@ -3217,6 +3433,19 @@ index cbd2f03..0aace3f 100644
  		rTTL = 1
  	}
  
+diff --git a/app/dns/nameserver_doh.go b/app/dns/nameserver_doh.go
+index ed7f184..f9654a7 100644
+--- a/app/dns/nameserver_doh.go
++++ b/app/dns/nameserver_doh.go
+@@ -218,7 +218,7 @@ func (s *DoHNameServer) sendQuery(ctx context.Context, noResponseErrCh chan<- er
+ 				}
+ 				return
+ 			}
+-			s.cacheController.updateRecord(r, rec)
++			s.cacheController.updateRecord(dnsCtx, r, rec)
+ 		}(req)
+ 	}
+ }
 diff --git a/app/dns/nameserver_fakedns.go b/app/dns/nameserver_fakedns.go
 index f2127c9..72728dd 100644
 --- a/app/dns/nameserver_fakedns.go
@@ -3244,6 +3473,19 @@ index f2127c9..72728dd 100644
  		ips = fkr0.GetFakeIPForDomain3(domain, opt.IPv4Enable, opt.IPv6Enable)
  	} else {
  		ips = f.fakeDNSEngine.GetFakeIPForDomain(domain)
+diff --git a/app/dns/nameserver_quic.go b/app/dns/nameserver_quic.go
+index 058d25b..183fa02 100644
+--- a/app/dns/nameserver_quic.go
++++ b/app/dns/nameserver_quic.go
+@@ -204,7 +204,7 @@ func (s *QUICNameServer) sendQuery(ctx context.Context, noResponseErrCh chan<- e
+ 				}
+ 				return
+ 			}
+-			s.cacheController.updateRecord(r, rec)
++			s.cacheController.updateRecord(dnsCtx, r, rec)
+ 		}(req)
+ 	}
+ }
 diff --git a/app/dns/nameserver_tcp.go b/app/dns/nameserver_tcp.go
 index 185dbad..3b588be 100644
 --- a/app/dns/nameserver_tcp.go
@@ -3266,6 +3508,29 @@ index 185dbad..3b588be 100644
  		}(req)
  	}
  }
+diff --git a/app/dns/nameserver_udp.go b/app/dns/nameserver_udp.go
+index 7761662..f6f3d42 100644
+--- a/app/dns/nameserver_udp.go
++++ b/app/dns/nameserver_udp.go
+@@ -114,6 +114,9 @@ func (s *ClassicNameServer) HandleResponse(ctx context.Context, packet *udp_prot
+ 		errors.LogErrorInner(ctx, err, s.Name(), " cannot find the pending request")
+ 		return
+ 	}
++	if req.ctx.Err() != nil {
++		return
++	}
+ 
+ 	// if truncated, retry with EDNS0 option(udp payload size: 1350)
+ 	if ipRec.RawHeader.Truncated {
+@@ -136,7 +139,7 @@ func (s *ClassicNameServer) HandleResponse(ctx context.Context, packet *udp_prot
+ 		}
+ 	}
+ 
+-	s.cacheController.updateRecord(&req.dnsRequest, ipRec)
++	s.cacheController.updateRecord(req.ctx, &req.dnsRequest, ipRec)
+ }
+ 
+ func (s *ClassicNameServer) newReqID() uint16 {
 diff --git a/app/dns/query_group.go b/app/dns/query_group.go
 new file mode 100644
 index 0000000..5a9cf47
@@ -4104,117 +4369,3 @@ index 712197b..2ff794f 100644
  	outbounds := session.OutboundsFromContext(ctx)
  	ob := outbounds[len(outbounds)-1]
  	if !ob.Target.IsValid() {
-diff --git a/app/dispatcher/default.go b/app/dispatcher/default.go
-index 38f3ce8..9e0b9db 100644
---- a/app/dispatcher/default.go
-+++ b/app/dispatcher/default.go
-@@ -432,6 +432,13 @@ func sniffer(ctx context.Context, cReader *cachedReader, metadataOnly bool, netw
- }
- 
- func (d *DefaultDispatcher) routedDispatch(ctx context.Context, link *transport.Link, destination net.Destination) {
-+	if content := session.ContentFromContext(ctx); content != nil &&
-+		content.SniffingRequest.Enabled && unresolvedFakeDNS(d.fdns, content.SniffingRequest, destination.Address) {
-+		errors.LogWarning(ctx, "FakeDNS could not recover a domain for ", destination)
-+		common.Interrupt(link.Reader)
-+		common.Interrupt(link.Writer)
-+		return
-+	}
- 	outbounds := session.OutboundsFromContext(ctx)
- 	ob := outbounds[len(outbounds)-1]
- 
-diff --git a/app/dispatcher/wayrill_fakedns_dispatch_test.go b/app/dispatcher/wayrill_fakedns_dispatch_test.go
-new file mode 100644
-index 0000000..13ad8f9
---- /dev/null
-+++ b/app/dispatcher/wayrill_fakedns_dispatch_test.go
-@@ -0,0 +1,41 @@
-+package dispatcher
-+
-+import (
-+	"context"
-+	"testing"
-+
-+	"github.com/xtls/xray-core/common/buf"
-+	"github.com/xtls/xray-core/common/net"
-+	"github.com/xtls/xray-core/common/session"
-+	"github.com/xtls/xray-core/features/dns"
-+	"github.com/xtls/xray-core/transport"
-+	"github.com/xtls/xray-core/transport/pipe"
-+)
-+
-+type fakeDNSDispatchPool struct {
-+	dns.FakeDNSEngineRev0
-+	address net.Address
-+}
-+
-+func (e fakeDNSDispatchPool) IsIPInIPPool(address net.Address) bool { return address == e.address }
-+
-+func TestUnresolvedSyntheticTargetStopsBeforeRouting(t *testing.T) {
-+	target := net.TCPDestination(net.ParseAddress("198.18.0.10"), 443)
-+	pool := fakeDNSDispatchPool{address: target.Address}
-+	d := &DefaultDispatcher{fdns: pool}
-+	sniffing := session.SniffingRequest{Enabled: true, OverrideDestinationForProtocol: []string{"fakedns"}}
-+	ctx := session.ContextWithContent(context.Background(), &session.Content{SniffingRequest: sniffing})
-+	uplink, write := pipe.New()
-+	downlink, reply := pipe.New()
-+	d.routedDispatch(ctx, &transport.Link{Reader: uplink, Writer: reply}, target)
-+	if err := write.WriteMultiBuffer(buf.MultiBuffer{buf.FromBytes([]byte("data"))}); err == nil {
-+		t.Fatal("dispatch left the rejected synthetic target's uplink open")
-+	}
-+	if data, err := downlink.ReadMultiBuffer(); err == nil {
-+		buf.ReleaseMulti(data)
-+		t.Fatal("dispatch left the rejected synthetic target's downlink open")
-+	}
-+	if unresolvedFakeDNS(pool, sniffing, net.ParseAddress("recovered.example")) {
-+		t.Fatal("dispatch rejected a recovered domain")
-+	}
-+}
-diff --git a/app/dns/nameserver_doh.go b/app/dns/nameserver_doh.go
-index ed7f184..f9654a7 100644
---- a/app/dns/nameserver_doh.go
-+++ b/app/dns/nameserver_doh.go
-@@ -218,7 +218,7 @@ func (s *DoHNameServer) sendQuery(ctx context.Context, noResponseErrCh chan<- er
- 				}
- 				return
- 			}
--			s.cacheController.updateRecord(r, rec)
-+			s.cacheController.updateRecord(dnsCtx, r, rec)
- 		}(req)
- 	}
- }
-diff --git a/app/dns/nameserver_quic.go b/app/dns/nameserver_quic.go
-index 058d25b..183fa02 100644
---- a/app/dns/nameserver_quic.go
-+++ b/app/dns/nameserver_quic.go
-@@ -204,7 +204,7 @@ func (s *QUICNameServer) sendQuery(ctx context.Context, noResponseErrCh chan<- e
- 				}
- 				return
- 			}
--			s.cacheController.updateRecord(r, rec)
-+			s.cacheController.updateRecord(dnsCtx, r, rec)
- 		}(req)
- 	}
- }
-diff --git a/app/dns/nameserver_udp.go b/app/dns/nameserver_udp.go
-index 7761662..f6f3d42 100644
---- a/app/dns/nameserver_udp.go
-+++ b/app/dns/nameserver_udp.go
-@@ -114,6 +114,9 @@ func (s *ClassicNameServer) HandleResponse(ctx context.Context, packet *udp_prot
- 		errors.LogErrorInner(ctx, err, s.Name(), " cannot find the pending request")
- 		return
- 	}
-+	if req.ctx.Err() != nil {
-+		return
-+	}
- 
- 	// if truncated, retry with EDNS0 option(udp payload size: 1350)
- 	if ipRec.RawHeader.Truncated {
-@@ -136,7 +139,7 @@ func (s *ClassicNameServer) HandleResponse(ctx context.Context, packet *udp_prot
- 		}
- 	}
- 
--	s.cacheController.updateRecord(&req.dnsRequest, ipRec)
-+	s.cacheController.updateRecord(req.ctx, &req.dnsRequest, ipRec)
- }
- 
- func (s *ClassicNameServer) newReqID() uint16 {

@@ -2,13 +2,15 @@
 //! worker owns one reusable channel; kernel health checks never block on I/O.
 use super::usage::{PoolUsage, Usage};
 use super::{failure, prefixes, valid_endpoint};
+use hyper_util::rt::TokioIo;
 use serde_json::Value;
 use std::{
+    net::SocketAddr,
     sync::{mpsc, Arc, Mutex},
     thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
-use tokio::sync::oneshot;
+use tokio::{io::AsyncWriteExt, net::TcpStream, sync::oneshot};
 use tonic::{client::Grpc, transport::Endpoint, Request};
 use wayrill_protocol::{ApiError, Result};
 
@@ -40,11 +42,15 @@ impl Monitor {
         }
         let expected = prefixes(pools)?;
         let (address, secret) = endpoint.rsplit_once(':').unwrap();
+        let socket = address
+            .parse::<SocketAddr>()
+            .map_err(|_| failure("Invalid shared FakeDNS endpoint."))?;
         let target = Endpoint::from_shared(format!("http://{address}"))
             .map_err(|_| failure("Invalid shared FakeDNS endpoint."))?;
         let credential = secret
             .parse::<tonic::metadata::MetadataValue<_>>()
             .map_err(|_| failure("Invalid shared FakeDNS credential."))?;
+        let preface = format!("WAYRILL-FDNS/1 {secret}\n").into_bytes();
         let error = Arc::new(Mutex::new(None));
         let state = error.clone();
         let usage = Arc::new(Mutex::new(None));
@@ -62,8 +68,18 @@ impl Monitor {
                     runtime.block_on(async {
                         // Lazy transport reconnects itself; neither this monitor nor
                         // a mapping client has authority to restart a process.
-                        let mut client = Grpc::new(target.connect_lazy())
-                            .max_decoding_message_size(32768);
+                        let channel = target.connect_with_connector_lazy(tower::service_fn(
+                            move |_| {
+                                let preface = preface.clone();
+                                async move {
+                                    let mut stream = TcpStream::connect(socket).await?;
+                                    stream.set_nodelay(true)?;
+                                    stream.write_all(&preface).await?;
+                                    Ok::<_, std::io::Error>(TokioIo::new(stream))
+                                }
+                            },
+                        ));
+                        let mut client = Grpc::new(channel).max_decoding_message_size(32768);
                         let mut failures = 0;
                         let mut first = true;
                         loop {
