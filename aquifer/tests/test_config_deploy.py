@@ -252,6 +252,70 @@ class DeploymentTests(unittest.TestCase):
         for secret in ('socks-pass', 'inline-key', 'abcd1234', 'fictional-private-mlkem'):
             self.assertNotIn(secret, result)
 
+    def test_validation_restores_target_environment_only_after_identity_drop(self):
+        target_environment = {
+            'PATH': '/attacker-controlled',
+            'LD_PRELOAD': '/tmp/untrusted.so',
+            'XRAY_LOCATION_ASSET': '/srv/xray/assets',
+        }
+        context = dict(pid=4321, uid=1234, gid=5678, groups=[5678, 9012],
+                       executable='/usr/local/bin/xray', environment=target_environment)
+
+        for separate_mount_namespace in (False, True):
+            with self.subTest(separate_mount_namespace=separate_mount_namespace):
+                observed = {}
+                def memfd_create(*_args):
+                    temporary = tempfile.TemporaryFile()
+                    self.addCleanup(temporary.close)
+                    return os.dup(temporary.fileno())
+                def run(args, **kwargs):
+                    observed.update(args=args, kwargs=kwargs)
+                    fd = kwargs['pass_fds'][0]
+                    with os.fdopen(os.dup(fd), encoding='utf-8') as source:
+                        observed['target_environment'] = json.load(source)
+                    return types.SimpleNamespace(returncode=0)
+                def readlink(path):
+                    if path == '/proc/self/ns/mnt':
+                        return 'self-namespace'
+                    return 'target-namespace' if separate_mount_namespace else 'self-namespace'
+                def which(command):
+                    return '/usr/bin/' + command
+
+                with patch.object(os, 'readlink', side_effect=readlink), \
+                     patch.object(os, 'memfd_create', side_effect=memfd_create, create=True), \
+                     patch.object(os, 'MFD_CLOEXEC', 0, create=True), \
+                     patch.dict(sys.modules, {'resource': types.SimpleNamespace(
+                         RLIMIT_FSIZE=1, RLIMIT_CPU=2, setrlimit=lambda *_args: None)}), \
+                     patch('shutil.which', side_effect=which), patch('subprocess.run', side_effect=run):
+                    valid, _, _ = self.ns['deploy_test'](context, b'{}')
+
+                self.assertTrue(valid)
+                self.assertEqual(observed['kwargs']['env'], self.ns['DEPLOY_PRIVILEGED_ENVIRONMENT'])
+                self.assertNotIn('LD_PRELOAD', observed['kwargs']['env'])
+                self.assertEqual(observed['target_environment'], target_environment)
+                args = observed['args']
+                self.assertEqual(args[0], '/usr/bin/nsenter' if separate_mount_namespace else '/usr/bin/setpriv')
+                self.assertLess(args.index('/usr/bin/setpriv'), args.index(sys.executable))
+                self.assertLess(args.index(sys.executable), args.index(context['executable']))
+                self.assertIn('--reuid=1234', args)
+                self.assertIn('--regid=5678', args)
+                self.assertIn('--groups=5678,9012', args)
+
+    def test_validation_handoff_executes_xray_with_preserved_environment(self):
+        target_environment = {'PATH': '/service/bin', 'XRAY_LOCATION_ASSET': '/srv/xray/assets'}
+        with tempfile.TemporaryFile(mode='w+', encoding='utf-8') as environment:
+            json.dump(target_environment, environment)
+            environment.flush()
+            environment.seek(0)
+            inherited_fd = os.dup(environment.fileno())
+            with patch.object(sys, 'argv', ['-c', str(inherited_fd), '/usr/local/bin/xray',
+                                            'run', '-test']), \
+                 patch.object(os, 'execve', side_effect=RuntimeError('exec intercepted')) as execve, \
+                 self.assertRaisesRegex(RuntimeError, 'exec intercepted'):
+                exec(self.ns['DEPLOY_EXEC_ENVIRONMENT'], {})
+        execve.assert_called_once_with('/usr/local/bin/xray', ['/usr/local/bin/xray', 'run', '-test'],
+                                       target_environment)
+
     def test_corrupted_candidate_is_rejected_before_replacement(self):
         (self.plan_dir / 'candidate.json').write_bytes(b'corrupt')
         with self.assertRaises(self.ns['ActionError']) as error:

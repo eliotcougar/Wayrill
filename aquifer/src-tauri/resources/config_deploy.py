@@ -21,6 +21,17 @@ CONFIG_LIMIT = 16 * 1024 * 1024
 CONFIG_PLAN_SECONDS = 15 * 60
 RESTORE_RETRY_DELAYS = (2, 5)
 BOOT_UNITS = '/etc/systemd/system'
+DEPLOY_PRIVILEGED_ENVIRONMENT = {
+    'PATH': '/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin',
+    'LANG': 'C',
+    'LC_ALL': 'C',
+}
+DEPLOY_EXEC_ENVIRONMENT = (
+    'import json, os, sys\n'
+    'with open(int(sys.argv[1]), encoding="utf-8") as source:\n'
+    '    environment = json.load(source)\n'
+    'os.execve(sys.argv[2], sys.argv[2:], environment)\n'
+)
 
 
 def deploy_guard_paths(identifier, service):
@@ -267,16 +278,23 @@ def deploy_test(context, data):
         args = [shutil.which('nsenter'), '--target', str(context['pid']), '--mount', '--']
     args += [shutil.which('setpriv'), '--reuid=' + str(context['uid']), '--regid=' + str(context['gid'])]
     args += ['--groups=' + ','.join(map(str, context['groups']))] if context['groups'] else ['--clear-groups']
-    args += ['--', context['executable'], 'run', '-test', '-format', 'json', '-config', 'stdin:']
     def limits():
         resource.setrlimit(resource.RLIMIT_FSIZE, (512 * 1024, 512 * 1024))
         resource.setrlimit(resource.RLIMIT_CPU, (20, 20))
-    # Anonymous memory-backed output; rejected configs and credentials never
-    # become a world-readable temporary file or a journal command line.
-    with os.fdopen(os.memfd_create('wayrill-validation', os.MFD_CLOEXEC), 'w+b') as output:
+    # The root-side namespace and identity transition sees only fixed values.
+    # A low-privilege Python handoff restores the service environment from an
+    # anonymous descriptor immediately before it replaces itself with Xray.
+    with os.fdopen(os.memfd_create('wayrill-validation-env', os.MFD_CLOEXEC), 'w+b') as environment, \
+         os.fdopen(os.memfd_create('wayrill-validation', os.MFD_CLOEXEC), 'w+b') as output:
+        environment.write(json.dumps(context['environment'], ensure_ascii=True).encode('ascii'))
+        environment.seek(0)
+        args += ['--', sys.executable, '-I', '-c', DEPLOY_EXEC_ENVIRONMENT,
+                 str(environment.fileno()), context['executable'],
+                 'run', '-test', '-format', 'json', '-config', 'stdin:']
         try:
             result = subprocess.run(args, input=data, stdout=output, stderr=subprocess.STDOUT,
-                                    cwd='/proc/{}/cwd'.format(context['pid']), env=context['environment'],
+                                    cwd='/proc/{}/cwd'.format(context['pid']),
+                                    env=DEPLOY_PRIVILEGED_ENVIRONMENT, pass_fds=(environment.fileno(),),
                                     timeout=25, preexec_fn=limits)
             code = result.returncode
         except subprocess.TimeoutExpired:
