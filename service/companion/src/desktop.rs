@@ -1,27 +1,39 @@
 //! Launch the normal-user desktop without inheriting browser/native-message handles.
 use std::{
-    ffi::OsStr,
+    ffi::{OsStr, OsString},
     io,
-    os::windows::ffi::OsStrExt,
+    os::windows::ffi::{OsStrExt, OsStringExt},
     path::{Path, PathBuf},
     ptr,
 };
 use windows_sys::Win32::{
     Foundation::CloseHandle,
+    Globalization::lstrlenW,
+    System::Com::CoTaskMemFree,
     System::Threading::{
         CreateProcessW, CREATE_BREAKAWAY_FROM_JOB, CREATE_NO_WINDOW, PROCESS_INFORMATION,
         STARTUPINFOW,
     },
+    UI::Shell::{FOLDERID_ProgramFilesX64, SHGetKnownFolderPath},
 };
 
-pub fn locate(directory: &Path, program_files: Option<&OsStr>) -> Option<PathBuf> {
-    [
-        directory.join("wayrill.exe"),
-        directory.parent().unwrap_or(directory).join("wayrill.exe"),
-    ]
-    .into_iter()
-    .chain(program_files.map(|root| Path::new(root).join("Wayrill/wayrill.exe")))
-    .find(|path| path.is_file())
+pub(crate) fn program_files() -> Option<PathBuf> {
+    let mut path = ptr::null_mut();
+    // SAFETY: the shell returns a NUL-terminated string. Copy it before
+    // releasing its allocation with the matching COM allocator.
+    unsafe {
+        let status = SHGetKnownFolderPath(&FOLDERID_ProgramFilesX64, 0, ptr::null_mut(), &mut path);
+        let result = (!path.is_null() && status >= 0).then(|| {
+            let length = lstrlenW(path) as usize;
+            PathBuf::from(OsString::from_wide(std::slice::from_raw_parts(
+                path, length,
+            )))
+        });
+        if !path.is_null() {
+            CoTaskMemFree(path.cast());
+        }
+        result
+    }
 }
 
 fn command_line(exe: &Path, args: &[&str]) -> Vec<u16> {
@@ -57,6 +69,13 @@ fn command_line(exe: &Path, args: &[&str]) -> Vec<u16> {
 
 pub fn launch(exe: &Path, args: &[&str], breakaway: bool) -> io::Result<()> {
     let app: Vec<u16> = exe.as_os_str().encode_wide().chain(Some(0)).collect();
+    let directory: Vec<u16> = exe
+        .parent()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "Invalid desktop launch path"))?
+        .as_os_str()
+        .encode_wide()
+        .chain(Some(0))
+        .collect();
     let mut line = command_line(exe, args);
     let startup = STARTUPINFOW {
         cb: size_of::<STARTUPINFOW>() as u32,
@@ -83,7 +102,7 @@ pub fn launch(exe: &Path, args: &[&str], breakaway: bool) -> io::Result<()> {
                     0
                 },
             ptr::null(),
-            ptr::null(),
+            directory.as_ptr(),
             &startup,
             &mut process,
         )

@@ -7,7 +7,8 @@ license.workspace = true
 [dependencies]
 serde.workspace = true
 serde_json.workspace = true
+sha2 = "0.11"
 tokio.workspace = true
-windows-sys.workspace = true
+windows-sys = { workspace = true, features = ["Win32_System_Com", "Win32_UI_Shell"] }
 wayrill-protocol = { path = "../protocol" }
 wayrill-ipc = { path = "../ipc" }

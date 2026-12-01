@@ -55,9 +55,11 @@ declaration covers destination hostnames sent to the local Wayrill app.
    Firefox, Edge, Chrome, Opera, Chromium and compatible browsers share this connection.
    Registration is for the current
    Windows user only, with host manifests under LocalAppData\Wayrill\Companion.
+   Setup copies the host and available timezone/editor executables into that
+   owner-protected directory and pins their hashes before browser registration.
    For the installed host, pass -HostPath "C:\Program Files\Wayrill\Service\wayrill-companion.exe".
    Extension IDs remain stable across package paths. Repair registration after
-   moving a portable host.
+   updating a portable host.
 4. Start routing the browser through the matching Wayrill service, reload a
    webpage, and click the Companion toolbar button.
 
