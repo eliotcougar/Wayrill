@@ -1,8 +1,9 @@
 use crate::{
     native::wide,
-    resources::{validate_url, MAX},
+    resources::{public_resource_ip, validate_url, MAX},
 };
 use std::{
+    net::{SocketAddr, ToSocketAddrs},
     ptr,
     sync::atomic::{AtomicBool, Ordering},
     time::{Duration, Instant},
@@ -35,6 +36,29 @@ fn redirect(current: &url::Url, text: &str) -> Result<url::Url> {
         .map_err(|_| failure("Invalid resource redirect."))?;
     validate_url(next.as_str())
 }
+fn validate_destination(url: &url::Url) -> Result<()> {
+    let port = url.port_or_known_default().unwrap();
+    let addresses = match url.host().unwrap() {
+        url::Host::Ipv4(ip) => vec![SocketAddr::from((ip, port))],
+        url::Host::Ipv6(ip) => vec![SocketAddr::from((ip, port))],
+        url::Host::Domain(host) => (host, port)
+            .to_socket_addrs()
+            .map_err(|_| failure("Cannot resolve the resource server."))?
+            .collect::<Vec<_>>(),
+    };
+    if addresses.is_empty() {
+        return Err(failure("The resource server has no network address."));
+    }
+    if addresses
+        .iter()
+        .any(|address| !public_resource_ip(address.ip()))
+    {
+        return Err(failure(
+            "Resource downloads cannot connect to a private network address.",
+        ));
+    }
+    Ok(())
+}
 pub fn fetch(text: &str, stop: &AtomicBool, proxy_port: Option<u16>) -> Result<Vec<u8>> {
     let mut url = validate_url(text)?;
     let deadline = Instant::now() + Duration::from_secs(180);
@@ -60,6 +84,7 @@ pub fn fetch(text: &str, stop: &AtomicBool, proxy_port: Option<u16>) -> Result<V
         if stop.load(Ordering::SeqCst) || Instant::now() > deadline {
             return Err(failure("Resource download canceled or timed out."));
         }
+        validate_destination(&url)?;
         let connection = Handle::checked(unsafe {
             WinHttpConnect(
                 session.0,
@@ -84,6 +109,20 @@ pub fn fetch(text: &str, stop: &AtomicBool, proxy_port: Option<u16>) -> Result<V
                 WINHTTP_FLAG_SECURE,
             )
         })?;
+        let autologon = WINHTTP_AUTOLOGON_SECURITY_LEVEL_HIGH;
+        if unsafe {
+            WinHttpSetOption(
+                request.0,
+                WINHTTP_OPTION_AUTOLOGON_POLICY,
+                (&autologon as *const u32).cast(),
+                4,
+            )
+        } == 0
+        {
+            return Err(failure(
+                "Cannot disable automatic Windows authentication for the resource URL.",
+            ));
+        }
         let policy = WINHTTP_OPTION_REDIRECT_POLICY_NEVER;
         if unsafe {
             WinHttpSetOption(
@@ -197,11 +236,19 @@ mod tests {
             redirect(&origin, "../b").unwrap().as_str(),
             "https://example.net/b"
         );
+        assert_eq!(
+            redirect(&origin, "https://cdn.example.org/b")
+                .unwrap()
+                .as_str(),
+            "https://cdn.example.org/b"
+        );
         for bad in [
             "http://example.net/",
             "file:///secret",
             "https://user:password@example.net/",
             "https://example.net/#secret",
+            "https://127.0.0.1/private",
+            "https://[::ffff:10.0.0.1]/private",
         ] {
             assert!(redirect(&origin, bad).is_err());
         }

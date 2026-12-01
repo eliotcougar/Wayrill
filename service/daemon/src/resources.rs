@@ -6,6 +6,7 @@ use std::{
     collections::BTreeMap,
     fs::{self, OpenOptions},
     io::{Read, Write},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr},
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, Ordering},
@@ -191,7 +192,62 @@ pub fn validate_url(text: &str) -> Result<url::Url> {
             "Resource URLs require HTTPS without login credentials or fragments.",
         ));
     }
+    let private = match url.host() {
+        Some(url::Host::Ipv4(ip)) => !public_ipv4(ip),
+        Some(url::Host::Ipv6(ip)) => !public_ipv6(ip),
+        Some(url::Host::Domain(host)) => {
+            let host = host.strip_suffix('.').unwrap_or(host);
+            host.eq_ignore_ascii_case("localhost")
+                || host.to_ascii_lowercase().ends_with(".localhost")
+        }
+        None => true,
+    };
+    if private {
+        return Err(invalid("Resource URLs must use a public network host."));
+    }
     Ok(url)
+}
+pub(crate) fn public_resource_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(ip) => public_ipv4(ip),
+        IpAddr::V6(ip) => public_ipv6(ip),
+    }
+}
+fn public_ipv4(ip: Ipv4Addr) -> bool {
+    !matches!(
+        ip.octets(),
+        [0, ..]
+            | [10, ..]
+            | [100, 64..=127, ..]
+            | [127, ..]
+            | [169, 254, ..]
+            | [172, 16..=31, ..]
+            | [192, 0, 0, ..]
+            | [192, 0, 2, ..]
+            | [192, 88, 99, ..]
+            | [192, 168, ..]
+            | [198, 18..=19, ..]
+            | [198, 51, 100, ..]
+            | [203, 0, 113, ..]
+            | [224..=255, ..]
+    )
+}
+fn public_ipv6(ip: Ipv6Addr) -> bool {
+    if let Some(ip) = ip.to_ipv4() {
+        return public_ipv4(ip);
+    }
+    let [first, second, ..] = ip.segments();
+    !(ip.is_unspecified()
+        || ip.is_loopback()
+        || ip.is_multicast()
+        || ip.is_unicast_link_local()
+        || first & 0xfe00 == 0xfc00
+        || first & 0xffc0 == 0xfec0
+        || (first == 0x0064 && second == 0xff9b && ip.segments()[2] == 1)
+        || (first == 0x0100 && second == 0)
+        || (first == 0x2001
+            && matches!(second, 0x0002 | 0x0010..=0x002f | 0x0db8))
+        || first == 0x2002)
 }
 // Bound the protobuf walk, validate both wire structure and the dataset type.
 fn varint(data: &[u8], pos: &mut usize) -> Result<u64> {
@@ -1776,8 +1832,33 @@ mod tests {
             "file:///C:/secret",
             "https://user:pass@example.net/a",
             "https://example.net/a#b",
+            "https://localhost/a",
+            "https://LOCALHOST./a",
+            "https://service.localhost/a",
+            "https://127.0.0.1/a",
+            "https://0177.0.0.1/a",
+            "https://2130706433/a",
+            "https://[::1]/a",
+            "https://[::ffff:169.254.169.254]/latest/meta-data/",
         ] {
             assert!(validate_url(url).is_err());
+        }
+        assert!(validate_url("https://example.net/a").is_ok());
+        assert!(public_resource_ip("8.8.8.8".parse().unwrap()));
+        assert!(public_resource_ip("2606:4700:4700::1111".parse().unwrap()));
+        for private in [
+            "10.0.0.1",
+            "100.64.0.1",
+            "169.254.169.254",
+            "172.16.0.1",
+            "192.168.0.1",
+            "198.18.0.1",
+            "::1",
+            "2001:db8::1",
+            "fc00::1",
+            "fe80::1",
+        ] {
+            assert!(!public_resource_ip(private.parse().unwrap()));
         }
     }
     #[test]
