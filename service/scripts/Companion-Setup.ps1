@@ -34,10 +34,13 @@ function Assert-CompanionNoReparsePath([string]$Path) {
   }
  }
 }
-function Assert-CompanionProtectedPath([string]$Path) {
+function Set-CompanionDirectoryAcl([IO.DirectoryInfo]$Directory,[Security.AccessControl.DirectorySecurity]$Acl) {
+ if($PSVersionTable.PSEdition -eq 'Desktop'){$Directory.SetAccessControl($Acl)}
+ else{[IO.FileSystemAclExtensions]::SetAccessControl($Directory,$Acl)}
+}
+function Assert-CompanionProtectedPath([string]$Path,[switch]$SealLegacyRoot) {
  $owner=[Security.Principal.WindowsIdentity]::GetCurrent().User
  $acl=Get-Acl -LiteralPath $Path
- if(([IO.Path]::GetFullPath($Path).TrimEnd('\') -ieq [IO.Path]::GetFullPath($script:CompanionRoot).TrimEnd('\')) -and -not $acl.AreAccessRulesProtected){throw 'The Companion runtime inherits permissions from another directory.'}
  # Processes started with an administrator token may create files with the
  # Administrators group as their owner. It already controls the machine.
  $allowed=@($owner.Value,'S-1-5-18','S-1-5-32-544')
@@ -46,6 +49,13 @@ function Assert-CompanionProtectedPath([string]$Path) {
   if($rule.AccessControlType -eq [Security.AccessControl.AccessControlType]::Allow -and $rule.IdentityReference.Value -notin $allowed){
    throw 'Another Windows principal can access the Companion runtime.'
   }
+ }
+ if(([IO.Path]::GetFullPath($Path).TrimEnd('\') -ieq [IO.Path]::GetFullPath($script:CompanionRoot).TrimEnd('\')) -and -not $acl.AreAccessRulesProtected){
+  if(-not $SealLegacyRoot){throw 'The Companion runtime inherits permissions from another directory.'}
+  # Earlier installers registered the protected Program Files host using the
+  # user's inherited ACL. Keep those trusted entries and freeze inheritance.
+  $acl.SetAccessRuleProtection($true,$true)
+  Set-CompanionDirectoryAcl (Get-Item -LiteralPath $Path -Force) $acl
  }
 }
 function Protect-CompanionDirectory([string]$Path) {
@@ -59,8 +69,7 @@ function Protect-CompanionDirectory([string]$Path) {
  foreach($principal in @($owner,[Security.Principal.SecurityIdentifier]::new('S-1-5-18'))){
   $acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new($principal,[Security.AccessControl.FileSystemRights]::FullControl,([Security.AccessControl.InheritanceFlags]::ContainerInherit -bor [Security.AccessControl.InheritanceFlags]::ObjectInherit),[Security.AccessControl.PropagationFlags]::None,[Security.AccessControl.AccessControlType]::Allow))
  }
- if($PSVersionTable.PSEdition -eq 'Desktop'){$directory.SetAccessControl($acl)}
- else{[IO.FileSystemAclExtensions]::SetAccessControl($directory,$acl)}
+ Set-CompanionDirectoryAcl $directory $acl
  Assert-CompanionProtectedPath $Path
 }
 function Assert-CompanionDirectory {
@@ -194,11 +203,11 @@ function Test-CompanionInstalledHost([string]$HostPath) {
   return $true
  }catch{return $false}
 }
-function Test-CompanionRuntime([string]$HostPath) {
+function Test-CompanionRuntime([string]$HostPath,[switch]$SealLegacyRoot) {
  try{
   Assert-CompanionDirectory
   if(Test-CompanionInstalledHost $HostPath){
-   Assert-CompanionProtectedPath $script:CompanionRoot
+   Assert-CompanionProtectedPath $script:CompanionRoot -SealLegacyRoot:$SealLegacyRoot
    return $true
   }
   if(-not(Test-CompanionLocalPath $HostPath)){return $false}
@@ -237,7 +246,7 @@ function Get-CompanionState([string[]]$RecoveryIssues=@()) {
  }
  $manifest=Read-CompanionManifest (Join-Path $script:CompanionExtension 'manifest.json')
  $available=(Test-Path -LiteralPath $script:CompanionHostSource -PathType Leaf) -and $manifest.name -eq 'Wayrill Companion' -and [bool]$manifest.key
- if($owned -gt 0 -and -not(Test-CompanionRuntime $registeredHost)){$registered=$false;$issues+='The registered Companion runtime is unprotected, differs from the current package, or failed its integrity check.'}
+ if($owned -gt 0 -and -not(Test-CompanionRuntime $registeredHost -SealLegacyRoot:$registered)){$registered=$false;$issues+='The registered Companion runtime is unprotected, differs from the current package, or failed its integrity check.'}
  return [ordered]@{extensionId=$script:CompanionId;version=if($manifest){$manifest.version}else{''};extensionPath=$script:CompanionExtension;firefoxPath=if(Test-Path -LiteralPath $script:CompanionFirefox -PathType Leaf){$script:CompanionFirefox}else{''};hostPath=$script:CompanionHost;available=[bool]$available;registered=[bool]$registered;partial=(-not $registered -and $owned -gt 0);origins=@($origins|Sort-Object -Unique);issues=$issues;browsers=@(foreach($id in @('edge','chrome','opera','brave','vivaldi','chromium','firefox')){[ordered]@{id=$id;name=@{edge='Microsoft Edge';chrome='Google Chrome';opera='Opera';brave='Brave';vivaldi='Vivaldi';chromium='Chromium';firefox='Mozilla Firefox'}[$id];installed=[bool](Find-CompanionBrowser $id)}})}
 }
 function Write-CompanionFile([string]$Path,[byte[]]$Bytes){

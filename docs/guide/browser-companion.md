@@ -85,8 +85,9 @@ Load the package's `extension` folder unpacked. Its ID is stable across paths.
 The script registers the same shared bridge as the app; `-ExtensionId` optionally
 connects an older/custom copy, and `-HostPath` selects the portable host to copy.
 Setup keeps a protected installation under Program Files registered in place
-so installer upgrades take effect automatically. For a portable package, Setup
-prepares a protected LocalAppData runtime and records its executable hashes
+so installer upgrades take effect automatically. Setup secures older per-user
+registration directories when their existing permissions are trusted. For a
+portable package, Setup prepares a protected LocalAppData runtime and records its executable hashes
 before switching browser registrations. Repair registration after updating a
 portable package. The current script can disconnect all old
 registrations without the former files:

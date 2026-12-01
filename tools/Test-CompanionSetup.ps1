@@ -27,6 +27,21 @@ function Set-CompanionSlot($Slot,$Expected,$Value){
 try{
  New-Item -ItemType Directory -Path $fixture|Out-Null
  $script:CompanionRoot=Join-Path $fixture 'user/Wayrill/Companion'
+ $legacyParent=Split-Path $script:CompanionRoot -Parent
+ Protect-CompanionDirectory $legacyParent
+ $legacyRoot=New-Item -ItemType Directory -Path $script:CompanionRoot
+ $acl=Get-Acl -LiteralPath $legacyRoot.FullName
+ $acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new([Security.Principal.SecurityIdentifier]::new('S-1-5-32-545'),'ReadAndExecute','Allow'))
+ Set-CompanionDirectoryAcl $legacyRoot $acl
+ Expect-CompanionFailure {Assert-CompanionProtectedPath $script:CompanionRoot -SealLegacyRoot}
+ $acl=Get-Acl -LiteralPath $legacyRoot.FullName
+ Assert-Companion (-not $acl.AreAccessRulesProtected) 'Migration preserves an unsafe legacy directory for explicit repair.'
+ $acl.PurgeAccessRules([Security.Principal.SecurityIdentifier]::new('S-1-5-32-545'))
+ Set-CompanionDirectoryAcl $legacyRoot $acl
+ Expect-CompanionFailure {Assert-CompanionProtectedPath $script:CompanionRoot}
+ Assert-CompanionProtectedPath $script:CompanionRoot -SealLegacyRoot
+ Assert-CompanionProtectedPath $script:CompanionRoot
+ Assert-Companion ((Get-Acl -LiteralPath $legacyRoot.FullName).AreAccessRulesProtected) 'Legacy Program Files registration seals a trusted per-user directory without replacing its contents.'
  $script:CompanionPackage=Join-Path $fixture ('package space-'+[char]0x754c)
  $script:CompanionExtension=Join-Path $script:CompanionPackage 'extension'
  $script:CompanionHostSource=Join-Path $fixture 'portable/Service/wayrill-companion.exe'
