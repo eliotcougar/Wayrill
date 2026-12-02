@@ -78,6 +78,9 @@ Var UpdateMode
 Var NoShortcutMode
 Var WixMode
 Var OldMainBinaryName
+Var WebView2StageRoot
+Var WebView2StageDir
+Var WebView2CheckResult
 
 Name "${PRODUCTNAME}"
 BrandingText "${COPYRIGHT}"
@@ -508,6 +511,95 @@ Section EarlyChecks
 
 SectionEnd
 
+Function WayrillCleanupWebView2Stage
+  ${If} $WebView2StageDir != ""
+    SetOutPath "$WebView2StageRoot"
+    ${If} $6 != ""
+      Delete "$6"
+    ${EndIf}
+    Delete "$WebView2StageDir\WebView2-Stage.ps1"
+    RMDir "$WebView2StageDir"
+    StrCpy $6 ""
+    StrCpy $WebView2StageDir ""
+  ${EndIf}
+FunctionEnd
+
+Function WayrillPrepareWebView2Stage
+  StrCpy $6 ""
+  StrCpy $WebView2StageDir ""
+  ${If} ${RunningX64}
+    StrCpy $WebView2StageRoot "$PROGRAMFILES64"
+  ${Else}
+    StrCpy $WebView2StageRoot "$PROGRAMFILES"
+  ${EndIf}
+
+  ; Program Files is the OS-protected parent for the short-lived staging
+  ; directory. Reject redirection before creating or extracting anything.
+  System::Call 'kernel32::GetFileAttributesW(w "$WebView2StageRoot") i.r0'
+  ${If} $0 = -1
+    DetailPrint "The protected WebView2 staging root is unavailable."
+    Abort "$(webview2AbortError)"
+  ${EndIf}
+  IntOp $1 $0 & 0x10
+  ${If} $1 = 0
+    DetailPrint "The protected WebView2 staging root is not a directory."
+    Abort "$(webview2AbortError)"
+  ${EndIf}
+  IntOp $1 $0 & 0x400
+  ${If} $1 != 0
+    DetailPrint "The protected WebView2 staging root is a reparse point."
+    Abort "$(webview2AbortError)"
+  ${EndIf}
+
+  ClearErrors
+  GetTempFileName $WebView2StageDir "$WebView2StageRoot"
+  ${If} ${Errors}
+    DetailPrint "Could not reserve a protected WebView2 staging path."
+    Abort "$(webview2AbortError)"
+  ${EndIf}
+  Delete "$WebView2StageDir"
+  ${If} ${FileExists} "$WebView2StageDir"
+    DetailPrint "Could not prepare the protected WebView2 staging path."
+    Abort "$(webview2AbortError)"
+  ${EndIf}
+  ClearErrors
+  CreateDirectory "$WebView2StageDir"
+  ${If} ${Errors}
+    DetailPrint "Could not create the protected WebView2 staging directory."
+    Abort "$(webview2AbortError)"
+  ${EndIf}
+
+  SetOutPath "$WebView2StageDir"
+  File "/oname=$WebView2StageDir\WebView2-Stage.ps1" "${WAYRILL_HOOK_DIR}\installer\WebView2-Stage.ps1"
+  ${DisableX64FSRedirection}
+  ClearErrors
+  ExecWait '"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$WebView2StageDir\WebView2-Stage.ps1" -Action Protect -Root "$WebView2StageRoot" -Directory "$WebView2StageDir"' $0
+  ${If} ${Errors}
+    StrCpy $0 1
+  ${EndIf}
+  StrCpy $WebView2CheckResult $0
+  ${EnableX64FSRedirection}
+  StrCpy $0 $WebView2CheckResult
+  ${If} $0 != 0
+    DetailPrint "Could not protect the WebView2 staging directory."
+    Call WayrillCleanupWebView2Stage
+    Abort "$(webview2AbortError)"
+  ${EndIf}
+FunctionEnd
+
+!macro WayrillPrepareWebView2Payload
+  Call WayrillPrepareWebView2Stage
+  ClearErrors
+  GetTempFileName $6 "$WebView2StageDir"
+  ${If} ${Errors}
+    DetailPrint "Could not reserve a protected WebView2 payload path."
+    Call WayrillCleanupWebView2Stage
+    Abort "$(webview2AbortError)"
+  ${EndIf}
+  Delete "$6"
+  StrCpy $6 "$6.exe"
+!macroend
+
 Section WebView2
   ; Check if Webview2 is already installed and skip this section
   ${If} ${RunningX64}
@@ -525,33 +617,31 @@ Section WebView2
     ; Skip if updating
     ${If} $UpdateMode <> 1
       !if "${INSTALLWEBVIEW2MODE}" == "downloadBootstrapper"
-        Delete "$TEMP\MicrosoftEdgeWebview2Setup.exe"
+        !insertmacro WayrillPrepareWebView2Payload
         DetailPrint "$(webview2Downloading)"
-        NSISdl::download "https://go.microsoft.com/fwlink/p/?LinkId=2124703" "$TEMP\MicrosoftEdgeWebview2Setup.exe"
+        NSISdl::download "https://go.microsoft.com/fwlink/p/?LinkId=2124703" "$6"
         Pop $0
         ${If} $0 == "success"
           DetailPrint "$(webview2DownloadSuccess)"
         ${Else}
           DetailPrint "$(webview2DownloadError)"
+          Call WayrillCleanupWebView2Stage
           Abort "$(webview2AbortError)"
         ${EndIf}
-        StrCpy $6 "$TEMP\MicrosoftEdgeWebview2Setup.exe"
         Goto install_webview2
       !endif
 
       !if "${INSTALLWEBVIEW2MODE}" == "embedBootstrapper"
-        Delete "$TEMP\MicrosoftEdgeWebview2Setup.exe"
-        File "/oname=$TEMP\MicrosoftEdgeWebview2Setup.exe" "${WEBVIEW2BOOTSTRAPPERPATH}"
+        !insertmacro WayrillPrepareWebView2Payload
+        File "/oname=$6" "${WEBVIEW2BOOTSTRAPPERPATH}"
         DetailPrint "$(installingWebview2)"
-        StrCpy $6 "$TEMP\MicrosoftEdgeWebview2Setup.exe"
         Goto install_webview2
       !endif
 
       !if "${INSTALLWEBVIEW2MODE}" == "offlineInstaller"
-        Delete "$TEMP\MicrosoftEdgeWebView2RuntimeInstaller.exe"
-        File "/oname=$TEMP\MicrosoftEdgeWebView2RuntimeInstaller.exe" "${WEBVIEW2INSTALLERPATH}"
+        !insertmacro WayrillPrepareWebView2Payload
+        File "/oname=$6" "${WEBVIEW2INSTALLERPATH}"
         DetailPrint "$(installingWebview2)"
-        StrCpy $6 "$TEMP\MicrosoftEdgeWebView2RuntimeInstaller.exe"
         Goto install_webview2
       !endif
 
@@ -559,8 +649,30 @@ Section WebView2
 
       install_webview2:
         DetailPrint "$(installingWebview2)"
-        ; $6 holds the path to the webview2 installer
-        ExecWait "$6 ${WEBVIEW2INSTALLERARGS} /install" $1
+        ; Verify the staged file after its final write. The protected directory
+        ; prevents a normal interactive process from replacing it before launch.
+        ${DisableX64FSRedirection}
+        ClearErrors
+        ExecWait '"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$WebView2StageDir\WebView2-Stage.ps1" -Action Verify -Root "$WebView2StageRoot" -Directory "$WebView2StageDir" -Payload "$6"' $0
+        ${If} ${Errors}
+          StrCpy $0 1
+        ${EndIf}
+        StrCpy $WebView2CheckResult $0
+        ${EnableX64FSRedirection}
+        StrCpy $0 $WebView2CheckResult
+        ${If} $0 != 0
+          DetailPrint "WebView2 setup failed security validation."
+          Call WayrillCleanupWebView2Stage
+          Abort "$(webview2AbortError)"
+        ${EndIf}
+        ClearErrors
+        ExecWait '"$6" ${WEBVIEW2INSTALLERARGS} /install' $1
+        ${If} ${Errors}
+          StrCpy $1 1
+        ${EndIf}
+        StrCpy $2 $1
+        Call WayrillCleanupWebView2Stage
+        StrCpy $1 $2
         ${If} $1 = 0
           DetailPrint "$(webview2InstallSuccess)"
         ${Else}
