@@ -325,6 +325,16 @@ attribution companion. It assigns the returned routing identity to the inbound
 user and rejects failures rather than silently using ordinary unmatched traffic.
 The companion's policy can explicitly authorize an ambiguous result.
 
+The per-runtime secret is never sent to the listener. Each request carries a
+fresh random nonce and an HMAC over its exact flow or batch payload; every reply
+has a domain-separated HMAC over that nonce, request proof and exact identity
+payload. Routing identities use a separately derived suffix, so observing one
+does not disclose the response-authentication key. A process that later rebinds
+the loopback port therefore cannot manufacture an accepted routing identity.
+The companion reads and verifies the request in a short, separately bounded
+admission phase. Only verified requests take a slot for process and NAT lookup,
+and waiting for a slot counts toward the request deadline.
+
 The same hook distinguishes shared IPv6 traffic and proven Windows NAT sessions.
 For NAT, it changes routing source/tag metadata while retaining packet-stack wire
 endpoints for replies. IPv6 literals use plain address syntax on the wire.
@@ -478,14 +488,14 @@ Broad upstream test audits remain separate from the contributor build gate.
 | `service/core-control/main.go` | `main/wayrill_control_main.go` | X12 |
 | `service/core-control/main_test.go` | `main/wayrill_control_main_test.go` | X12 tests |
 | `service/core-control/routing_test.go` | `main/wayrill_control_routing_test.go` | X12 tests |
-| `service/tun-core/wayrill_windows.go` | `proxy/tun/wayrill_windows.go` | X09, X10 |
-| `service/tun-core/wayrill_windows_test.go` | `proxy/tun/wayrill_windows_test.go` | X09, X10 tests |
+| `service/tun-core/wayrill_windows.go` | `proxy/tun/wayrill_windows.go` | X09 mutually authenticated attribution, X10 |
+| `service/tun-core/wayrill_windows_test.go` | `proxy/tun/wayrill_windows_test.go` | X09 authentication and routing tests, X10 tests |
 | `service/tun-core/wayrill_icmp_windows.go` | `proxy/tun/wayrill_icmp_windows.go` | X11 |
 | `service/tun-core/wayrill_icmp_stack_windows.go` | `proxy/tun/wayrill_icmp_stack_windows.go` | X11 |
 | `service/tun-core/wayrill_icmp_test.go` | `proxy/tun/wayrill_icmp_test.go` | X11 deterministic packet/lifecycle tests; native uplink probes are maintained privately |
 | `service/tun-core/wayrill_udp_windows.go` | `proxy/tun/wayrill_udp_windows.go` | X15 attributed UDP association table |
-| `service/tun-core/wayrill_udp_attribution_windows.go` | `proxy/tun/wayrill_udp_attribution_windows.go` | X15 bounded attribution requests |
-| `service/tun-core/wayrill_udp_windows_test.go` | `proxy/tun/wayrill_udp_windows_test.go` | X15 Xray dispatcher and attribution integration |
+| `service/tun-core/wayrill_udp_attribution_windows.go` | `proxy/tun/wayrill_udp_attribution_windows.go` | X15 bounded authenticated attribution requests |
+| `service/tun-core/wayrill_udp_windows_test.go` | `proxy/tun/wayrill_udp_windows_test.go` | X15 authenticated Xray dispatcher and attribution integration |
 
 | Additional upstream file edited by the builder | IDs |
 | --- | --- |

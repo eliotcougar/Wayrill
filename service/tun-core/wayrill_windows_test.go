@@ -4,9 +4,12 @@ package tun
 
 import (
 	"bufio"
+	"bytes"
 	"context"
+	"crypto/hmac"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/session"
 	stdnet "net"
@@ -48,6 +51,54 @@ func wayrillProcessEmail(ctx context.Context, source, destination net.Destinatio
 	return wayrillProcessIdentity(ctx, source, destination, nil)
 }
 
+func readWayrillTestRequest(conn stdnet.Conn, secretText string, into any) (wayrillAuthenticatedRequest, wayrillResponseAuthenticator, error) {
+	var request wayrillAuthenticatedRequest
+	if err := json.NewDecoder(conn).Decode(&request); err != nil {
+		return request, wayrillResponseAuthenticator{}, err
+	}
+	secret, err := decodeWayrillHex32(secretText)
+	if err != nil {
+		return request, wayrillResponseAuthenticator{}, err
+	}
+	nonce, err := decodeWayrillHex32(request.Nonce)
+	if err != nil {
+		return request, wayrillResponseAuthenticator{}, err
+	}
+	requestAuth, err := decodeWayrillHex32(request.Auth)
+	if err != nil {
+		return request, wayrillResponseAuthenticator{}, err
+	}
+	key := wayrillMAC(secret, wayrillAuthenticationKeyDomain)
+	expected := wayrillMAC(key, wayrillRequestAuthDomain, nonce[:], []byte(request.Payload))
+	if !hmac.Equal(requestAuth[:], expected[:]) {
+		return request, wayrillResponseAuthenticator{}, fmt.Errorf("invalid test request authentication")
+	}
+	if err := decodeWayrillJSON([]byte(request.Payload), into); err != nil {
+		return request, wayrillResponseAuthenticator{}, err
+	}
+	return request, wayrillResponseAuthenticator{key: key, nonce: nonce, requestAuth: requestAuth}, nil
+}
+
+func wayrillTestResponse(payload []byte, auth wayrillResponseAuthenticator) []byte {
+	proof := wayrillMAC(auth.key, wayrillResponseAuthDomain, auth.nonce[:], auth.requestAuth[:], payload)
+	return []byte(fmt.Sprintf("{\"payload\":%s,\"auth\":\"%x\"}\n", payload, proof))
+}
+
+func writeWayrillTestResponse(conn stdnet.Conn, auth wayrillResponseAuthenticator, value any) error {
+	payload, err := json.Marshal(value)
+	if err != nil {
+		return err
+	}
+	_, err = conn.Write(wayrillTestResponse(payload, auth))
+	return err
+}
+
+func wayrillTestRoutingSuffix(secretText string) string {
+	secret, _ := decodeWayrillHex32(secretText)
+	identity := wayrillMAC(secret, wayrillRoutingIdentityDomain)
+	return fmt.Sprintf("%x", identity[:24])
+}
+
 func TestWayrillAttributionIsBoundedAndNeverUsesFallbackOnFailure(t *testing.T) {
 	for _, response := range []string{"3", "0", "", "invalid", "33"} {
 		t.Run("mask-"+response, func(t *testing.T) {
@@ -66,11 +117,13 @@ func TestWayrillAttributionIsBoundedAndNeverUsesFallbackOnFailure(t *testing.T) 
 				}
 				defer conn.Close()
 				conn.SetDeadline(time.Now().Add(time.Second))
-				payload, _ := bufio.NewReader(conn).ReadBytes('\n')
 				var query wayrillQuery
-				json.Unmarshal(payload, &query)
+				_, responseAuth, err := readWayrillTestRequest(conn, auth, &query)
+				if err != nil {
+					return
+				}
 				done <- query
-				json.NewEncoder(conn).Encode(map[string]any{
+				_ = writeWayrillTestResponse(conn, responseAuth, map[string]any{
 					"mask":             response,
 					"applicationProof": json.RawMessage(`{"owner":{"name":"opera.exe","pid":300},"matches":[]}`),
 				})
@@ -80,7 +133,7 @@ func TestWayrillAttributionIsBoundedAndNeverUsesFallbackOnFailure(t *testing.T) 
 			inbound := new(session.Inbound)
 			email, err := wayrillProcessIdentity(context.Background(), source, target, inbound)
 			if response == "3" || response == "0" {
-				if err != nil || email != "wr-"+response+"-"+auth[:48] {
+				if err != nil || email != "wr-"+response+"-"+wayrillTestRoutingSuffix(auth) {
 					t.Fatalf("%q %v", email, err)
 				}
 				if !strings.Contains(inbound.WayrillApplicationProof, "opera.exe") {
@@ -90,14 +143,77 @@ func TestWayrillAttributionIsBoundedAndNeverUsesFallbackOnFailure(t *testing.T) 
 				t.Fatalf("malformed attribution became fallback: %q", email)
 			}
 			query := <-done
-			if query.Auth != auth || query.Source != "192.0.2.3" || query.SourcePort != 54321 || query.Destination != "203.0.113.10" || query.DestinationPort != 53 || query.Network != "udp" || !query.IncludeApplicationProof {
+			if query.Source != "192.0.2.3" || query.SourcePort != 54321 || query.Destination != "203.0.113.10" || query.DestinationPort != 53 || query.Network != "udp" || !query.IncludeApplicationProof {
 				t.Fatalf("flow metadata lost: %+v", query)
 			}
 		})
 	}
 }
+
+func TestWayrillReplacementListenerCannotForgeRoutingIdentity(t *testing.T) {
+	listener, err := stdnet.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	secret := strings.Repeat("a", 64)
+	t.Setenv("WAYRILL_TUN_METADATA", listener.Addr().String()+":"+secret+":1:wr-n")
+	observed := make(chan wayrillAuthenticatedRequest, 1)
+	go func() {
+		conn, err := listener.Accept()
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		var request wayrillAuthenticatedRequest
+		if json.NewDecoder(conn).Decode(&request) != nil {
+			return
+		}
+		observed <- request
+		_, _ = conn.Write([]byte(`{"payload":{"mask":"0","origin":{"source":"172.30.187.151","sourcePort":53000}},"auth":"` + strings.Repeat("0", 64) + `"}` + "\n"))
+	}()
+	wire := net.TCPDestination(net.ParseAddress("10.90.0.1"), 50001)
+	inbound := session.Inbound{Source: wire, Tag: "host-tun"}
+	identity, err := wayrillProcessIdentity(context.Background(), wire, net.TCPDestination(net.ParseAddress("203.0.113.1"), 443), &inbound)
+	if err == nil || identity != "" || inbound.Tag != "host-tun" || inbound.Source != wire {
+		t.Fatal("replacement listener changed routing metadata without a response proof")
+	}
+	request := <-observed
+	if request.Auth == secret || strings.Contains(request.Payload, secret) {
+		t.Fatal("request disclosed the per-runtime response key")
+	}
+}
+
+func TestWayrillResponseAuthenticationBindsNonceAndPayload(t *testing.T) {
+	secret := [32]byte{1}
+	key := wayrillMAC(secret, wayrillAuthenticationKeyDomain)
+	requestPayload := []byte(`{"network":"tcp"}`)
+	first := wayrillResponseAuthenticator{key: key, nonce: [32]byte{2}}
+	first.requestAuth = wayrillMAC(key, wayrillRequestAuthDomain, first.nonce[:], requestPayload)
+	second := wayrillResponseAuthenticator{key: key, nonce: [32]byte{3}, requestAuth: first.requestAuth}
+	original := []byte(`{"mask":"0"}`)
+	for name, line := range map[string][]byte{
+		"replayed nonce": wayrillTestResponse(original, first),
+		"mutated mask": func() []byte {
+			proof := wayrillMAC(key, wayrillResponseAuthDomain, first.nonce[:], first.requestAuth[:], original)
+			return []byte(fmt.Sprintf("{\"payload\":{\"mask\":\"1\"},\"auth\":\"%x\"}\n", proof))
+		}(),
+	} {
+		t.Run(name, func(t *testing.T) {
+			auth := first
+			if name == "replayed nonce" {
+				auth = second
+			}
+			var identity wayrillIdentity
+			if readWayrillIdentity(bufio.NewReader(bytes.NewReader(line)), auth, &identity) == nil {
+				t.Fatal("accepted a response outside its authenticated request")
+			}
+		})
+	}
+}
+
 func TestWayrillAttributionRequiresValidPrivateEndpoint(t *testing.T) {
-	for _, endpoint := range []string{"remote:53:secret:1", "127.0.0.1:1:short:1", "127.0.0.1:1:" + strings.Repeat("a", 64) + ":193"} {
+	for _, endpoint := range []string{"remote:53:secret:1", "127.0.0.1:1:short:1", "127.0.0.1:1:" + strings.Repeat("g", 64) + ":1", "127.0.0.1:1:" + strings.Repeat("a", 64) + ":193"} {
 		t.Setenv("WAYRILL_TUN_METADATA", endpoint)
 		email, err := wayrillProcessEmail(context.Background(), net.Destination{}, net.Destination{})
 		if err == nil || email != "" {
@@ -184,9 +300,12 @@ func TestWayrillAttributionUsesPlainIPLiteralWireFormat(t *testing.T) {
 					defer conn.Close()
 					conn.SetDeadline(time.Now().Add(time.Second))
 					var query wayrillQuery
-					json.NewDecoder(conn).Decode(&query)
+					_, responseAuth, err := readWayrillTestRequest(conn, auth, &query)
+					if err != nil {
+						return
+					}
 					done <- query
-					conn.Write([]byte("{\"mask\":\"1\"}\n"))
+					_ = writeWayrillTestResponse(conn, responseAuth, map[string]any{"mask": "1"})
 				}()
 				source := net.TCPDestination(net.ParseAddress(address), 54321)
 				target := net.TCPDestination(net.ParseAddress("2001:db8::1"), 443)
@@ -194,7 +313,7 @@ func TestWayrillAttributionUsesPlainIPLiteralWireFormat(t *testing.T) {
 					target.Network = net.Network_UDP
 				}
 				email, err := wayrillProcessEmail(context.Background(), source, target)
-				if err != nil || email != "wr-1-"+auth[:48] {
+				if err != nil || email != "wr-1-"+wayrillTestRoutingSuffix(auth) {
 					t.Fatalf("%q %v", email, err)
 				}
 				select {
@@ -230,8 +349,14 @@ func TestWayrillNATIdentityChangesOnlyRoutingMetadata(t *testing.T) {
 			}
 			defer conn.Close()
 			conn.SetDeadline(time.Now().Add(time.Second))
-			bufio.NewReader(conn).ReadBytes('\n')
-			conn.Write([]byte("{\"mask\":\"0\",\"origin\":{\"source\":\"172.30.187.151\",\"sourcePort\":53000}}\n"))
+			var query wayrillQuery
+			_, responseAuth, err := readWayrillTestRequest(conn, auth, &query)
+			if err != nil {
+				return
+			}
+			_ = writeWayrillTestResponse(conn, responseAuth, map[string]any{
+				"mask": "0", "origin": map[string]any{"source": "172.30.187.151", "sourcePort": 53000},
+			})
 		}()
 		wire := net.TCPDestination(net.ParseAddress("10.90.0.1"), 50001)
 		inbound := session.Inbound{Source: wire, Tag: "host-tun"}
@@ -279,8 +404,16 @@ func TestWayrillNATRejectsMalformedIdentity(t *testing.T) {
 				}
 				defer conn.Close()
 				conn.SetDeadline(time.Now().Add(time.Second))
-				bufio.NewReader(conn).ReadBytes('\n')
-				conn.Write([]byte(response + "\n"))
+				var query wayrillQuery
+				_, responseAuth, err := readWayrillTestRequest(conn, strings.Repeat("a", 64), &query)
+				if err != nil {
+					return
+				}
+				if strings.Contains(response, "} {") {
+					_, _ = conn.Write([]byte(response + "\n"))
+				} else {
+					_, _ = conn.Write(wayrillTestResponse([]byte(response), responseAuth))
+				}
 			}()
 			wire := net.TCPDestination(net.ParseAddress("10.90.0.1"), 50001)
 			inbound := session.Inbound{Source: wire, Tag: "host-tun"}

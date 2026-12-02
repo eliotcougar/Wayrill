@@ -16,6 +16,7 @@ use crate::{
     Error, Result,
 };
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::{
     collections::HashMap,
     net::{IpAddr, Ipv4Addr},
@@ -30,6 +31,7 @@ use tokio::{
     net::{TcpListener, TcpStream},
     sync::{oneshot, watch, Notify},
     task::{JoinHandle, JoinSet},
+    time::{timeout_at, Instant},
 };
 #[cfg(test)]
 use windows_sys::Win32::Foundation::ERROR_BAD_LENGTH;
@@ -370,6 +372,7 @@ impl State {
         mut flows: Vec<(usize, Flow)>,
         stream: &mut TcpStream,
         first_pass: bool,
+        proof: &RequestProof,
     ) -> Result<()> {
         let arrived = clock::milliseconds();
         let mut encoded = Vec::new();
@@ -411,32 +414,31 @@ impl State {
                         }
                     };
                     if let Some(mut identity) = identity {
-                        let start = encoded.len();
+                        let mut payload = Vec::new();
                         serde_json::to_writer(
-                            &mut encoded,
+                            &mut payload,
                             &UdpReply {
                                 index,
                                 identity: &identity,
                             },
                         )?;
-                        if encoded.len() - start >= 4096 {
-                            encoded.truncate(start);
+                        if payload.len() >= 4096 {
+                            payload.clear();
                             identity.application_proof = None;
                             serde_json::to_writer(
-                                &mut encoded,
+                                &mut payload,
                                 &UdpReply {
                                     index,
                                     identity: &identity,
                                 },
                             )?;
                         }
-                        encoded.push(b'\n');
+                        proof.append_response(&mut encoded, &payload);
                     } else if first_pass {
-                        serde_json::to_writer(
-                            &mut encoded,
+                        let payload = serde_json::to_vec(
                             &serde_json::json!({ "index": index, "pending": true }),
                         )?;
-                        encoded.push(b'\n');
+                        proof.append_response(&mut encoded, &payload);
                     } else {
                         pending.push((index, flow));
                     }
@@ -771,7 +773,6 @@ impl Drop for TunApplications {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct Query {
-    auth: String,
     network: String,
     source: String,
     source_port: u16,
@@ -783,7 +784,6 @@ struct Query {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct UdpBatch {
-    auth: String,
     udp: Vec<(String, u16, String, u16)>,
     #[serde(default, rename = "firstPass")]
     first_pass: bool,
@@ -794,6 +794,91 @@ struct UdpBatch {
 enum Request {
     Single(Query),
     Udp(UdpBatch),
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AuthenticatedRequest {
+    nonce: String,
+    payload: String,
+    auth: String,
+}
+
+const AUTHENTICATION_KEY_DOMAIN: &[u8] = b"wayrill-tun-attribution-key-v1\0";
+const REQUEST_AUTH_DOMAIN: &[u8] = b"wayrill-tun-attribution-request-v1\0";
+const RESPONSE_AUTH_DOMAIN: &[u8] = b"wayrill-tun-attribution-response-v1\0";
+
+fn hmac_sha256(secret: &[u8; 32], domain: &[u8], fields: &[&[u8]]) -> [u8; 32] {
+    const BLOCK_SIZE: usize = 64;
+    let mut inner_pad = [0x36; BLOCK_SIZE];
+    let mut outer_pad = [0x5c; BLOCK_SIZE];
+    for (index, byte) in secret.iter().enumerate() {
+        inner_pad[index] ^= byte;
+        outer_pad[index] ^= byte;
+    }
+    let mut digest = Sha256::new();
+    digest.update(inner_pad);
+    digest.update(domain);
+    for field in fields {
+        digest.update(*field);
+    }
+    let inner = digest.finalize();
+    let mut digest = Sha256::new();
+    digest.update(outer_pad);
+    digest.update(inner);
+    let output = digest.finalize();
+    let mut result = [0; 32];
+    result.copy_from_slice(&output);
+    result
+}
+
+fn decode_hex_32(value: &str) -> Option<[u8; 32]> {
+    let bytes: &[u8; 64] = value.as_bytes().try_into().ok()?;
+    if !bytes.iter().all(u8::is_ascii_hexdigit) {
+        return None;
+    }
+    let digit = |byte: u8| {
+        if byte.is_ascii_digit() {
+            byte - b'0'
+        } else {
+            byte.to_ascii_lowercase() - b'a' + 10
+        }
+    };
+    Some(std::array::from_fn(|i| {
+        (digit(bytes[2 * i]) << 4) | digit(bytes[2 * i + 1])
+    }))
+}
+
+fn constant_time_eq(left: &[u8; 32], right: &[u8; 32]) -> bool {
+    left.iter()
+        .zip(right)
+        .fold(0u8, |difference, (left, right)| difference | (left ^ right))
+        == 0
+}
+
+fn hex(value: &[u8]) -> String {
+    value.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+struct RequestProof {
+    key: [u8; 32],
+    nonce: [u8; 32],
+    request_auth: [u8; 32],
+}
+
+impl RequestProof {
+    fn append_response(&self, output: &mut Vec<u8>, payload: &[u8]) {
+        let auth = hmac_sha256(
+            &self.key,
+            RESPONSE_AUTH_DOMAIN,
+            &[&self.nonce, &self.request_auth, payload],
+        );
+        output.extend_from_slice(b"{\"payload\":");
+        output.extend_from_slice(payload);
+        output.extend_from_slice(b",\"auth\":\"");
+        output.extend_from_slice(hex(&auth).as_bytes());
+        output.extend_from_slice(b"\"}\n");
+    }
 }
 
 fn query_flow(
@@ -814,56 +899,6 @@ fn query_flow(
             .ok_or_else(|| Error::invalid("Invalid TUN destination address."))?,
         remote_port: target_port,
     })
-}
-
-fn auth(value: &str, secret: &[u8; 32]) -> bool {
-    if value.len() != 64 {
-        return false;
-    }
-    let mut decoded = [0u8; 32];
-    let digit = |b: u8| match b {
-        b'0'..=b'9' => Some(b - b'0'),
-        b'a'..=b'f' => Some(b - b'a' + 10),
-        b'A'..=b'F' => Some(b - b'A' + 10),
-        _ => None,
-    };
-    for (pair, out) in value.as_bytes().as_chunks::<2>().0.iter().zip(&mut decoded) {
-        let (Some(a), Some(b)) = (digit(pair[0]), digit(pair[1])) else {
-            return false;
-        };
-        *out = (a << 4) | b;
-    }
-    // OR every byte rather than short-circuiting on the first secret mismatch.
-    decoded
-        .iter()
-        .zip(secret)
-        .fold(0u8, |difference, (a, b)| difference | (a ^ b))
-        == 0
-}
-
-// Both private Go request structs declare Auth first, so encoding/json emits
-// this existing wire prefix for single queries and UDP batches.
-const AUTH_FIELD_PREFIX: &[u8] = b"{\"auth\":\"";
-const AUTHENTICATION_PREFIX_LENGTH: usize = AUTH_FIELD_PREFIX.len() + 64 + 1;
-const AUTHENTICATION_TIMEOUT: Duration = Duration::from_millis(100);
-const REQUEST_SLOTS: usize = 32;
-const AUTHENTICATION_SLOTS: usize = REQUEST_SLOTS * 2;
-type Authentication = (BufReader<TcpStream>, [u8; AUTHENTICATION_PREFIX_LENGTH]);
-
-async fn authenticate(
-    stream: &mut BufReader<TcpStream>,
-    secret: &[u8; 32],
-) -> Result<[u8; AUTHENTICATION_PREFIX_LENGTH]> {
-    let mut prefix = [0; AUTHENTICATION_PREFIX_LENGTH];
-    stream.read_exact(&mut prefix).await?;
-    let value = prefix
-        .strip_prefix(AUTH_FIELD_PREFIX)
-        .and_then(|value| value.strip_suffix(b"\""))
-        .and_then(|value| std::str::from_utf8(value).ok());
-    if !value.is_some_and(|value| auth(value, secret)) {
-        return Err(Error::invalid("Invalid TUN query authentication."));
-    }
-    Ok(prefix)
 }
 
 fn address(value: &str) -> Option<Address> {
@@ -888,35 +923,84 @@ fn address(value: &str) -> Option<Address> {
         _ => Some(Address { ip, scope }),
     }
 }
+const REQUEST_SLOTS: usize = 32;
+const AUTHENTICATION_SLOTS: usize = REQUEST_SLOTS * 2;
+const AUTHENTICATION_TIMEOUT: Duration = Duration::from_millis(250);
+const REQUEST_TIMEOUT: Duration = Duration::from_millis(1800);
+
+struct AuthenticatedClient {
+    stream: TcpStream,
+    request: Request,
+    proof: RequestProof,
+    deadline: Instant,
+}
+
+async fn authenticate(
+    mut stream: TcpStream,
+    key: [u8; 32],
+    accepted: Instant,
+) -> Result<AuthenticatedClient> {
+    let mut bytes = Vec::with_capacity(1024);
+    // JSON escaping can expand an envelope around a full UDP batch.
+    BufReader::new((&mut stream).take(128 * 1024))
+        .read_until(b'\n', &mut bytes)
+        .await?;
+    if bytes.last() != Some(&b'\n') {
+        return Err(Error::invalid("Incomplete or oversized TUN query."));
+    }
+    let envelope = serde_json::from_slice::<AuthenticatedRequest>(&bytes)?;
+    let nonce =
+        decode_hex_32(&envelope.nonce).ok_or_else(|| Error::invalid("Invalid TUN query nonce."))?;
+    let request_auth = decode_hex_32(&envelope.auth)
+        .ok_or_else(|| Error::invalid("Invalid TUN query authentication."))?;
+    let expected = hmac_sha256(
+        &key,
+        REQUEST_AUTH_DOMAIN,
+        &[&nonce, envelope.payload.as_bytes()],
+    );
+    if !constant_time_eq(&request_auth, &expected) {
+        return Err(Error::invalid("Invalid TUN query authentication."));
+    }
+    let request = serde_json::from_str::<Request>(&envelope.payload)?;
+    match &request {
+        Request::Single(_) if envelope.payload.len() > 1024 => {
+            return Err(Error::invalid("TUN query exceeds capacity."));
+        }
+        Request::Udp(batch) if !(1..=512).contains(&batch.udp.len()) => {
+            return Err(Error::invalid("Invalid TUN UDP batch size."));
+        }
+        _ => {}
+    }
+    Ok(AuthenticatedClient {
+        stream,
+        request,
+        proof: RequestProof {
+            key,
+            nonce,
+            request_auth,
+        },
+        deadline: accepted + REQUEST_TIMEOUT,
+    })
+}
+
 async fn serve(
-    mut stream: BufReader<TcpStream>,
+    client: AuthenticatedClient,
     state: Arc<State>,
     mut stopping: watch::Receiver<bool>,
-    mut bytes: Vec<u8>,
 ) {
     if *stopping.borrow() {
         return;
     }
+    let AuthenticatedClient {
+        mut stream,
+        request,
+        proof,
+        deadline,
+    } = client;
     let request = async {
-        const UDP_BATCH_LIMIT: usize = 512;
-        bytes.reserve(1024usize.saturating_sub(bytes.len()));
-        (&mut stream)
-            .take((64 * 1024usize).saturating_sub(bytes.len()) as u64)
-            .read_until(b'\n', &mut bytes)
-            .await?;
-        if bytes.last() != Some(&b'\n') {
-            return Err(Error::invalid("Incomplete or oversized TUN query."));
-        }
-        let query = match serde_json::from_slice::<Request>(&bytes)? {
-            Request::Single(query) if bytes.len() <= 1024 => query,
-            Request::Single(_) => return Err(Error::invalid("TUN query exceeds capacity.")),
+        let query = match request {
+            Request::Single(query) => query,
             Request::Udp(batch) => {
-                if !auth(&batch.auth, &state.secret) {
-                    return Err(Error::invalid("Invalid TUN query authentication."));
-                }
-                if !(1..=UDP_BATCH_LIMIT).contains(&batch.udp.len()) {
-                    return Err(Error::invalid("Invalid TUN UDP batch size."));
-                }
                 let flows = batch
                     .udp
                     .into_iter()
@@ -928,13 +1012,10 @@ async fn serve(
                     })
                     .collect();
                 return state
-                    .serve_udp(flows, stream.get_mut(), batch.first_pass)
+                    .serve_udp(flows, &mut stream, batch.first_pass, &proof)
                     .await;
             }
         };
-        if !auth(&query.auth, &state.secret) {
-            return Err(Error::invalid("Invalid TUN query authentication."));
-        }
         let protocol = match query.network.as_str() {
             "tcp" => 6,
             "udp" => 17,
@@ -965,11 +1046,16 @@ async fn serve(
             result.application_proof = None;
             response = serde_json::to_vec(&result)?;
         }
-        response.push(b'\n');
-        stream.get_mut().write_all(&response).await?;
+        let mut authenticated = Vec::with_capacity(response.len() + 96);
+        proof.append_response(&mut authenticated, &response);
+        stream.write_all(&authenticated).await?;
         Ok::<_, Error>(())
     };
-    tokio::select! {biased; _=stopping.changed()=>{},_=tokio::time::timeout(Duration::from_millis(1800),request)=>{}}
+    tokio::select! {
+        biased;
+        _ = stopping.changed() => {},
+        _ = timeout_at(deadline, request) => {},
+    }
     // Invalid/expired/unresolved queries are closed without a fallback identity.
 }
 async fn accept_loop(
@@ -980,13 +1066,14 @@ async fn accept_loop(
     if *stopping.borrow() {
         return Ok(());
     }
-    // The private core writes the fixed-size auth field first. Keep those short
-    // reads separate from the authenticated request pool.
-    let mut authentications: JoinSet<Option<Authentication>> = JoinSet::new();
+    let key = hmac_sha256(&state.secret, AUTHENTICATION_KEY_DOMAIN, &[]);
+    // Completed authentication tasks waiting for a request slot also count
+    // against the admission limit.
+    let mut authentications: JoinSet<Option<AuthenticatedClient>> = JoinSet::new();
     let mut clients = JoinSet::new();
     let result = async {
         loop {
-            let (client, _) = tokio::select! {
+            let (stream, _) = tokio::select! {
                 biased;
                 _ = stopping.changed() => break,
                 Some(result) = clients.join_next() => {
@@ -994,31 +1081,20 @@ async fn accept_loop(
                     continue;
                 },
                 Some(result) = authentications.join_next(), if clients.len() < REQUEST_SLOTS => {
-                    let authenticated = result
-                        .map_err(|_| Error::invalid("TUN bridge authentication panicked."))?;
-                    let Some((client, prefix)) = authenticated else {
-                        continue;
-                    };
-                    clients.spawn(serve(client, state.clone(), stopping.clone(), prefix.to_vec()));
+                    let authenticated = result.map_err(|_| Error::invalid("TUN bridge authentication panicked."))?;
+                    if let Some(client) = authenticated.filter(|client| Instant::now() < client.deadline) {
+                        clients.spawn(serve(client, state.clone(), stopping.clone()));
+                    }
                     continue;
                 },
                 result = listener.accept(), if authentications.len() < AUTHENTICATION_SLOTS => result?,
             };
-            let (secret, mut client_stopping) = (state.secret, stopping.clone());
+            let accepted = Instant::now();
             authentications.spawn(async move {
-                let mut client = BufReader::new(client);
-                let prefix = tokio::select! {
-                    biased;
-                    _ = client_stopping.changed() => return None,
-                    result = tokio::time::timeout(
-                        AUTHENTICATION_TIMEOUT,
-                        authenticate(&mut client, &secret),
-                    ) => match result {
-                        Ok(Ok(prefix)) => prefix,
-                        _ => return None,
-                    },
-                };
-                Some((client, prefix))
+                timeout_at(accepted + AUTHENTICATION_TIMEOUT, authenticate(stream, key, accepted))
+                    .await
+                    .ok()?
+                    .ok()
             });
         }
         Ok::<_, Error>(())
@@ -1385,11 +1461,30 @@ mod tests {
         assert!(app.close().await.is_err());
     }
     #[test]
-    fn auth_and_scoped_mapped_addresses_are_strict() {
-        assert!(auth(&"11".repeat(32), &[0x11; 32]));
-        assert!(!auth(&format!("{}12", "11".repeat(31)), &[0x11; 32]));
-        assert!(!auth(&"gg".repeat(32), &[0; 32]));
-        assert!(!auth("", &[0; 32]));
+    fn authentication_and_scoped_mapped_addresses_are_strict() {
+        assert_eq!(decode_hex_32(&"11".repeat(32)), Some([0x11; 32]));
+        assert_eq!(decode_hex_32(&"aB".repeat(32)), Some([0xab; 32]));
+        assert!(decode_hex_32(&"1".repeat(63)).is_none());
+        assert!(decode_hex_32(&"1".repeat(65)).is_none());
+        assert!(decode_hex_32(&"gg".repeat(32)).is_none());
+        assert!(decode_hex_32("").is_none());
+        let secret = [0x11; 32];
+        let authentication_key = hmac_sha256(&secret, AUTHENTICATION_KEY_DOMAIN, &[]);
+        let nonce = [0x22; 32];
+        let payload = br#"{"network":"tcp"}"#;
+        let proof = hmac_sha256(&authentication_key, REQUEST_AUTH_DOMAIN, &[&nonce, payload]);
+        assert!(constant_time_eq(
+            &proof,
+            &hmac_sha256(&authentication_key, REQUEST_AUTH_DOMAIN, &[&nonce, payload])
+        ));
+        assert!(!constant_time_eq(
+            &proof,
+            &hmac_sha256(
+                &authentication_key,
+                REQUEST_AUTH_DOMAIN,
+                &[&nonce, br#"{"network":"udp"}"#]
+            )
+        ));
         assert_eq!(
             address("::ffff:127.2.3.4").unwrap().ip,
             "127.2.3.4".parse::<IpAddr>().unwrap()
@@ -1457,17 +1552,10 @@ mod tests {
         let client = TcpStream::connect(listener.local_addr().unwrap())
             .await
             .unwrap();
-        let (stream, _) = listener.accept().await.unwrap();
         let (stop, stopping) = watch::channel(false);
-        let server = tokio::spawn(serve(
-            BufReader::new(stream),
-            state.clone(),
-            stopping,
-            Vec::new(),
-        ));
+        let server = tokio::spawn(accept_loop(listener, state.clone(), stopping));
         let mut reader = BufReader::new(client);
-        let request = serde_json::json!({
-            "auth": "0".repeat(64),
+        let payload = serde_json::json!({
             "firstPass": first_pass,
             "udp": [
                 ["127.0.0.1", 0, "192.0.2.1", 53],
@@ -1475,12 +1563,25 @@ mod tests {
                 ["127.0.0.1", 12002, "192.0.2.1", 53],
                 ["127.0.0.1", 12002, "192.0.2.2", 443]
             ]
+        })
+        .to_string();
+        let nonce = [0x22; 32];
+        let authentication_key = hmac_sha256(&[0; 32], AUTHENTICATION_KEY_DOMAIN, &[]);
+        let request_auth = hmac_sha256(
+            &authentication_key,
+            REQUEST_AUTH_DOMAIN,
+            &[&nonce, payload.as_bytes()],
+        );
+        let request = serde_json::json!({
+            "nonce": hex(&nonce),
+            "payload": payload,
+            "auth": hex(&request_auth),
         });
-        reader
-            .get_mut()
-            .write_all(format!("{request}\n").as_bytes())
-            .await
-            .unwrap();
+        let frame = format!("{request}\n");
+        let (first, rest) = frame.as_bytes().split_at(frame.len() / 2);
+        reader.get_mut().write_all(first).await.unwrap();
+        tokio::task::yield_now().await;
+        reader.get_mut().write_all(rest).await.unwrap();
         tokio::time::timeout(Duration::from_secs(1), state.udp_changed.notified())
             .await
             .unwrap();
@@ -1495,7 +1596,14 @@ mod tests {
             reader.read_line(&mut line).await.unwrap();
             assert_eq!(
                 serde_json::from_str::<serde_json::Value>(&line).unwrap(),
-                serde_json::json!({"index":1, "pending":true})
+                serde_json::json!({
+                    "payload":{"index":1, "pending":true},
+                    "auth": hex(&hmac_sha256(
+                        &authentication_key,
+                        RESPONSE_AUTH_DOMAIN,
+                        &[&nonce, &request_auth, br#"{"index":1,"pending":true}"#]
+                    ))
+                })
             );
         }
         for index in [2, 3] {
@@ -1505,17 +1613,20 @@ mod tests {
                 .unwrap()
                 .unwrap();
             let reply: serde_json::Value = serde_json::from_str(&line).unwrap();
-            assert_eq!(reply["index"], index);
-            assert_eq!(reply["identity"]["udpOwner"]["pid"], key.pid);
-            assert_eq!(reply["identity"]["udpOwner"]["started"], key.started);
+            assert_eq!(reply["auth"].as_str().map(str::len), Some(64));
+            assert_eq!(reply["payload"]["index"], index);
+            assert_eq!(reply["payload"]["identity"]["udpOwner"]["pid"], key.pid);
+            assert_eq!(
+                reply["payload"]["identity"]["udpOwner"]["started"],
+                key.started
+            );
         }
         if first_pass {
             let mut line = String::new();
             assert_eq!(reader.read_line(&mut line).await.unwrap(), 0);
-        } else {
-            stop.send(true).unwrap();
         }
-        server.await.unwrap();
+        stop.send(true).unwrap();
+        server.await.unwrap().unwrap();
     }
     #[tokio::test]
     async fn reported_runtime_fault_does_not_become_a_retirement_failure() {
@@ -1610,32 +1721,6 @@ mod tests {
         .unwrap()
         .unwrap();
         let _replacement = TcpListener::bind(address).await.unwrap();
-    }
-    #[tokio::test]
-    async fn authenticates_and_serves_a_request_split_across_reads() {
-        let state = lifecycle_state();
-        let (stop, stopping) = watch::channel(false);
-        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
-        let address = listener.local_addr().unwrap();
-        let task = tokio::spawn(accept_loop(listener, state.clone(), stopping));
-        let mut authenticated = TcpStream::connect(address).await.unwrap();
-        let request = format!(
-            "{{\"auth\":\"{}\",\"udp\":[[\"127.0.0.1\",12001,\"192.0.2.1\",53]],\"firstPass\":true}}\n",
-            "00".repeat(32)
-        );
-        let (first, rest) = request.as_bytes().split_at(AUTH_FIELD_PREFIX.len() + 16);
-        authenticated.write_all(first).await.unwrap();
-        tokio::task::yield_now().await;
-        authenticated.write_all(rest).await.unwrap();
-        tokio::time::timeout(Duration::from_secs(1), state.udp_changed.notified())
-            .await
-            .unwrap();
-        stop.send(true).unwrap();
-        tokio::time::timeout(Duration::from_secs(1), task)
-            .await
-            .unwrap()
-            .unwrap()
-            .unwrap();
     }
     #[tokio::test]
     async fn stop_drains_connected_attribution_clients() {
