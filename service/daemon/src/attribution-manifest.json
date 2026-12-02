@@ -5,7 +5,7 @@
   },
   {
     "path": "provenance.json",
-    "sha256": "531c44f55fc4e422c2bc68218e6f54193cb911de50f4321a0325145e27b99c7e"
+    "sha256": "85026c551263084ca22e5c45f8b6fe306fdbf3ba2192605dd0cd20d0768030f2"
   },
   {
     "path": "THIRD-PARTY-NOTICES.md",
@@ -13,6 +13,6 @@
   },
   {
     "path": "wayrill-attribution.exe",
-    "sha256": "4f77e577a28fb2ca398406b16f9e9e7038259ea00fc5d666d5bdb13e028901e7"
+    "sha256": "bdfd1fbb01b3b6de94c8f7263cc4091cff22eed3b21f71b058be090f9de67934"
   }
 ]

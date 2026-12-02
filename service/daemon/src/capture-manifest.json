@@ -5,7 +5,7 @@
   },
   {
     "path": "provenance.json",
-    "sha256": "531c44f55fc4e422c2bc68218e6f54193cb911de50f4321a0325145e27b99c7e"
+    "sha256": "85026c551263084ca22e5c45f8b6fe306fdbf3ba2192605dd0cd20d0768030f2"
   },
   {
     "path": "THIRD-PARTY-NOTICES.md",
@@ -13,6 +13,6 @@
   },
   {
     "path": "wayrill-capture.exe",
-    "sha256": "cf3b781823db46db557dc6a762fa27994415ecdd54588a56394d880e66301682"
+    "sha256": "7f11f738049b7544c765c65d7cf5b5f7838b63e86c449a9a087b73cc89bf3f35"
   }
 ]
