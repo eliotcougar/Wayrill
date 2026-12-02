@@ -331,6 +331,9 @@ has a domain-separated HMAC over that nonce, request proof and exact identity
 payload. Routing identities use a separately derived suffix, so observing one
 does not disclose the response-authentication key. A process that later rebinds
 the loopback port therefore cannot manufacture an accepted routing identity.
+The companion reads and verifies the request in a short, separately bounded
+admission phase. Only verified requests take a slot for process and NAT lookup,
+and waiting for a slot counts toward the request deadline.
 
 The same hook distinguishes shared IPv6 traffic and proven Windows NAT sessions.
 For NAT, it changes routing source/tag metadata while retaining packet-stack wire

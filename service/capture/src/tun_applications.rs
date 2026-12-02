@@ -29,8 +29,9 @@ use std::{
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     net::{TcpListener, TcpStream},
-    sync::{oneshot, watch, Notify, Semaphore},
+    sync::{oneshot, watch, Notify},
     task::{JoinHandle, JoinSet},
+    time::{timeout_at, Instant},
 };
 #[cfg(test)]
 use windows_sys::Win32::Foundation::ERROR_BAD_LENGTH;
@@ -371,9 +372,7 @@ impl State {
         mut flows: Vec<(usize, Flow)>,
         stream: &mut TcpStream,
         first_pass: bool,
-        authentication_key: &[u8; 32],
-        nonce: &[u8; 32],
-        request_auth: &[u8; 32],
+        proof: &RequestProof,
     ) -> Result<()> {
         let arrived = clock::milliseconds();
         let mut encoded = Vec::new();
@@ -434,24 +433,12 @@ impl State {
                                 },
                             )?;
                         }
-                        append_authenticated_response(
-                            &mut encoded,
-                            authentication_key,
-                            nonce,
-                            request_auth,
-                            &payload,
-                        );
+                        proof.append_response(&mut encoded, &payload);
                     } else if first_pass {
                         let payload = serde_json::to_vec(
                             &serde_json::json!({ "index": index, "pending": true }),
                         )?;
-                        append_authenticated_response(
-                            &mut encoded,
-                            authentication_key,
-                            nonce,
-                            request_auth,
-                            &payload,
-                        );
+                        proof.append_response(&mut encoded, &payload);
                     } else {
                         pending.push((index, flow));
                     }
@@ -873,23 +860,25 @@ fn hex(value: &[u8]) -> String {
     value.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
-fn append_authenticated_response(
-    output: &mut Vec<u8>,
-    authentication_key: &[u8; 32],
-    nonce: &[u8; 32],
-    request_auth: &[u8; 32],
-    payload: &[u8],
-) {
-    let auth = hmac_sha256(
-        authentication_key,
-        RESPONSE_AUTH_DOMAIN,
-        &[nonce, request_auth, payload],
-    );
-    output.extend_from_slice(b"{\"payload\":");
-    output.extend_from_slice(payload);
-    output.extend_from_slice(b",\"auth\":\"");
-    output.extend_from_slice(hex(&auth).as_bytes());
-    output.extend_from_slice(b"\"}\n");
+struct RequestProof {
+    key: [u8; 32],
+    nonce: [u8; 32],
+    request_auth: [u8; 32],
+}
+
+impl RequestProof {
+    fn append_response(&self, output: &mut Vec<u8>, payload: &[u8]) {
+        let auth = hmac_sha256(
+            &self.key,
+            RESPONSE_AUTH_DOMAIN,
+            &[&self.nonce, &self.request_auth, payload],
+        );
+        output.extend_from_slice(b"{\"payload\":");
+        output.extend_from_slice(payload);
+        output.extend_from_slice(b",\"auth\":\"");
+        output.extend_from_slice(hex(&auth).as_bytes());
+        output.extend_from_slice(b"\"}\n");
+    }
 }
 
 fn query_flow(
@@ -934,41 +923,84 @@ fn address(value: &str) -> Option<Address> {
         _ => Some(Address { ip, scope }),
     }
 }
-async fn serve(mut stream: TcpStream, state: Arc<State>, mut stopping: watch::Receiver<bool>) {
+const REQUEST_SLOTS: usize = 32;
+const AUTHENTICATION_SLOTS: usize = REQUEST_SLOTS * 2;
+const AUTHENTICATION_TIMEOUT: Duration = Duration::from_millis(250);
+const REQUEST_TIMEOUT: Duration = Duration::from_millis(1800);
+
+struct AuthenticatedClient {
+    stream: TcpStream,
+    request: Request,
+    proof: RequestProof,
+    deadline: Instant,
+}
+
+async fn authenticate(
+    mut stream: TcpStream,
+    key: [u8; 32],
+    accepted: Instant,
+) -> Result<AuthenticatedClient> {
+    let mut bytes = Vec::with_capacity(1024);
+    // JSON escaping can expand an envelope around a full UDP batch.
+    BufReader::new((&mut stream).take(128 * 1024))
+        .read_until(b'\n', &mut bytes)
+        .await?;
+    if bytes.last() != Some(&b'\n') {
+        return Err(Error::invalid("Incomplete or oversized TUN query."));
+    }
+    let envelope = serde_json::from_slice::<AuthenticatedRequest>(&bytes)?;
+    let nonce =
+        decode_hex_32(&envelope.nonce).ok_or_else(|| Error::invalid("Invalid TUN query nonce."))?;
+    let request_auth = decode_hex_32(&envelope.auth)
+        .ok_or_else(|| Error::invalid("Invalid TUN query authentication."))?;
+    let expected = hmac_sha256(
+        &key,
+        REQUEST_AUTH_DOMAIN,
+        &[&nonce, envelope.payload.as_bytes()],
+    );
+    if !constant_time_eq(&request_auth, &expected) {
+        return Err(Error::invalid("Invalid TUN query authentication."));
+    }
+    let request = serde_json::from_str::<Request>(&envelope.payload)?;
+    match &request {
+        Request::Single(_) if envelope.payload.len() > 1024 => {
+            return Err(Error::invalid("TUN query exceeds capacity."));
+        }
+        Request::Udp(batch) if !(1..=512).contains(&batch.udp.len()) => {
+            return Err(Error::invalid("Invalid TUN UDP batch size."));
+        }
+        _ => {}
+    }
+    Ok(AuthenticatedClient {
+        stream,
+        request,
+        proof: RequestProof {
+            key,
+            nonce,
+            request_auth,
+        },
+        deadline: accepted + REQUEST_TIMEOUT,
+    })
+}
+
+async fn serve(
+    client: AuthenticatedClient,
+    state: Arc<State>,
+    mut stopping: watch::Receiver<bool>,
+) {
     if *stopping.borrow() {
         return;
     }
+    let AuthenticatedClient {
+        mut stream,
+        request,
+        proof,
+        deadline,
+    } = client;
     let request = async {
-        const UDP_BATCH_LIMIT: usize = 512;
-        let mut bytes = Vec::with_capacity(1024);
-        // The authenticated envelope JSON-escapes the bounded batch payload.
-        BufReader::new((&mut stream).take(128 * 1024))
-            .read_until(b'\n', &mut bytes)
-            .await?;
-        if bytes.last() != Some(&b'\n') {
-            return Err(Error::invalid("Incomplete or oversized TUN query."));
-        }
-        let request = serde_json::from_slice::<AuthenticatedRequest>(&bytes)?;
-        let nonce = decode_hex_32(&request.nonce)
-            .ok_or_else(|| Error::invalid("Invalid TUN query nonce."))?;
-        let request_auth = decode_hex_32(&request.auth)
-            .ok_or_else(|| Error::invalid("Invalid TUN query authentication."))?;
-        let authentication_key = hmac_sha256(&state.secret, AUTHENTICATION_KEY_DOMAIN, &[]);
-        let expected = hmac_sha256(
-            &authentication_key,
-            REQUEST_AUTH_DOMAIN,
-            &[&nonce, request.payload.as_bytes()],
-        );
-        if !constant_time_eq(&request_auth, &expected) {
-            return Err(Error::invalid("Invalid TUN query authentication."));
-        }
-        let query = match serde_json::from_str::<Request>(&request.payload)? {
-            Request::Single(query) if request.payload.len() <= 1024 => query,
-            Request::Single(_) => return Err(Error::invalid("TUN query exceeds capacity.")),
+        let query = match request {
+            Request::Single(query) => query,
             Request::Udp(batch) => {
-                if !(1..=UDP_BATCH_LIMIT).contains(&batch.udp.len()) {
-                    return Err(Error::invalid("Invalid TUN UDP batch size."));
-                }
                 let flows = batch
                     .udp
                     .into_iter()
@@ -980,14 +1012,7 @@ async fn serve(mut stream: TcpStream, state: Arc<State>, mut stopping: watch::Re
                     })
                     .collect();
                 return state
-                    .serve_udp(
-                        flows,
-                        &mut stream,
-                        batch.first_pass,
-                        &authentication_key,
-                        &nonce,
-                        &request_auth,
-                    )
+                    .serve_udp(flows, &mut stream, batch.first_pass, &proof)
                     .await;
             }
         };
@@ -1022,17 +1047,15 @@ async fn serve(mut stream: TcpStream, state: Arc<State>, mut stopping: watch::Re
             response = serde_json::to_vec(&result)?;
         }
         let mut authenticated = Vec::with_capacity(response.len() + 96);
-        append_authenticated_response(
-            &mut authenticated,
-            &authentication_key,
-            &nonce,
-            &request_auth,
-            &response,
-        );
+        proof.append_response(&mut authenticated, &response);
         stream.write_all(&authenticated).await?;
         Ok::<_, Error>(())
     };
-    tokio::select! {biased; _=stopping.changed()=>{},_=tokio::time::timeout(Duration::from_millis(1800),request)=>{}}
+    tokio::select! {
+        biased;
+        _ = stopping.changed() => {},
+        _ = timeout_at(deadline, request) => {},
+    }
     // Invalid/expired/unresolved queries are closed without a fallback identity.
 }
 async fn accept_loop(
@@ -1043,28 +1066,45 @@ async fn accept_loop(
     if *stopping.borrow() {
         return Ok(());
     }
-    let slots = Arc::new(Semaphore::new(32));
+    let key = hmac_sha256(&state.secret, AUTHENTICATION_KEY_DOMAIN, &[]);
+    // Completed authentication tasks waiting for a request slot also count
+    // against the admission limit.
+    let mut authentications: JoinSet<Option<AuthenticatedClient>> = JoinSet::new();
     let mut clients = JoinSet::new();
-    let result=async {
+    let result = async {
         loop {
-            let slot=tokio::select! {biased; _=stopping.changed()=>break,slot=slots.clone().acquire_owned()=>slot.map_err(|_|Error::invalid("TUN bridge slots closed."))?};
-            let (client,_)=tokio::select! {
+            let (stream, _) = tokio::select! {
                 biased;
-                _=stopping.changed()=>break,
-                result=listener.accept()=>result?,
-                Some(result)=clients.join_next()=>{result.map_err(|_|Error::invalid("TUN bridge client panicked."))?;continue;},
+                _ = stopping.changed() => break,
+                Some(result) = clients.join_next() => {
+                    result.map_err(|_| Error::invalid("TUN bridge client panicked."))?;
+                    continue;
+                },
+                Some(result) = authentications.join_next(), if clients.len() < REQUEST_SLOTS => {
+                    let authenticated = result.map_err(|_| Error::invalid("TUN bridge authentication panicked."))?;
+                    if let Some(client) = authenticated.filter(|client| Instant::now() < client.deadline) {
+                        clients.spawn(serve(client, state.clone(), stopping.clone()));
+                    }
+                    continue;
+                },
+                result = listener.accept(), if authentications.len() < AUTHENTICATION_SLOTS => result?,
             };
-            let (state,stopping)=(state.clone(),stopping.clone());
-            clients.spawn(async move {let _slot=slot;serve(client,state,stopping).await;});
-            while let Some(result)=clients.try_join_next(){result.map_err(|_|Error::invalid("TUN bridge client panicked."))?;}
+            let accepted = Instant::now();
+            authentications.spawn(async move {
+                timeout_at(accepted + AUTHENTICATION_TIMEOUT, authenticate(stream, key, accepted))
+                    .await
+                    .ok()?
+                    .ok()
+            });
         }
-        Ok::<_,Error>(())
-    }.await;
+        Ok::<_, Error>(())
+    }
+    .await;
     if let Err(error) = &result {
         state.fail(error.clone());
     }
-    clients.abort_all();
-    while clients.join_next().await.is_some() {}
+    authentications.shutdown().await;
+    clients.shutdown().await;
     result
 }
 
@@ -1512,9 +1552,8 @@ mod tests {
         let client = TcpStream::connect(listener.local_addr().unwrap())
             .await
             .unwrap();
-        let (stream, _) = listener.accept().await.unwrap();
         let (stop, stopping) = watch::channel(false);
-        let server = tokio::spawn(serve(stream, state.clone(), stopping));
+        let server = tokio::spawn(accept_loop(listener, state.clone(), stopping));
         let mut reader = BufReader::new(client);
         let payload = serde_json::json!({
             "firstPass": first_pass,
@@ -1538,11 +1577,11 @@ mod tests {
             "payload": payload,
             "auth": hex(&request_auth),
         });
-        reader
-            .get_mut()
-            .write_all(format!("{request}\n").as_bytes())
-            .await
-            .unwrap();
+        let frame = format!("{request}\n");
+        let (first, rest) = frame.as_bytes().split_at(frame.len() / 2);
+        reader.get_mut().write_all(first).await.unwrap();
+        tokio::task::yield_now().await;
+        reader.get_mut().write_all(rest).await.unwrap();
         tokio::time::timeout(Duration::from_secs(1), state.udp_changed.notified())
             .await
             .unwrap();
@@ -1585,10 +1624,9 @@ mod tests {
         if first_pass {
             let mut line = String::new();
             assert_eq!(reader.read_line(&mut line).await.unwrap(), 0);
-        } else {
-            stop.send(true).unwrap();
         }
-        server.await.unwrap();
+        stop.send(true).unwrap();
+        server.await.unwrap().unwrap();
     }
     #[tokio::test]
     async fn reported_runtime_fault_does_not_become_a_retirement_failure() {
