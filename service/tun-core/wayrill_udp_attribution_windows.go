@@ -13,6 +13,7 @@ type wayrillUDPBatchKey struct{}
 
 type wayrillUDPQuery struct {
 	address string
+	secret  [32]byte
 	query   wayrillQuery
 	ctx     context.Context
 	reply   chan wayrillUDPResult
@@ -51,11 +52,11 @@ func (b *wayrillUDPBatcher) close() {
 	b.worker.Wait()
 }
 
-func (b *wayrillUDPBatcher) lookup(ctx context.Context, address string, query wayrillQuery) (wayrillIdentity, error) {
+func (b *wayrillUDPBatcher) lookup(ctx context.Context, address string, secret [32]byte, query wayrillQuery) (wayrillIdentity, error) {
 	ctx, cancel := context.WithTimeout(ctx, 1800*time.Millisecond)
 	defer cancel()
 	for _, queue := range []chan *wayrillUDPQuery{b.queue, b.retries} {
-		request := &wayrillUDPQuery{address, query, ctx, make(chan wayrillUDPResult, 1)}
+		request := &wayrillUDPQuery{address, secret, query, ctx, make(chan wayrillUDPResult, 1)}
 		select {
 		case queue <- request:
 		case <-ctx.Done():
@@ -117,13 +118,12 @@ func (b *wayrillUDPBatcher) run(queue <-chan *wayrillUDPQuery, firstPass bool) {
 func (b *wayrillUDPBatcher) exchange(queries []*wayrillUDPQuery, firstPass bool) {
 	first := queries[0]
 	request := struct {
-		Auth      string   `json:"auth"`
 		UDP       [][4]any `json:"udp"`
 		FirstPass bool     `json:"firstPass,omitempty"`
-	}{Auth: first.query.Auth, FirstPass: firstPass}
+	}{FirstPass: firstPass}
 	active := make([]*wayrillUDPQuery, 0, len(queries))
 	for _, q := range queries {
-		if q.ctx.Err() == nil && q.address == first.address && q.query.Auth == first.query.Auth {
+		if q.ctx.Err() == nil && q.address == first.address && q.secret == first.secret {
 			active = append(active, q)
 			request.UDP = append(request.UDP, [4]any{q.query.Source, q.query.SourcePort, q.query.Destination, q.query.DestinationPort})
 		}
@@ -133,10 +133,10 @@ func (b *wayrillUDPBatcher) exchange(queries []*wayrillUDPQuery, firstPass bool)
 	}
 	// Close unanswered result channels on EOF or error. No failed query can
 	// acquire an unmatched identity, and valid results progress immediately.
-	_ = wayrillAttributionExchange(b.ctx, first.address, request, func(reader *bufio.Reader) error {
+	_ = wayrillAttributionExchange(b.ctx, first.address, first.secret, request, func(reader *bufio.Reader, auth wayrillResponseAuthenticator) error {
 		for range active {
 			var reply wayrillUDPResult
-			if err := readWayrillIdentity(reader, &reply); err != nil {
+			if err := readWayrillIdentity(reader, auth, &reply); err != nil {
 				if err == io.EOF {
 					return nil
 				}
