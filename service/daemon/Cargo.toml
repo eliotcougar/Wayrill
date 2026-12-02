@@ -20,7 +20,7 @@ windows-service = "0.8.1"
 sha2 = "0.11"
 url = "2"
 idna = "=1.1.0"
-rquickjs = { version = "=0.14.0", default-features = false, features = ["array-buffer"] }
+rquickjs = { version = "=0.15.0", default-features = false, features = ["array-buffer"] }
 base64 = "0.23.1"
 aes-gcm = { version = "=0.11.1", default-features = false, features = ["aes", "alloc", "zeroize"] }
 unicode-segmentation = "1.13"
