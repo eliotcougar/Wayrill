@@ -28,7 +28,7 @@ use std::{
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     net::{TcpListener, TcpStream},
-    sync::{oneshot, watch, Notify, Semaphore},
+    sync::{oneshot, watch, Notify},
     task::{JoinHandle, JoinSet},
 };
 #[cfg(test)]
@@ -848,6 +848,7 @@ const AUTHENTICATION_PREFIX_LENGTH: usize = AUTH_FIELD_PREFIX.len() + 64 + 1;
 const AUTHENTICATION_TIMEOUT: Duration = Duration::from_millis(100);
 const REQUEST_SLOTS: usize = 32;
 const AUTHENTICATION_SLOTS: usize = REQUEST_SLOTS * 2;
+type Authentication = (BufReader<TcpStream>, [u8; AUTHENTICATION_PREFIX_LENGTH]);
 
 async fn authenticate(
     stream: &mut BufReader<TcpStream>,
@@ -981,52 +982,28 @@ async fn accept_loop(
     }
     // The private core writes the fixed-size auth field first. Keep those short
     // reads separate from the authenticated request pool.
-    let request_slots = Arc::new(Semaphore::new(REQUEST_SLOTS));
-    let mut authentications: JoinSet<
-        Option<(
-            BufReader<TcpStream>,
-            [u8; AUTHENTICATION_PREFIX_LENGTH],
-        )>,
-    > = JoinSet::new();
+    let mut authentications: JoinSet<Option<Authentication>> = JoinSet::new();
     let mut clients = JoinSet::new();
     let result = async {
         loop {
             let (client, _) = tokio::select! {
                 biased;
                 _ = stopping.changed() => break,
-                Some(result) = authentications.join_next() => {
+                Some(result) = clients.join_next() => {
+                    result.map_err(|_| Error::invalid("TUN bridge client panicked."))?;
+                    continue;
+                },
+                Some(result) = authentications.join_next(), if clients.len() < REQUEST_SLOTS => {
                     let authenticated = result
                         .map_err(|_| Error::invalid("TUN bridge authentication panicked."))?;
                     let Some((client, prefix)) = authenticated else {
                         continue;
                     };
-                    let (state, mut stopping, request_slots) =
-                        (state.clone(), stopping.clone(), request_slots.clone());
-                    clients.spawn(async move {
-                        let request_slot = tokio::select! {
-                            biased;
-                            _ = stopping.changed() => return,
-                            slot = request_slots.acquire_owned() => match slot {
-                                Ok(slot) => slot,
-                                Err(_) => return,
-                            },
-                        };
-                        let _request_slot = request_slot;
-                        serve(client, state, stopping, prefix.to_vec()).await;
-                    });
+                    clients.spawn(serve(client, state.clone(), stopping.clone(), prefix.to_vec()));
                     continue;
                 },
-                Some(result) = clients.join_next() => {
-                    result.map_err(|_| Error::invalid("TUN bridge client panicked."))?;
-                    continue;
-                },
-                result = listener.accept() => result?,
+                result = listener.accept(), if authentications.len() < AUTHENTICATION_SLOTS => result?,
             };
-            // An idle cohort cannot reserve admission: when the short-read pool
-            // is full, the newest connection replaces the stale cohort.
-            if authentications.len() >= AUTHENTICATION_SLOTS {
-                authentications.shutdown().await;
-            }
             let (secret, mut client_stopping) = (state.secret, stopping.clone());
             authentications.spawn(async move {
                 let mut client = BufReader::new(client);
@@ -1043,9 +1020,6 @@ async fn accept_loop(
                 };
                 Some((client, prefix))
             });
-            while let Some(result) = clients.try_join_next() {
-                result.map_err(|_| Error::invalid("TUN bridge client panicked."))?;
-            }
         }
         Ok::<_, Error>(())
     }
@@ -1054,8 +1028,7 @@ async fn accept_loop(
         state.fail(error.clone());
     }
     authentications.shutdown().await;
-    clients.abort_all();
-    while clients.join_next().await.is_some() {}
+    clients.shutdown().await;
     result
 }
 
@@ -1639,29 +1612,24 @@ mod tests {
         let _replacement = TcpListener::bind(address).await.unwrap();
     }
     #[tokio::test]
-    async fn idle_unauthenticated_clients_do_not_hold_request_slots() {
+    async fn authenticates_and_serves_a_request_split_across_reads() {
         let state = lifecycle_state();
         let (stop, stopping) = watch::channel(false);
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
         let address = listener.local_addr().unwrap();
         let task = tokio::spawn(accept_loop(listener, state.clone(), stopping));
-        let mut idle_clients = Vec::new();
-        for _ in 0..AUTHENTICATION_SLOTS {
-            idle_clients.push(TcpStream::connect(address).await.unwrap());
-        }
-        tokio::task::yield_now().await;
-
         let mut authenticated = TcpStream::connect(address).await.unwrap();
         let request = format!(
             "{{\"auth\":\"{}\",\"udp\":[[\"127.0.0.1\",12001,\"192.0.2.1\",53]],\"firstPass\":true}}\n",
             "00".repeat(32)
         );
-        authenticated.write_all(request.as_bytes()).await.unwrap();
+        let (first, rest) = request.as_bytes().split_at(AUTH_FIELD_PREFIX.len() + 16);
+        authenticated.write_all(first).await.unwrap();
+        tokio::task::yield_now().await;
+        authenticated.write_all(rest).await.unwrap();
         tokio::time::timeout(Duration::from_secs(1), state.udp_changed.notified())
             .await
             .unwrap();
-        assert_eq!(idle_clients.len(), AUTHENTICATION_SLOTS);
-
         stop.send(true).unwrap();
         tokio::time::timeout(Duration::from_secs(1), task)
             .await
