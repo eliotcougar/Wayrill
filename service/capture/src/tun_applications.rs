@@ -846,23 +846,20 @@ fn hmac_sha256(secret: &[u8; 32], domain: &[u8], fields: &[&[u8]]) -> [u8; 32] {
 }
 
 fn decode_hex_32(value: &str) -> Option<[u8; 32]> {
-    if value.len() != 64 {
+    let bytes: &[u8; 64] = value.as_bytes().try_into().ok()?;
+    if !bytes.iter().all(u8::is_ascii_hexdigit) {
         return None;
     }
-    let digit = |byte: u8| match byte {
-        b'0'..=b'9' => Some(byte - b'0'),
-        b'a'..=b'f' => Some(byte - b'a' + 10),
-        b'A'..=b'F' => Some(byte - b'A' + 10),
-        _ => None,
+    let digit = |byte: u8| {
+        if byte.is_ascii_digit() {
+            byte - b'0'
+        } else {
+            byte.to_ascii_lowercase() - b'a' + 10
+        }
     };
-    let mut decoded = [0u8; 32];
-    for (pair, out) in value.as_bytes().as_chunks::<2>().0.iter().zip(&mut decoded) {
-        let (Some(high), Some(low)) = (digit(pair[0]), digit(pair[1])) else {
-            return None;
-        };
-        *out = (high << 4) | low;
-    }
-    Some(decoded)
+    Some(std::array::from_fn(|i| {
+        (digit(bytes[2 * i]) << 4) | digit(bytes[2 * i + 1])
+    }))
 }
 
 fn constant_time_eq(left: &[u8; 32], right: &[u8; 32]) -> bool {
@@ -1426,7 +1423,9 @@ mod tests {
     #[test]
     fn authentication_and_scoped_mapped_addresses_are_strict() {
         assert_eq!(decode_hex_32(&"11".repeat(32)), Some([0x11; 32]));
-        assert!(decode_hex_32(&format!("{}12", "11".repeat(31))).is_some());
+        assert_eq!(decode_hex_32(&"aB".repeat(32)), Some([0xab; 32]));
+        assert!(decode_hex_32(&"1".repeat(63)).is_none());
+        assert!(decode_hex_32(&"1".repeat(65)).is_none());
         assert!(decode_hex_32(&"gg".repeat(32)).is_none());
         assert!(decode_hex_32("").is_none());
         let secret = [0x11; 32];
