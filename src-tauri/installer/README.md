@@ -6,7 +6,7 @@ Wayrill changes the maintenance page to default to installation over existing fi
 
 The final service section updates the page heading before registering/starting the coordinator and waiting for routing resumption. Failures still abort with the Unicode diagnostic log; the finish page is reached only after service health is verified. Installation does not probe or warn about a loaded shared WinDivert driver. Runtime activation retains its ownership checks.
 
-WebView2 setup is staged under an OS-generated Program Files directory whose ACL permits only SYSTEM and Administrators. Every installer mode rejects reparse points and requires a valid Microsoft Authenticode signer immediately before the elevated launch; setup removes the staging files afterward.
+When WebView2 is missing, setup stages its installer under Program Files in a directory owned by Administrators and accessible only to Administrators and SYSTEM. The download mode fetches the bootstrapper over HTTPS using Windows PowerShell. Every mode rejects reparse points, checks the Microsoft Authenticode signature before launch, and removes the staging files afterward.
 
 The Resource files page offers Original, Russian, Iranian and Chinese GeoIP/GeoSite sets. The successful bitmask is remembered in the machine registry; /RESOURCES=N can choose it for unattended installs. Existing unselected DATs remain. Missing unselected DATs are accepted only by in-place installation; external bundles retain complete hash validation. Russian full files use ru- names and older russian- files are migrated before service resumption.
 

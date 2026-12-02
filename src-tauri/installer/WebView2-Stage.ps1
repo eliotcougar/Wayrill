@@ -1,6 +1,6 @@
 param(
     [Parameter(Mandatory = $true)]
-    [ValidateSet('Protect', 'Verify')]
+    [ValidateSet('Protect', 'Download', 'Verify')]
     [string]$Action,
     [Parameter(Mandatory = $true)]
     [string]$Root,
@@ -28,7 +28,7 @@ function Assert-RegularDirectory([string]$Path) {
 function Assert-PrivateAcl([string]$Path) {
     $acl = Get-Acl -LiteralPath $Path
     $owner = $acl.GetOwner([Security.Principal.SecurityIdentifier]).Value
-    if (-not $acl.AreAccessRulesProtected -or $owner -ne $systemSid.Value) {
+    if (-not $acl.AreAccessRulesProtected -or $owner -ne $administratorsSid.Value) {
         throw 'WebView2 staging permissions are not protected.'
     }
     $rules = @($acl.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier]))
@@ -60,7 +60,7 @@ function Protect-PrivateItem([IO.FileSystemInfo]$Item) {
             [Security.AccessControl.InheritanceFlags]::ObjectInherit
         )
         $acl.SetAccessRuleProtection($true, $false)
-        $acl.SetOwner($systemSid)
+        $acl.SetOwner($administratorsSid)
         foreach ($principal in @($systemSid, $administratorsSid)) {
             $rule = [Security.AccessControl.FileSystemAccessRule]::new(
                 $principal,
@@ -74,7 +74,7 @@ function Protect-PrivateItem([IO.FileSystemInfo]$Item) {
     } else {
         $acl = [Security.AccessControl.FileSecurity]::new()
         $acl.SetAccessRuleProtection($true, $false)
-        $acl.SetOwner($systemSid)
+        $acl.SetOwner($administratorsSid)
         foreach ($principal in @($systemSid, $administratorsSid)) {
             $rule = [Security.AccessControl.FileSystemAccessRule]::new(
                 $principal,
@@ -92,7 +92,7 @@ $rootPath = Get-NormalizedPath $Root
 $expectedRoot = Get-NormalizedPath ([Environment]::GetFolderPath([Environment+SpecialFolder]::ProgramFiles))
 $directoryPath = Get-NormalizedPath $Directory
 if ($rootPath -ine $expectedRoot -or
-    (Get-NormalizedPath (Split-Path -LiteralPath $directoryPath -Parent)) -ine $rootPath) {
+    [IO.Path]::GetDirectoryName($directoryPath) -ine $rootPath) {
     throw 'WebView2 staging is outside protected Program Files.'
 }
 Assert-RegularDirectory $rootPath
@@ -113,14 +113,23 @@ if (-not $Payload) {
     throw 'WebView2 payload path is missing.'
 }
 $payloadPath = Get-NormalizedPath $Payload
-if ((Get-NormalizedPath (Split-Path -LiteralPath $payloadPath -Parent)) -ine $directoryPath) {
+if ([IO.Path]::GetDirectoryName($payloadPath) -ine $directoryPath) {
     throw 'WebView2 payload is outside its staging directory.'
+}
+Assert-PrivateAcl $directoryPath
+if ($Action -eq 'Download') {
+    if (Test-Path -LiteralPath $payloadPath) {
+        throw 'WebView2 download destination already exists.'
+    }
+    [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+    Invoke-WebRequest -UseBasicParsing -MaximumRedirection 5 -TimeoutSec 120 `
+        -Uri 'https://go.microsoft.com/fwlink/p/?LinkId=2124703' -OutFile $payloadPath
+    exit 0
 }
 $payloadItem = Get-Item -LiteralPath $payloadPath -Force
 if ($payloadItem.PSIsContainer -or ($payloadItem.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
     throw 'WebView2 payload is not a regular file.'
 }
-Assert-PrivateAcl $directoryPath
 Protect-PrivateItem $payloadItem
 
 $signature = Get-AuthenticodeSignature -LiteralPath $payloadPath

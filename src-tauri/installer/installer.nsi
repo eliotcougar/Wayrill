@@ -524,6 +524,16 @@ Function WayrillCleanupWebView2Stage
   ${EndIf}
 FunctionEnd
 
+!macro WayrillRunWebView2Stage ACTION PAYLOAD_ARGS
+  ${DisableX64FSRedirection}
+  ClearErrors
+  ExecWait '"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$WebView2StageDir\WebView2-Stage.ps1" -Action ${ACTION} -Root "$WebView2StageRoot" -Directory "$WebView2StageDir" ${PAYLOAD_ARGS}' $WebView2CheckResult
+  ${If} ${Errors}
+    StrCpy $WebView2CheckResult 1
+  ${EndIf}
+  ${EnableX64FSRedirection}
+!macroend
+
 Function WayrillPrepareWebView2Stage
   StrCpy $6 ""
   StrCpy $WebView2StageDir ""
@@ -571,16 +581,8 @@ Function WayrillPrepareWebView2Stage
 
   SetOutPath "$WebView2StageDir"
   File "/oname=$WebView2StageDir\WebView2-Stage.ps1" "${WAYRILL_HOOK_DIR}\installer\WebView2-Stage.ps1"
-  ${DisableX64FSRedirection}
-  ClearErrors
-  ExecWait '"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$WebView2StageDir\WebView2-Stage.ps1" -Action Protect -Root "$WebView2StageRoot" -Directory "$WebView2StageDir"' $0
-  ${If} ${Errors}
-    StrCpy $0 1
-  ${EndIf}
-  StrCpy $WebView2CheckResult $0
-  ${EnableX64FSRedirection}
-  StrCpy $0 $WebView2CheckResult
-  ${If} $0 != 0
+  !insertmacro WayrillRunWebView2Stage Protect ""
+  ${If} $WebView2CheckResult != 0
     DetailPrint "Could not protect the WebView2 staging directory."
     Call WayrillCleanupWebView2Stage
     Abort "$(webview2AbortError)"
@@ -589,15 +591,7 @@ FunctionEnd
 
 !macro WayrillPrepareWebView2Payload
   Call WayrillPrepareWebView2Stage
-  ClearErrors
-  GetTempFileName $6 "$WebView2StageDir"
-  ${If} ${Errors}
-    DetailPrint "Could not reserve a protected WebView2 payload path."
-    Call WayrillCleanupWebView2Stage
-    Abort "$(webview2AbortError)"
-  ${EndIf}
-  Delete "$6"
-  StrCpy $6 "$6.exe"
+  StrCpy $6 "$WebView2StageDir\WebView2Setup.exe"
 !macroend
 
 Section WebView2
@@ -619,9 +613,8 @@ Section WebView2
       !if "${INSTALLWEBVIEW2MODE}" == "downloadBootstrapper"
         !insertmacro WayrillPrepareWebView2Payload
         DetailPrint "$(webview2Downloading)"
-        NSISdl::download "https://go.microsoft.com/fwlink/p/?LinkId=2124703" "$6"
-        Pop $0
-        ${If} $0 == "success"
+        !insertmacro WayrillRunWebView2Stage Download '-Payload "$6"'
+        ${If} $WebView2CheckResult == 0
           DetailPrint "$(webview2DownloadSuccess)"
         ${Else}
           DetailPrint "$(webview2DownloadError)"
@@ -651,16 +644,8 @@ Section WebView2
         DetailPrint "$(installingWebview2)"
         ; Verify the staged file after its final write. The protected directory
         ; prevents a normal interactive process from replacing it before launch.
-        ${DisableX64FSRedirection}
-        ClearErrors
-        ExecWait '"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$WebView2StageDir\WebView2-Stage.ps1" -Action Verify -Root "$WebView2StageRoot" -Directory "$WebView2StageDir" -Payload "$6"' $0
-        ${If} ${Errors}
-          StrCpy $0 1
-        ${EndIf}
-        StrCpy $WebView2CheckResult $0
-        ${EnableX64FSRedirection}
-        StrCpy $0 $WebView2CheckResult
-        ${If} $0 != 0
+        !insertmacro WayrillRunWebView2Stage Verify '-Payload "$6"'
+        ${If} $WebView2CheckResult != 0
           DetailPrint "WebView2 setup failed security validation."
           Call WayrillCleanupWebView2Stage
           Abort "$(webview2AbortError)"
