@@ -100,6 +100,7 @@ pub(crate) struct RuntimeSource {
     pub(crate) source_hash: Option<String>,
     pub(crate) running: bool,
     pub(crate) wants_running: bool,
+    pub(crate) recovery_pending: bool,
 }
 impl Applied {
     fn matches(&self, source: &RuntimeSource) -> bool {
@@ -1167,6 +1168,43 @@ impl Drop for Actor {
 mod tests {
     use super::*;
     #[test]
+    fn pool_defers_during_routing_recovery_and_retries_before_the_regular_interval() {
+        let manager = manager();
+        let mut state = manager.state.lock().unwrap();
+        Arc::make_mut(&mut state.library).pool = Some(
+            serde_json::from_value(json!({
+                "source":{"kind":"folder","address":"C:\\Pool","invite":"fixture"},
+                "name":"Test Pool","digest":"delivery","checkedAt":1,"refreshMinutes":1440
+            }))
+            .unwrap(),
+        );
+        state.pool_last_check = Some(1);
+        let mut routing = RuntimeSource {
+            revision: 3,
+            hash: None,
+            source_hash: None,
+            running: true,
+            wants_running: true,
+            recovery_pending: true,
+        };
+        let deferred = pool::require_refresh_ready(&routing);
+        assert!(deferred.as_ref().unwrap_err().retryable);
+        pool::record_refresh(&mut state, &deferred);
+        assert_eq!(state.pool_last_check, Some(1));
+        assert!(pool::next_check(&state) <= Instant::now() + Duration::from_secs(15));
+
+        routing.recovery_pending = false;
+        pool::record_refresh(&mut state, &pool::require_refresh_ready(&routing));
+        assert!(state.pool_last_check.unwrap() > 1);
+        assert!(state.pool_error.is_none());
+        assert!(pool::next_check(&state) > Instant::now() + Duration::from_secs(23 * 3600));
+
+        routing.running = false;
+        routing.wants_running = false;
+        assert!(pool::require_refresh_ready(&routing).is_ok());
+    }
+
+    #[test]
     fn a_deferred_pool_delivery_leaves_subscription_jobs_and_disconnect_available() {
         let manager = manager();
         {
@@ -1325,6 +1363,7 @@ mod tests {
             source_hash: Some("one".into()),
             running: true,
             wants_running: true,
+            recovery_pending: false,
         };
         assert!(applied.matches(&source));
         source.source_hash = Some("two".into());

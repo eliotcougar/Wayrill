@@ -868,17 +868,19 @@ pub(super) fn run(kernel: Arc<Mutex<Kernel>>, manager: Manager, shutdown: Arc<At
                     let refresh = matches!(task, pool::Task::Refresh);
                     let result = pool::perform(&kernel, &manager, task, Some(id), &stop, &shutdown);
                     let mut state = manager.state.lock().unwrap();
-                    if !preview {
-                        next_pool = pool::next_check(state.library.pool.as_ref());
-                    }
                     state.pool_busy = false;
-                    if refresh && state.library.pool.is_some() {
-                        state.pool_last_check = Some(now());
-                    } else if state.library.pool.is_none() {
-                        state.pool_last_check = None;
+                    if refresh {
+                        pool::record_refresh(&mut state, &result);
+                    } else {
+                        if state.library.pool.is_none() {
+                            state.pool_last_check = None;
+                        }
+                        if !preview && !changes_interval {
+                            state.pool_error = result.as_ref().err().cloned();
+                        }
                     }
-                    if !preview && !changes_interval {
-                        state.pool_error = result.as_ref().err().cloned();
+                    if !preview {
+                        next_pool = pool::next_check(&state);
                     }
                     if state.library.pool_pending.is_some() {
                         next_pool_recovery = Instant::now();
@@ -991,10 +993,9 @@ pub(super) fn run(kernel: Arc<Mutex<Kernel>>, manager: Manager, shutdown: Arc<At
                     &shutdown,
                 );
                 let mut state = manager.state.lock().unwrap();
-                next_pool = pool::next_check(state.library.pool.as_ref());
                 state.pool_busy = false;
-                state.pool_last_check = Some(now());
-                state.pool_error = result.err();
+                pool::record_refresh(&mut state, &result);
+                next_pool = pool::next_check(&state);
                 if state.library.pool_pending.is_some() {
                     next_pool_recovery = Instant::now();
                     continue;
@@ -1120,6 +1121,7 @@ mod tests {
             source_hash: Some("source".into()),
             running: true,
             wants_running: true,
+            recovery_pending: false,
         }
     }
     fn pending_library(ids: &[&str]) -> Library {

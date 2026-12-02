@@ -66,8 +66,8 @@ use wayrill_protocol::{ApiError, Message, Request, Result, PIPE_NAME, SERVICE_NA
 use windows_service::{
     define_windows_service,
     service::{
-        ServiceControl, ServiceControlAccept, ServiceExitCode, ServiceState, ServiceStatus,
-        ServiceType,
+        PowerEventParam, ServiceControl, ServiceControlAccept, ServiceExitCode, ServiceState,
+        ServiceStatus, ServiceType,
     },
     service_control_handler::{self, ServiceControlHandlerResult},
     service_dispatcher,
@@ -75,6 +75,7 @@ use windows_service::{
 static OWNER: OnceLock<String> = OnceLock::new();
 static STOPPING: AtomicBool = AtomicBool::new(false);
 static WINDOWS_SHUTDOWN: AtomicBool = AtomicBool::new(false);
+static WINDOWS_RESUMED: AtomicBool = AtomicBool::new(false);
 const MAX_PIPE_CLIENTS: usize = 16;
 const MAX_KERNEL_REQUESTS: usize = MAX_PIPE_CLIENTS / 2;
 define_windows_service!(ffi_service_main, service_main);
@@ -285,7 +286,9 @@ fn status(state: ServiceState, code: u32) -> ServiceStatus {
         controls_accepted: if state == ServiceState::Running {
             // ICS must be handed back while Windows sharing/network services
             // are still running. Ordinary SHUTDOWN has no dependency ordering.
-            ServiceControlAccept::STOP | ServiceControlAccept::PRESHUTDOWN
+            ServiceControlAccept::STOP
+                | ServiceControlAccept::PRESHUTDOWN
+                | ServiceControlAccept::POWER_EVENT
         } else {
             ServiceControlAccept::empty()
         },
@@ -326,6 +329,12 @@ fn service_main(_: Vec<OsString>) {
             STOPPING.store(true, Ordering::SeqCst);
             diagnostics::log("service", "info", "Windows requested service shutdown.");
             let _ = stop_tx.send(true);
+            ServiceControlHandlerResult::NoError
+        }
+        ServiceControl::PowerEvent(event) => {
+            if event == PowerEventParam::ResumeAutomatic {
+                WINDOWS_RESUMED.store(true, Ordering::Release);
+            }
             ServiceControlHandlerResult::NoError
         }
         ServiceControl::Interrogate => ServiceControlHandlerResult::NoError,
@@ -553,7 +562,12 @@ async fn run_service(
                         let mut k = lock_state(&k)?;
                         if STOPPING.load(Ordering::SeqCst) { return Ok(None); }
                         let observed = k.events.clone();
-                        activity::with_events(observed, || k.tick());
+                        activity::with_events(observed, || {
+                            if WINDOWS_RESUMED.swap(false, Ordering::AcqRel) {
+                                k.system_resumed();
+                            }
+                            k.tick();
+                        });
                         Ok(k.traffic_request())
                     }).await.map_err(|_| ApiError::new("SERVICE_FAULT", "Lifecycle monitor failed."))??;
                     // Statistics faults remain independent of traffic routing.

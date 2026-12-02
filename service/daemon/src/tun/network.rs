@@ -332,6 +332,20 @@ impl Monitor {
     pub(crate) fn active(&self) -> bool {
         !self.bindings.is_empty()
     }
+    pub(crate) fn settled(&self) -> bool {
+        matches!(self.phase, Phase::Ready) && !self.interrupted
+    }
+    pub(crate) fn system_resumed(&mut self) {
+        if self.active() {
+            // The link can return with identical addresses and routes. Its old
+            // connections still crossed a power transition.
+            self.interrupted = true;
+            self.checked = None;
+            if matches!(self.phase, Phase::Settling { .. }) {
+                self.phase = Phase::Ready;
+            }
+        }
+    }
     pub(crate) fn activated(&mut self, prepared: PreparedUplinks) {
         let (bindings, links): (Vec<_>, Vec<_>) = prepared.0.into_iter().unzip();
         if bindings.is_empty() {
@@ -662,6 +676,35 @@ mod tests {
         assert_eq!(
             m.observe(Ok(sample("Wi-Fi")), now + INTERVAL + SETTLE * 2)
                 .unwrap(),
+            Change::None
+        );
+    }
+    #[test]
+    fn wake_requires_fresh_settling_even_when_windows_returns_the_same_uplink() {
+        let mut m = monitor();
+        let old_link = sample("Wi-Fi");
+        let before = Instant::now();
+        assert_eq!(
+            m.observe(Ok(old_link.clone()), before).unwrap(),
+            Change::None
+        );
+
+        m.system_resumed();
+        m.observe(Ok(old_link.clone()), before).unwrap();
+        // A second wake invalidates the previous readiness observation.
+        m.system_resumed();
+        let wake = before + SETTLE;
+        assert_eq!(
+            m.observe(Ok(old_link.clone()), wake).unwrap(),
+            Change::Status
+        );
+        assert_eq!(
+            m.observe(Ok(old_link.clone()), wake + SETTLE).unwrap(),
+            Change::Reconnect
+        );
+        m.committed(old_link.clone());
+        assert_eq!(
+            m.observe(Ok(old_link), wake + SETTLE).unwrap(),
             Change::None
         );
     }

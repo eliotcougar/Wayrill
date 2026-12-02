@@ -293,6 +293,15 @@ impl Supervisor {
             self.schedule(error, now);
         }
     }
+    pub fn system_resumed(&mut self, now: Instant) {
+        if self.wants_running() {
+            match &mut self.state {
+                State::Waiting { at, .. } => *at = now,
+                State::Healthy(since) => *since = now,
+                _ => {}
+            }
+        }
+    }
     pub fn stopped(&mut self) {
         self.desired = Desired::Stopped;
         self.state = State::Stopped;
@@ -391,6 +400,25 @@ mod tests {
         assert!(!s.due(Instant::now() + Duration::from_secs(86400)) && !s.wants_running());
         s.fail(ApiError::new("XRAY_EXITED", "stale fault"), Instant::now());
         assert!(!s.wants_running());
+    }
+    #[test]
+    fn wake_retries_an_interrupted_run_but_preserves_stop_and_blocked_recovery() {
+        let now = Instant::now();
+        let mut s = supervisor();
+        s.request(RunIntent::Established).unwrap();
+        s.fail(ApiError::new("TUN_UPLINK_UNAVAILABLE", "offline"), now);
+        assert!(!s.due(now));
+        s.system_resumed(now);
+        assert!(s.due(now));
+
+        s.fail(ApiError::new("ICS_DISABLED", "sharing disabled"), now);
+        s.system_resumed(now);
+        assert!(!s.due(now));
+        assert_eq!(s.snapshot()["state"], "blocked");
+
+        s.stop().unwrap();
+        s.system_resumed(now);
+        assert!(!s.due(now) && !s.wants_running());
     }
     #[test]
     fn unsafe_uplink_waits_for_native_readiness_and_explicit_stop_cancels_probes() {

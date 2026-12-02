@@ -41,6 +41,25 @@ export function runtimePresentation(
         ? `Service offline · last known: ${snapshot.core.state}`
         : unavailable,
   };
+  let recoveryLabel: string | undefined;
+  if (
+    current &&
+    snapshot.recovery?.desiredState === 'unknown' &&
+    snapshot.recovery.state === 'waiting'
+  ) {
+    recoveryLabel = 'Checking saved routing…';
+  } else if (current && snapshot.recovery?.desiredState === 'running') {
+    if (snapshot.recovery.state === 'blocked') recoveryLabel = 'Recovery needs attention';
+    else if (snapshot.recovery.state === 'waiting') recoveryLabel = 'Recovering routing…';
+    else if (snapshot.network?.state === 'waiting') recoveryLabel = 'Waiting for network…';
+    else if (snapshot.network?.state === 'settling' || snapshot.network?.state === 'reconnecting')
+      recoveryLabel = 'Reconnecting…';
+  }
+  const routingLabel = current
+    ? (recoveryLabel ?? core.value.charAt(0).toUpperCase() + core.value.slice(1))
+    : desktop
+      ? 'Offline'
+      : 'Preview';
   function comparison(): [string, string] {
     if (!current) return ['Offline', 'Draft comparison unavailable'];
     if (syncingPool) return ['Syncing Pool graph…', 'Loading the applied Pool graph…'];
@@ -110,7 +129,8 @@ export function runtimePresentation(
   return {
     current,
     profileCurrent,
-    running: current && snapshot.core.state === 'running',
+    running: current && snapshot.core.state === 'running' && !recoveryLabel,
+    routingLabel,
     appliedMatch,
     core,
     applied,
@@ -118,6 +138,6 @@ export function runtimePresentation(
     capture,
     draftState,
     footer,
-    description: `${footer}. Windows proxy: ${proxy.value}. WinDivert capture: ${capture.value}. ${capture.detail}. Core state does not establish traffic flow.`,
+    description: `${recoveryLabel ? `${recoveryLabel}. ` : ''}${footer}. Windows proxy: ${proxy.value}. WinDivert capture: ${capture.value}. ${capture.detail}. Core state does not establish traffic flow.`,
   };
 }

@@ -219,6 +219,11 @@ Retries back off to at most one per minute and have no total expiry. Thirty seco
 of continuous component health resets crash-loop backoff. Native notifications
 still detect/settle link changes; they no longer own a second retry timer.
 
+On Windows resume, the service advances any pending routing retry and makes an
+active TUN uplink settle again, even if Windows restored the same addresses and
+routes. It uses the usual guarded reconnect. Pool defers refreshing while
+routing is recovering, then checks again without waiting for its regular interval.
+
 An explicit Stop cancels durable Running intent before cleanup. The saved boot
 auto-start preference can start a new run at the next Windows boot, even after a
 previous-session Stop; it cannot re-arm Stop on a same-session service restart.

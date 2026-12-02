@@ -12,7 +12,7 @@ import {
   readSubscriptionProgress,
   waitSubscriptionJob,
 } from '../profiles/serviceSubscriptions';
-import { errorText, serviceCall } from '../serviceClient';
+import { errorText, serviceCall, type ServiceError } from '../serviceClient';
 import { choosePoolFolder } from './handoff';
 import type { PoolBindings, PoolCapture, PoolEntries } from './model';
 import type { PoolApplicationChanges } from '../graph/applications';
@@ -23,6 +23,7 @@ import type { PoolOptions, PoolSelection } from './delivery';
 import PoolOutboundChoice from './PoolOutboundChoice';
 import type { PoolPreferenceResets } from './preferences';
 import { PoolSettingSummary } from './PoolSettingFields';
+import { POOL_WAITING_FOR_ROUTING } from './usePoolStatus';
 import type usePoolStatus from './usePoolStatus';
 import {
   invitePattern,
@@ -240,7 +241,15 @@ export default function PoolConnection({
 
   async function command(method: string, params?: Record<string, unknown>) {
     const { job } = await serviceCall<{ job: number }>(method, params);
-    await waitSubscriptionJob(job);
+    try {
+      await waitSubscriptionJob(job);
+    } catch (reason) {
+      if (
+        method !== 'pool.refresh' ||
+        (reason as ServiceError | null)?.code !== POOL_WAITING_FOR_ROUTING
+      )
+        throw reason;
+    }
     const next = await readSubscriptionProgress<NonNullable<typeof status>>('pool.status');
     accept?.(next);
     return next;
@@ -249,6 +258,7 @@ export default function PoolConnection({
   async function checkNow() {
     setCheckResult(undefined);
     const next = await command('pool.refresh');
+    if (next.error?.code === POOL_WAITING_FOR_ROUTING) return;
     setCheckResult({
       at: next.lastCheckAt,
       message:
@@ -293,6 +303,8 @@ export default function PoolConnection({
       options.outbounds.some(({ accepts }) => accepts.length > 0));
   const connected = !!status?.connection;
   const recovering = !!status?.recovering;
+  const waitingForRouting = status?.error?.code === POOL_WAITING_FOR_ROUTING;
+  const deliveryError = !preview && !waitingForRouting ? status?.error : undefined;
   const defaultChoice =
     selection?.graph === options?.defaultGraph &&
     !selection?.stashes &&
@@ -940,7 +952,7 @@ export default function PoolConnection({
               </button>
             )}
             <button
-              className={status.error ? 'primary-button' : 'secondary-button'}
+              className={deliveryError ? 'primary-button' : 'secondary-button'}
               disabled={revision === undefined || recovering}
               onClick={() => void run(() => inspect(true), 'Reading Pool configuration…')}
             >
@@ -948,7 +960,7 @@ export default function PoolConnection({
             </button>
             <button
               className="secondary-button"
-              disabled={recovering}
+              disabled={recovering || waitingForRouting}
               onClick={() => void run(checkNow, 'Checking for updates…')}
             >
               Check for updates
@@ -1108,10 +1120,14 @@ export default function PoolConnection({
         <p role="status" className="field-help">
           Waiting to verify the last Pool update. The current configuration remains available.
         </p>
+      ) : waitingForRouting && connected && !preview ? (
+        <p role="status" className="field-help">
+          {status?.error?.message}
+        </p>
       ) : null}
-      {(failure || statusError || (!preview && status?.error) || live?.editorError) && (
+      {(failure || statusError || deliveryError || live?.editorError) && (
         <p role="alert" className="notice notice--error">
-          {failure || statusError || (!preview && status?.error?.message) || live?.editorError}
+          {failure || statusError || deliveryError?.message || live?.editorError}
         </p>
       )}
       {status?.deviceErrors?.map(({ message }) => (

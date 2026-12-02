@@ -411,6 +411,7 @@ fn check_endpoint(endpoint: ListenerEndpoint) -> Result<()> {
 }
 impl Kernel {
     pub(crate) fn subscription_profile(&self) -> crate::subscriptions::RuntimeSource {
+        let running = self.core_state == CoreState::Running;
         crate::subscriptions::RuntimeSource {
             revision: self.revision(),
             hash: self.profile.as_ref().map(|p| p.hash.clone()),
@@ -419,8 +420,10 @@ impl Kernel {
                 .as_ref()
                 .and_then(|p| p.source_graph.as_ref())
                 .map(|s| config_hash(&json!(s))),
-            running: self.core_state == CoreState::Running,
+            running,
             wants_running: self.recovery.wants_running(),
+            recovery_pending: self.recovery.retain_assignments()
+                && (!running || !self.network.settled()),
         }
     }
     pub(crate) fn subscription_source_graph(
@@ -1835,6 +1838,20 @@ impl Kernel {
     }
     pub fn resume_routing(&mut self) {
         self.retry_routing();
+    }
+    pub fn system_resumed(&mut self) {
+        if self.shutting_down || self.protection.upgrading() || !self.recovery.wants_running() {
+            return;
+        }
+        crate::diagnostics::log(
+            "runtime",
+            "info",
+            "Windows resumed. Checking routing readiness.",
+        );
+        self.recovery.system_resumed(Instant::now());
+        if self.core_state == CoreState::Running {
+            self.network.system_resumed();
+        }
     }
     fn finish_stopped_routing(&mut self, intent: Result<()>) -> Result<()> {
         let retirement = self.tun.finish_retirement().and_then(|()| self.stop_core());

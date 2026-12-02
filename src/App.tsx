@@ -159,7 +159,7 @@ import UpdateDialog from './components/UpdateDialog';
 import PoolExport from './pool/PoolExport';
 import { openPool, sendPoolExport } from './pool/handoff';
 import PoolConnection from './pool/PoolConnection';
-import usePoolStatus from './pool/usePoolStatus';
+import usePoolStatus, { POOL_WAITING_FOR_ROUTING } from './pool/usePoolStatus';
 import { samePoolDocument } from './pool/model';
 import useManagedPoolGraph from './pool/useManagedPoolGraph';
 
@@ -231,6 +231,7 @@ function GraphEditor({ layer, simulation }: AppProps) {
   );
   const poolConnection = poolStatus.status?.connection;
   const poolIssue = poolStatus.status?.error;
+  const poolWaitingForRouting = poolIssue?.code === POOL_WAITING_FOR_ROUTING;
   const poolLabel =
     !runtime.connected || poolStatus.error
       ? 'Pool offline'
@@ -240,11 +241,14 @@ function GraphEditor({ layer, simulation }: AppProps) {
           ? 'Verifying Pool update…'
           : poolStatus.status?.busy
             ? 'Checking Pool…'
-            : poolIssue?.code === 'POOL_LOCAL_ROUTING' || poolIssue?.code === 'POOL_REVIEW_REQUIRED'
-              ? 'Pool updates paused'
-              : poolIssue
-                ? 'Pool update issue'
-                : 'Pool connected';
+            : poolWaitingForRouting
+              ? 'Pool waiting for routing…'
+              : poolIssue?.code === 'POOL_LOCAL_ROUTING' ||
+                  poolIssue?.code === 'POOL_REVIEW_REQUIRED'
+                ? 'Pool updates paused'
+                : poolIssue
+                  ? 'Pool update issue'
+                  : 'Pool connected';
   const progress = runtimeProgress(runtime);
   const [switchingOutbound, setSwitchingOutbound] = useState(false);
   const switching = useRef(false);
@@ -1727,7 +1731,7 @@ function GraphEditor({ layer, simulation }: AppProps) {
                                   data-state={
                                     poolLabel === 'Pool connected'
                                       ? 'connected'
-                                      : poolIssue
+                                      : poolIssue && !poolWaitingForRouting
                                         ? 'warning'
                                         : 'idle'
                                   }
@@ -1757,14 +1761,7 @@ function GraphEditor({ layer, simulation }: AppProps) {
                               aria-label={`Open Run graph. ${runtimeView.description}`}
                             >
                               <span aria-hidden="true" className="runtime-dot" />
-                              {runtimeView.running
-                                ? 'Running'
-                                : runtimeView.current
-                                  ? runtimeView.core.value.charAt(0).toUpperCase() +
-                                    runtimeView.core.value.slice(1)
-                                  : runtime.desktop
-                                    ? 'Offline'
-                                    : 'Preview'}
+                              {runtimeView.routingLabel}
                             </button>
                             <OutboundTestButtons
                               all

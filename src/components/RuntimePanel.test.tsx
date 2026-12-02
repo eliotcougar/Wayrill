@@ -3,6 +3,7 @@ import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import RuntimePanel from './RuntimePanel';
+import { runtimePresentation } from '../runtimePresentation';
 import { RuntimeSession } from '../runtimeSession';
 import type { RuntimeController } from '../useRuntime';
 import type { ServiceSnapshot } from '../serviceClient';
@@ -113,7 +114,6 @@ it('permits reapplying a damaged profile and stopping a failed core', async () =
 
 it('can stop routing while waiting and during an automatic recovery attempt', async () => {
   const runtime = fixture();
-  runtime.snapshot!.core.state = 'failed';
   runtime.snapshot!.recovery = {
     desiredState: 'running',
     state: 'waiting',
@@ -121,6 +121,7 @@ it('can stop routing while waiting and during an automatic recovery attempt', as
     nextAttemptMs: null,
     lastError: null,
   };
+  expect(runtimePresentation(runtime, compiled).routingLabel).toBe('Recovering routing…');
   const view = () => (
     <RuntimePanel graph={graph} runtime={runtime} onIssue={vi.fn()} onClose={vi.fn()} />
   );

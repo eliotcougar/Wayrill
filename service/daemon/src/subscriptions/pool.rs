@@ -7,6 +7,7 @@ use sha2::{Digest, Sha256};
 
 // Increase when existing publications need to be read again after an upgrade.
 const DELIVERY_READER: u16 = 5;
+const WAITING_FOR_ROUTING: &str = "POOL_WAITING_FOR_ROUTING";
 
 fn default_minutes() -> u64 {
     5
@@ -376,6 +377,19 @@ fn verify_routing(
     Ok(routing)
 }
 
+pub(super) fn require_refresh_ready(routing: &RuntimeSource) -> Result<()> {
+    if routing.recovery_pending {
+        return Err(ApiError {
+            retryable: true,
+            ..ApiError::new(
+                WAITING_FOR_ROUTING,
+                "Pool will check for updates when the current routing has recovered.",
+            )
+        });
+    }
+    Ok(())
+}
+
 pub(super) fn perform(
     kernel: &Arc<Mutex<Kernel>>,
     manager: &Manager,
@@ -490,6 +504,7 @@ pub(super) fn perform(
                 .and_then(|connection| connection.bindings.as_ref())
         });
     let (recipient, _) = source.parts()?;
+    let refresh = matches!(task, Task::Refresh);
     let (proof, applied, owner, attribution) = {
         let routing = kernel
             .lock()
@@ -504,8 +519,9 @@ pub(super) fn perform(
                     "The applied graph changed. Review the capture choice and try again.",
                 ));
             }
-        } else if proof.wants_running && !proof.running {
-            return Err(error("Waiting for the running configuration to recover."));
+        }
+        if refresh {
+            require_refresh_ready(&proof)?;
         }
         (
             proof,
@@ -528,7 +544,6 @@ pub(super) fn perform(
         crate::native::CoreIdentity::LocalService
     };
     let connection = current.pool.as_ref().filter(|_| initial.is_none());
-    let refresh = matches!(task, Task::Refresh);
     let saved_apps = connection
         .filter(|c| refresh && c.delivery_reader == DELIVERY_READER)
         .map(|c| &c.portable_applications);
@@ -832,6 +847,9 @@ pub(super) fn perform(
             "Routing changed during the Pool check. The previous configuration was kept.",
         ));
     }
+    if refresh {
+        require_refresh_ready(&observed)?;
+    }
     let mut next = (*current).clone();
     routing.install_pool_resources(&candidate["config"], files, stop)?;
     // A publication can change an unselected graph or Stash without changing
@@ -938,8 +956,31 @@ fn require_same_source(routing: &Kernel, applied: &Applied) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn next_check(connection: Option<&Connection>) -> Instant {
-    let minutes =
-        connection.map_or_else(default_minutes, |pool| pool.refresh_minutes.clamp(1, 1440));
-    Instant::now() + Duration::from_secs(60 * minutes)
+pub(super) fn record_refresh(state: &mut State, result: &Result<()>) {
+    state.pool_error = result.as_ref().err().cloned();
+    if state.library.pool.is_none() {
+        state.pool_last_check = None;
+    } else if !waiting_for_routing(state) {
+        state.pool_last_check = Some(now());
+    }
+}
+
+fn waiting_for_routing(state: &State) -> bool {
+    state
+        .pool_error
+        .as_ref()
+        .is_some_and(|error| error.code == WAITING_FOR_ROUTING)
+}
+
+pub(super) fn next_check(state: &State) -> Instant {
+    let delay = if waiting_for_routing(state) {
+        15
+    } else {
+        60 * state
+            .library
+            .pool
+            .as_ref()
+            .map_or_else(default_minutes, |pool| pool.refresh_minutes.clamp(1, 1440))
+    };
+    Instant::now() + Duration::from_secs(delay)
 }

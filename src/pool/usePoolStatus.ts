@@ -1,6 +1,8 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { errorText, serviceCall, type ServiceError } from '../serviceClient';
 
+export const POOL_WAITING_FOR_ROUTING = 'POOL_WAITING_FOR_ROUTING';
+
 export type PoolStatus = {
   connection: {
     name: string;
