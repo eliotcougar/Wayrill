@@ -7,6 +7,10 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/hmac"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -35,7 +39,6 @@ func wayrillEndCapture(err error) {
 }
 
 type wayrillQuery struct {
-	Auth                    string `json:"auth"`
 	Network                 string `json:"network"`
 	Source                  string `json:"source"`
 	SourcePort              uint16 `json:"sourcePort"`
@@ -54,6 +57,28 @@ type wayrillIdentity struct {
 	} `json:"origin,omitempty"`
 }
 
+type wayrillAuthenticatedRequest struct {
+	Nonce   string `json:"nonce"`
+	Payload string `json:"payload"`
+	Auth    string `json:"auth"`
+}
+
+type wayrillAuthenticatedResponse struct {
+	Payload json.RawMessage `json:"payload"`
+	Auth    string          `json:"auth"`
+}
+
+type wayrillResponseAuthenticator struct {
+	key         [32]byte
+	nonce       [32]byte
+	requestAuth [32]byte
+}
+
+const wayrillAuthenticationKeyDomain = "wayrill-tun-attribution-key-v1\x00"
+const wayrillRequestAuthDomain = "wayrill-tun-attribution-request-v1\x00"
+const wayrillResponseAuthDomain = "wayrill-tun-attribution-response-v1\x00"
+const wayrillRoutingIdentityDomain = "wayrill-tun-routing-identity-v1\x00"
+
 // Failure closes this flow before dispatch; it must not masquerade as an empty
 // process identity and accidentally select the ordinary unmatched route.
 func wayrillProcessIdentity(ctx context.Context, source, destination net.Destination, inbound *session.Inbound) (string, error) {
@@ -67,11 +92,16 @@ func wayrillProcessIdentity(ctx context.Context, source, destination net.Destina
 	}
 	fields := strings.Split(parts[0], ":")
 	width := 0
+	var secret [32]byte
 	if parts[0] != "" {
 		if (len(fields) != 4 && len(fields) != 5) || fields[0] != "127.0.0.1" || len(fields[2]) != 64 || (len(fields) == 5 && fields[4] != "wr-n" && fields[4] != "wayrill-runtime-nat") {
 			return "", fmt.Errorf("invalid TUN attribution endpoint")
 		}
 		var err error
+		secret, err = decodeWayrillHex32(fields[2])
+		if err != nil {
+			return "", fmt.Errorf("invalid TUN attribution endpoint")
+		}
 		width, err = strconv.Atoi(fields[3])
 		if err != nil || width < 1 || width > 192 {
 			return "", fmt.Errorf("invalid TUN attribution width")
@@ -106,7 +136,6 @@ func wayrillProcessIdentity(ctx context.Context, source, destination net.Destina
 		return "", fmt.Errorf("TUN attribution requires IP endpoints")
 	}
 	request := wayrillQuery{
-		Auth:                    fields[2],
 		Network:                 network,
 		Source:                  source.Address.IP().String(),
 		SourcePort:              uint16(source.Port),
@@ -118,10 +147,10 @@ func wayrillProcessIdentity(ctx context.Context, source, destination net.Destina
 	var response wayrillIdentity
 	var err error
 	if batcher, ok := ctx.Value(wayrillUDPBatchKey{}).(*wayrillUDPBatcher); ok && network == "udp" {
-		response, err = batcher.lookup(ctx, addr, request)
+		response, err = batcher.lookup(ctx, addr, secret, request)
 	} else {
-		err = wayrillAttributionExchange(ctx, addr, request, func(reader *bufio.Reader) error {
-			return readWayrillIdentity(reader, &response)
+		err = wayrillAttributionExchange(ctx, addr, secret, request, func(reader *bufio.Reader, auth wayrillResponseAuthenticator) error {
+			return readWayrillIdentity(reader, auth, &response)
 		})
 	}
 	if err != nil {
@@ -153,10 +182,55 @@ func wayrillProcessIdentity(ctx context.Context, source, destination net.Destina
 	if inbound != nil && destination.Network == net.Network_UDP {
 		inbound.WayrillUDPOwner = response.UDPOwner
 	}
-	return "wr-" + value + "-" + fields[2][:48], nil
+	routingIdentity := wayrillMAC(secret, wayrillRoutingIdentityDomain)
+	return "wr-" + value + "-" + hex.EncodeToString(routingIdentity[:24]), nil
 }
 
-func wayrillAttributionExchange(ctx context.Context, addr string, request any, read func(*bufio.Reader) error) error {
+func wayrillMAC(secret [32]byte, domain string, fields ...[]byte) [32]byte {
+	mac := hmac.New(sha256.New, secret[:])
+	_, _ = io.WriteString(mac, domain)
+	for _, field := range fields {
+		_, _ = mac.Write(field)
+	}
+	var result [32]byte
+	copy(result[:], mac.Sum(nil))
+	return result
+}
+
+func decodeWayrillHex32(value string) ([32]byte, error) {
+	var decoded [32]byte
+	if len(value) != hex.EncodedLen(len(decoded)) {
+		return decoded, fmt.Errorf("invalid authentication length")
+	}
+	if _, err := hex.Decode(decoded[:], []byte(value)); err != nil {
+		return decoded, err
+	}
+	return decoded, nil
+}
+
+func newWayrillAuthenticatedRequest(secret [32]byte, request any) (wayrillAuthenticatedRequest, wayrillResponseAuthenticator, error) {
+	var nonce [32]byte
+	if _, err := rand.Read(nonce[:]); err != nil {
+		return wayrillAuthenticatedRequest{}, wayrillResponseAuthenticator{}, fmt.Errorf("TUN attribution random source failed: %w", err)
+	}
+	payload, err := json.Marshal(request)
+	if err != nil {
+		return wayrillAuthenticatedRequest{}, wayrillResponseAuthenticator{}, err
+	}
+	key := wayrillMAC(secret, wayrillAuthenticationKeyDomain)
+	requestAuth := wayrillMAC(key, wayrillRequestAuthDomain, nonce[:], payload)
+	return wayrillAuthenticatedRequest{
+		Nonce:   hex.EncodeToString(nonce[:]),
+		Payload: string(payload),
+		Auth:    hex.EncodeToString(requestAuth[:]),
+	}, wayrillResponseAuthenticator{key: key, nonce: nonce, requestAuth: requestAuth}, nil
+}
+
+func wayrillAttributionExchange(ctx context.Context, addr string, secret [32]byte, request any, read func(*bufio.Reader, wayrillResponseAuthenticator) error) error {
+	authenticated, responseAuth, err := newWayrillAuthenticatedRequest(secret, request)
+	if err != nil {
+		return err
+	}
 	dialer := stdnet.Dialer{Timeout: 1800 * time.Millisecond}
 	conn, err := dialer.DialContext(ctx, "tcp", addr)
 	if err != nil {
@@ -168,24 +242,46 @@ func wayrillAttributionExchange(ctx context.Context, addr string, request any, r
 	if err := conn.SetDeadline(time.Now().Add(1800 * time.Millisecond)); err != nil {
 		return err
 	}
-	if err := json.NewEncoder(conn).Encode(request); err != nil {
+	if err := json.NewEncoder(conn).Encode(authenticated); err != nil {
 		return err
 	}
-	return read(bufio.NewReaderSize(conn, 4096))
+	return read(bufio.NewReaderSize(conn, 8192), responseAuth)
 }
 
-func readWayrillIdentity(reader *bufio.Reader, into any) error {
+func readWayrillIdentity(reader *bufio.Reader, auth wayrillResponseAuthenticator, into any) error {
 	line, err := reader.ReadSlice('\n')
 	if err != nil {
 		return err
 	}
-	decoder := json.NewDecoder(bytes.NewReader(line))
-	decoder.DisallowUnknownFields()
-	if err := decoder.Decode(into); err != nil {
+	var response wayrillAuthenticatedResponse
+	if err := decodeWayrillJSON(line, &response); err != nil {
+		return fmt.Errorf("invalid TUN authenticated response: %w", err)
+	}
+	if len(response.Payload) == 0 {
+		return fmt.Errorf("missing TUN identity response")
+	}
+	provided, err := decodeWayrillHex32(response.Auth)
+	if err != nil {
+		return fmt.Errorf("invalid TUN response authentication")
+	}
+	expected := wayrillMAC(auth.key, wayrillResponseAuthDomain, auth.nonce[:], auth.requestAuth[:], response.Payload)
+	if !hmac.Equal(provided[:], expected[:]) {
+		return fmt.Errorf("invalid TUN response authentication")
+	}
+	if err := decodeWayrillJSON(response.Payload, into); err != nil {
 		return fmt.Errorf("invalid TUN identity response: %w", err)
 	}
+	return nil
+}
+
+func decodeWayrillJSON(value []byte, into any) error {
+	decoder := json.NewDecoder(bytes.NewReader(value))
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(into); err != nil {
+		return err
+	}
 	if err := decoder.Decode(new(any)); err != io.EOF {
-		return fmt.Errorf("trailing TUN identity response")
+		return fmt.Errorf("trailing JSON value")
 	}
 	return nil
 }

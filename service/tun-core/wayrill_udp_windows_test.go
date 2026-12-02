@@ -307,6 +307,11 @@ func TestWayrillUDPFirstObservationWhileRetriesWait(t *testing.T) {
 	release := make(chan struct{})
 	defer close(release)
 	waiting := make(chan struct{}, 4)
+	secretText := strings.Repeat("a", 64)
+	secret, err := decodeWayrillHex32(secretText)
+	if err != nil {
+		t.Fatal(err)
+	}
 	batcher := newWayrillUDPBatcher()
 	t.Cleanup(batcher.close)
 	go func() {
@@ -321,7 +326,8 @@ func TestWayrillUDPFirstObservationWhileRetriesWait(t *testing.T) {
 					FirstPass bool
 					UDP       [][4]json.RawMessage
 				}
-				if json.NewDecoder(conn).Decode(&req) != nil {
+				_, responseAuth, err := readWayrillTestRequest(conn, secretText, &req)
+				if err != nil {
 					return
 				}
 				for i, tuple := range req.UDP {
@@ -330,20 +336,20 @@ func TestWayrillUDPFirstObservationWhileRetriesWait(t *testing.T) {
 						return
 					}
 					if port == 53 && req.FirstPass {
-						_ = json.NewEncoder(conn).Encode(map[string]any{"index": i, "pending": true})
+						_ = writeWayrillTestResponse(conn, responseAuth, map[string]any{"index": i, "pending": true})
 						continue
 					}
 					if !req.FirstPass {
 						waiting <- struct{}{}
 						<-release
 					}
-					_ = json.NewEncoder(conn).Encode(map[string]any{"index": i, "identity": wayrillIdentity{Mask: "01"}})
+					_ = writeWayrillTestResponse(conn, responseAuth, map[string]any{"index": i, "identity": wayrillIdentity{Mask: "01"}})
 				}
 			}()
 		}
 	}()
 	lookup := func(port uint16) (wayrillIdentity, error) {
-		return batcher.lookup(context.Background(), listener.Addr().String(), wayrillQuery{DestinationPort: port})
+		return batcher.lookup(context.Background(), listener.Addr().String(), secret, wayrillQuery{DestinationPort: port})
 	}
 	for range 4 {
 		go func() { _, _ = lookup(53) }()
@@ -543,10 +549,10 @@ func TestWayrillUDPDispatchUsesAttributedRoute(t *testing.T) {
 			}
 			_ = conn.SetDeadline(time.Now().Add(time.Second))
 			var batch struct {
-				Auth string               `json:"auth"`
-				UDP  [][4]json.RawMessage `json:"udp"`
+				UDP [][4]json.RawMessage `json:"udp"`
 			}
-			if json.NewDecoder(conn).Decode(&batch) != nil || batch.Auth != secret {
+			_, responseAuth, err := readWayrillTestRequest(conn, secret, &batch)
+			if err != nil {
 				_ = conn.Close()
 				continue
 			}
@@ -585,7 +591,7 @@ func TestWayrillUDPDispatchUsesAttributedRoute(t *testing.T) {
 					delete(reply, "applicationProof")
 					delete(reply, "udpOwner")
 				}
-				_ = json.NewEncoder(conn).Encode(map[string]any{"index": i, "identity": reply})
+				_ = writeWayrillTestResponse(conn, responseAuth, map[string]any{"index": i, "identity": reply})
 			}
 			_ = conn.Close()
 		}
@@ -616,7 +622,7 @@ func TestWayrillUDPDispatchUsesAttributedRoute(t *testing.T) {
 		t.Fatal(err)
 	}
 	r := new(router.Router)
-	mask := "wr-01-" + secret[:48]
+	mask := "wr-01-" + wayrillTestRoutingSuffix(secret)
 	rules := []*router.RoutingRule{
 		{TargetTag: &router.RoutingRule_Tag{Tag: "dns"}, RuleTag: "child-dns",
 			UserEmail: []string{mask}, PortList: &net.PortList{Range: []*net.PortRange{{From: 53, To: 53}}}},
