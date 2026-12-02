@@ -549,7 +549,8 @@ func TestWayrillUDPDispatchUsesAttributedRoute(t *testing.T) {
 			}
 			_ = conn.SetDeadline(time.Now().Add(time.Second))
 			var batch struct {
-				UDP [][4]json.RawMessage `json:"udp"`
+				UDP       [][4]json.RawMessage `json:"udp"`
+				FirstPass bool                 `json:"firstPass,omitempty"`
 			}
 			_, responseAuth, err := readWayrillTestRequest(conn, secret, &batch)
 			if err != nil {

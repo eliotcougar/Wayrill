@@ -856,13 +856,7 @@ fn decode_hex_32(value: &str) -> Option<[u8; 32]> {
         _ => None,
     };
     let mut decoded = [0u8; 32];
-    for (pair, out) in value
-        .as_bytes()
-        .as_chunks::<2>()
-        .0
-        .iter()
-        .zip(&mut decoded)
-    {
+    for (pair, out) in value.as_bytes().as_chunks::<2>().0.iter().zip(&mut decoded) {
         let (Some(high), Some(low)) = (digit(pair[0]), digit(pair[1])) else {
             return None;
         };
@@ -874,9 +868,7 @@ fn decode_hex_32(value: &str) -> Option<[u8; 32]> {
 fn constant_time_eq(left: &[u8; 32], right: &[u8; 32]) -> bool {
     left.iter()
         .zip(right)
-        .fold(0u8, |difference, (left, right)| {
-            difference | (left ^ right)
-        })
+        .fold(0u8, |difference, (left, right)| difference | (left ^ right))
         == 0
 }
 
@@ -1441,18 +1433,10 @@ mod tests {
         let authentication_key = hmac_sha256(&secret, AUTHENTICATION_KEY_DOMAIN, &[]);
         let nonce = [0x22; 32];
         let payload = br#"{"network":"tcp"}"#;
-        let proof = hmac_sha256(
-            &authentication_key,
-            REQUEST_AUTH_DOMAIN,
-            &[&nonce, payload],
-        );
+        let proof = hmac_sha256(&authentication_key, REQUEST_AUTH_DOMAIN, &[&nonce, payload]);
         assert!(constant_time_eq(
             &proof,
-            &hmac_sha256(
-                &authentication_key,
-                REQUEST_AUTH_DOMAIN,
-                &[&nonce, payload]
-            )
+            &hmac_sha256(&authentication_key, REQUEST_AUTH_DOMAIN, &[&nonce, payload])
         ));
         assert!(!constant_time_eq(
             &proof,
