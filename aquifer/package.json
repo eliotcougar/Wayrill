@@ -21,7 +21,7 @@
   "dependencies": {
     "@tauri-apps/api": "^2.13.0",
     "@xyflow/react": "^13.0.3",
-    "libavoid-js": "0.4.5",
+    "libavoid-js": "0.5.0",
     "lucide-react": "^1.84.0",
     "react": "^19.3.1",
     "react-dom": "^19.3.1",
