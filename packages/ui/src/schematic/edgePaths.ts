@@ -1,6 +1,6 @@
 import { Position } from '@xyflow/react';
+import { AvoidLib, type ConnRef, type Router, type ShapeRef } from 'libavoid-js';
 import type { EdgeGeometry } from './edgeGeometry';
-import { edgeRouterBindings } from './libavoid';
 import { connectionTypes, type ConnectionKind } from './connectionKinds';
 
 export type Point = { x: number; y: number };
@@ -16,15 +16,17 @@ export type EdgePath = {
 };
 type Rect = { id: string; left: number; right: number; top: number; bottom: number };
 const SPACING = 16;
+const [PREFERRED_PADDING, ...TIGHTER_PADDINGS] = [16, 8, 0];
 const EPSILON = 0.00001;
 const distance = (a: Point, b: Point) => Math.abs(a.x - b.x) + Math.abs(a.y - b.y);
 const equal = (a: Point, b: Point) => distance(a, b) < EPSILON;
-const directions = {
-  [Position.Right]: 8,
-  [Position.Left]: 4,
-  [Position.Top]: 1,
-  [Position.Bottom]: 2,
-};
+const nodeRect = (node: NodeBounds): Rect => ({
+  id: node.id,
+  left: node.x,
+  right: node.x + node.width,
+  top: node.y,
+  bottom: node.y + node.height,
+});
 const clean = (value: number) => Math.round(value * 1e6) / 1e6;
 
 function simplify(points: Point[]): Point[] {
@@ -98,126 +100,173 @@ function endpointKey(e: EdgeGeometry, type: 'source' | 'target') {
   ]);
 }
 
+type RoutingShape = { rect: Rect; ref: ShapeRef; pins: Map<string, number> };
+
+class OrthogonalRouter {
+  private readonly router: Router;
+  private readonly shapes = new Map<string, ShapeRef>();
+  private readonly connectors = new Map<string, ConnRef>();
+
+  constructor(
+    private edges: readonly EdgeGeometry[],
+    private nodes: readonly NodeBounds[],
+    padding: number,
+    merge: boolean,
+  ) {
+    const { Router, RouterFlag, RoutingParameter, RoutingOption, ConnDirFlag } =
+      AvoidLib.getInstance();
+    const router = (this.router = new Router(RouterFlag.OrthogonalRouting));
+    try {
+      router.setRoutingParameter(RoutingParameter.segmentPenalty, 40);
+      router.setRoutingParameter(RoutingParameter.idealNudgingDistance, SPACING);
+      router.setRoutingParameter(RoutingParameter.shapeBufferDistance, padding);
+      router.setRoutingOption(RoutingOption.nudgeSharedPathsWithCommonEndPoint, !merge);
+      router.setRoutingOption(RoutingOption.nudgeOrthogonalTouchingColinearSegments, true);
+      const directions = {
+        [Position.Right]: ConnDirFlag.ConnDirRight,
+        [Position.Left]: ConnDirFlag.ConnDirLeft,
+        [Position.Top]: ConnDirFlag.ConnDirUp,
+        [Position.Bottom]: ConnDirFlag.ConnDirDown,
+      };
+      const bounds = new Map(nodes.map((n) => [n.id, nodeRect(n)]));
+      // Measured handles may protrude from a card. Expand the routing shape to
+      // the actual ports without changing the card bounds used for validation.
+      for (const e of edges)
+        for (const type of ['source', 'target'] as const) {
+          const rect = bounds.get(e[type] ?? '');
+          if (rect) {
+            rect.left = Math.min(rect.left, e[`${type}X`]);
+            rect.right = Math.max(rect.right, e[`${type}X`]);
+            rect.top = Math.min(rect.top, e[`${type}Y`]);
+            rect.bottom = Math.max(rect.bottom, e[`${type}Y`]);
+          }
+        }
+
+      const addShape = (rect: Rect): RoutingShape => ({
+        rect,
+        ref: router.addShape({
+          x: rect.left,
+          y: rect.top,
+          width: rect.right - rect.left,
+          height: rect.bottom - rect.top,
+        }),
+        pins: new Map(),
+      });
+      const shapes = new Map<string, RoutingShape>();
+      for (const rect of [...bounds.values()].sort((a, b) => a.id.localeCompare(b.id))) {
+        const shape = addShape(rect);
+        shapes.set(rect.id, shape);
+        this.shapes.set(rect.id, shape.ref);
+      }
+
+      const virtualShapes = new Map<string, RoutingShape>();
+      const endpoint = (e: EdgeGeometry, type: 'source' | 'target') => {
+        const key = endpointKey(e, type);
+        const x = e[`${type}X`],
+          y = e[`${type}Y`],
+          position = e[`${type}Position`];
+        let shape = shapes.get(e[type] ?? '') ?? virtualShapes.get(key);
+        if (!shape) {
+          // Direction-constrained pins also support endpoints without a measured card.
+          const left = position === Position.Right ? x - 1 : x;
+          const top = position === Position.Bottom ? y - 1 : y;
+          shape = addShape({ id: key, left, right: left + 1, top, bottom: top + 1 });
+          virtualShapes.set(key, shape);
+        }
+
+        let pin = shape.pins.get(key);
+        if (pin === undefined) {
+          pin = shape.pins.size + 1;
+          shape.pins.set(key, pin);
+          shape.ref
+            .addPin({
+              classId: pin,
+              x: x - shape.rect.left,
+              y: y - shape.rect.top,
+              proportional: false,
+              directions: directions[position],
+            })
+            .setExclusive(false);
+        }
+        return { shape: shape.ref, pin };
+      };
+
+      for (const e of edges) {
+        const connector = router.addConnector(endpoint(e, 'source'), endpoint(e, 'target'));
+        this.connectors.set(e.id, connector);
+      }
+    } catch (error) {
+      router.delete();
+      throw error;
+    }
+  }
+
+  /** Reuse native geometry only when every port translates with its card. */
+  move(edges: readonly EdgeGeometry[], nodes: readonly NodeBounds[]): boolean {
+    if (edges.length !== this.edges.length || nodes.length !== this.nodes.length) return false;
+    const moves = new Map<string, Point>();
+    for (const [i, node] of nodes.entries()) {
+      const old = this.nodes[i];
+      if (node.id !== old.id || node.width !== old.width || node.height !== old.height)
+        return false;
+      if (node.x !== old.x || node.y !== old.y)
+        moves.set(node.id, { x: node.x - old.x, y: node.y - old.y });
+    }
+    for (const [i, edge] of edges.entries()) {
+      const old = this.edges[i];
+      if (edge.id !== old.id) return false;
+      for (const type of ['source', 'target'] as const) {
+        if (
+          edge[type] !== old[type] ||
+          edge[`${type}Handle`] !== old[`${type}Handle`] ||
+          edge[`${type}Position`] !== old[`${type}Position`]
+        )
+          return false;
+        const move = moves.get(edge[type] ?? '');
+        if (
+          !equal(
+            { x: edge[`${type}X`], y: edge[`${type}Y`] },
+            { x: old[`${type}X`] + (move?.x ?? 0), y: old[`${type}Y`] + (move?.y ?? 0) },
+          )
+        )
+          return false;
+      }
+    }
+
+    for (const [id, move] of moves) this.router.moveShape(this.shapes.get(id)!, move.x, move.y);
+    this.nodes = nodes;
+    this.edges = edges;
+    return true;
+  }
+
+  layout() {
+    this.router.processTransaction();
+    const routes = new Map<string, Point[]>();
+    // The nudger can move neighboring lanes even when their route search did not run.
+    for (const [id, connector] of this.connectors) {
+      const points = connector.hasValidRoute() ? connector.displayRoute() : [];
+      if (points.length > 4096) throw new Error('Invalid route vertex count.');
+      routes.set(id, simplify(points));
+    }
+    return normalizeRoutes(routes, this.edges);
+  }
+
+  dispose() {
+    this.router.delete();
+  }
+}
+
 function solve(
   edges: readonly EdgeGeometry[],
   nodes: readonly NodeBounds[],
   padding: number,
   merge: boolean,
 ) {
-  const A = edgeRouterBindings(),
-    router = new A.Router(A.OrthogonalRouting);
-  // libavoid owns shapes, pins, connectors and displayRoute polygons. Its WebIDL
-  // wrapper cache does not know when the router frees them; retire the borrowed
-  // wrappers without destroying their C++ objects a second time.
-  const borrowed = new Set<Parameters<typeof A.getPointer>[0]>();
-  const remember = <T extends Parameters<typeof A.getPointer>[0]>(value: T): T => {
-    borrowed.add(value);
-    return value;
-  };
-  const destroy = (value: Parameters<typeof A.destroy>[0]) => A.destroy(value);
+  const router = new OrthogonalRouter(edges, nodes, padding, merge);
   try {
-    router.setRoutingParameter(A.segmentPenalty, 40);
-    router.setRoutingParameter(A.idealNudgingDistance, SPACING);
-    router.setRoutingParameter(A.shapeBufferDistance, padding);
-    router.setRoutingOption(A.nudgeSharedPathsWithCommonEndPoint, !merge);
-    router.setRoutingOption(A.nudgeOrthogonalTouchingColinearSegments, true);
-    const bounds = new Map(
-      nodes.map((n) => [
-        n.id,
-        { id: n.id, left: n.x, right: n.x + n.width, top: n.y, bottom: n.y + n.height },
-      ]),
-    );
-    // Pins live on measured handle boundaries, which may protrude beyond cards.
-    // Extend only the routing obstacle to include them, never move a real port.
-    for (const e of edges)
-      for (const type of ['source', 'target'] as const) {
-        const r = bounds.get(e[type] ?? '');
-        if (r) {
-          r.left = Math.min(r.left, e[`${type}X`]);
-          r.right = Math.max(r.right, e[`${type}X`]);
-          r.top = Math.min(r.top, e[`${type}Y`]);
-          r.bottom = Math.max(r.bottom, e[`${type}Y`]);
-        }
-      }
-    type Shape = { rect: Rect; ref: InstanceType<typeof A.ShapeRef>; pins: Map<string, number> };
-    const shapes = new Map<string, Shape>();
-    const shape = (rect: Rect): Shape => {
-      const p = new A.Point(rect.left, rect.top),
-        q = new A.Point(rect.right, rect.bottom);
-      const polygon = new A.Rectangle(p, q);
-      const ref = remember(new A.ShapeRef(router, polygon));
-      destroy(polygon);
-      destroy(q);
-      destroy(p);
-      return { rect, ref, pins: new Map() };
-    };
-    for (const r of [...bounds.values()].sort((a, b) => a.id.localeCompare(b.id)))
-      shapes.set(r.id, shape(r));
-    const endpoint = (e: EdgeGeometry, type: 'source' | 'target') => {
-      const key = endpointKey(e, type),
-        x = e[`${type}X`],
-        y = e[`${type}Y`],
-        position = e[`${type}Position`];
-      let s = shapes.get(e[type] ?? '');
-      if (!s) {
-        // Test/free endpoints still need direction-constrained pins. Tiny virtual
-        // obstacles also distinguish distinct ports that happen to be aligned.
-        s = shapes.get(key);
-        if (!s) {
-          const left = position === Position.Right ? x - 1 : x;
-          const top = position === Position.Bottom ? y - 1 : y;
-          s = shape({ id: key, left, right: left + 1, top, bottom: top + 1 });
-          shapes.set(key, s);
-        }
-      }
-      let pin = s.pins.get(key);
-      if (pin === undefined) {
-        pin = s.pins.size + 1;
-        s.pins.set(key, pin);
-        remember(
-          new A.ShapeConnectionPin(
-            s.ref,
-            pin,
-            x - s.rect.left,
-            y - s.rect.top,
-            false,
-            0,
-            directions[position],
-          ),
-        ).setExclusive(false);
-      }
-      return new A.ConnEnd(s.ref, pin);
-    };
-    const connectors = edges.map((e) => {
-      const from = endpoint(e, 'source'),
-        to = endpoint(e, 'target');
-      const ref = remember(new A.ConnRef(router, from, to));
-      destroy(to);
-      destroy(from);
-      return { e, ref };
-    });
-    router.processTransaction();
-    return normalizeRoutes(
-      new Map(
-        connectors.map(({ e, ref }) => {
-          const polygon = remember(ref.displayRoute());
-          const count = polygon.size();
-          if (!Number.isInteger(count) || count < 0 || count > 4096)
-            throw new Error('Invalid route vertex count.');
-          const points = simplify(
-            Array.from({ length: count }, (_, i) => {
-              const p = remember(polygon.get_ps(i));
-              return { x: p.x, y: p.y };
-            }),
-          );
-          return [e.id, points];
-        }),
-      ),
-      edges,
-    );
+    return router.layout();
   } finally {
-    destroy(router);
-    for (const object of borrowed) delete A.getCache(A.getClass(object))[A.getPointer(object)];
+    router.dispose();
   }
 }
 
@@ -286,7 +335,14 @@ function overlap(a: Point, b: Point, c: Point, d: Point) {
   return false;
 }
 function sameTarget(a: EdgeGeometry, b: EdgeGeometry) {
-  return !!a.target && endpointKey(a, 'target') === endpointKey(b, 'target');
+  return (
+    !!a.target &&
+    a.target === b.target &&
+    (a.targetHandle ?? '') === (b.targetHandle ?? '') &&
+    a.targetX === b.targetX &&
+    a.targetY === b.targetY &&
+    a.targetPosition === b.targetPosition
+  );
 }
 function conflictingRoutes(edges: readonly EdgeGeometry[], routes: Map<string, Point[]>) {
   const invalid = new Set<string>();
@@ -417,7 +473,7 @@ function bundleSharedWires(edges: readonly EdgeGeometry[], paths: Map<string, Ed
 }
 function placeLabels(edges: readonly EdgeGeometry[], paths: Map<string, EdgePath>, rects: Rect[]) {
   const placed: { x: number; y: number; width: number }[] = [];
-  for (const e of [...edges].sort((a, b) => a.id.localeCompare(b.id))) {
+  for (const e of edges) {
     const path = paths.get(e.id);
     if (!path || path.blocked || !e.label) continue;
     const width = Math.max(28, e.label.length * 8 + 14);
@@ -465,37 +521,91 @@ function placeLabels(edges: readonly EdgeGeometry[], paths: Map<string, EdgePath
 }
 
 /** Derived schematic geometry; never serialized or used by the Xray compiler. */
+export class EdgePathRouter {
+  private preferred?: OrthogonalRouter;
+
+  route(
+    edges: readonly EdgeGeometry[],
+    nodes: readonly NodeBounds[],
+  ): ReadonlyMap<string, EdgePath> {
+    const ordered = edges
+      .filter((e) => [e.sourceX, e.sourceY, e.targetX, e.targetY].every(Number.isFinite))
+      .sort((a, b) => a.id.localeCompare(b.id));
+    if (!ordered.length) {
+      this.dispose();
+      return new Map();
+    }
+
+    const rects = nodes.map(nodeRect);
+    const check = (routes: Map<string, Point[]>) => validateLayout(ordered, routes, rects);
+    if (this.preferred?.move(ordered, nodes)) {
+      const layout = check(this.preferred.layout());
+      if (!layout.blocked.size) return renderRoutes(ordered, layout, rects);
+    }
+
+    // A cold solve clears history after structural edits or if the incremental
+    // transaction cannot satisfy Wayrill's obstacle and shared-wire rules.
+    this.dispose();
+    this.preferred = new OrthogonalRouter(ordered, nodes, PREFERRED_PADDING, true);
+    let layout = check(this.preferred.layout());
+    if (!layout.blocked.size) return renderRoutes(ordered, layout, rects);
+    this.dispose();
+
+    let best = layout;
+    const retry = (padding: number, merge: boolean) => {
+      const candidate = check(solve(ordered, nodes, padding, merge));
+      if (candidate.blocked.size <= best.blocked.size) best = candidate;
+      return candidate;
+    };
+    if (layout.overlaps) layout = retry(PREFERRED_PADDING, false);
+    for (const padding of TIGHTER_PADDINGS) {
+      if (!layout.blocked.size) break;
+      layout = retry(padding, true);
+      if (layout.overlaps) layout = retry(padding, false);
+    }
+    return renderRoutes(ordered, best, rects);
+  }
+
+  dispose() {
+    this.preferred?.dispose();
+    this.preferred = undefined;
+  }
+}
+
+function validateLayout(
+  edges: readonly EdgeGeometry[],
+  routes: Map<string, Point[]>,
+  rects: Rect[],
+) {
+  const blocked = conflictingRoutes(edges, routes);
+  const overlaps = blocked.size > 0;
+  for (const edge of edges)
+    if (!blocked.has(edge.id) && !validRoute(routes.get(edge.id) ?? [], edge, rects))
+      blocked.add(edge.id);
+  return { routes, blocked, overlaps };
+}
+
 export function routeEdgePaths(
   edges: readonly EdgeGeometry[],
   nodes: readonly NodeBounds[],
 ): ReadonlyMap<string, EdgePath> {
-  const ordered = edges
-    .filter((e) => [e.sourceX, e.sourceY, e.targetX, e.targetY].every(Number.isFinite))
-    .slice()
-    .sort((a, b) => a.id.localeCompare(b.id));
-  const paths = new Map<string, EdgePath>();
-  if (!ordered.length) return paths;
-  const rects = nodes.map((n) => ({
-    id: n.id,
-    left: n.x,
-    right: n.x + n.width,
-    top: n.y,
-    bottom: n.y + n.height,
-  }));
-  let routes = new Map<string, Point[]>();
-  for (const padding of [16, 8, 0]) {
-    routes = solve(ordered, nodes, padding, true);
-    if (conflictingRoutes(ordered, routes).size) routes = solve(ordered, nodes, padding, false);
-    if (
-      ordered.every((e) => validRoute(routes.get(e.id) ?? [], e, rects)) &&
-      !conflictingRoutes(ordered, routes).size
-    )
-      break;
+  const router = new EdgePathRouter();
+  try {
+    return router.route(edges, nodes);
+  } finally {
+    router.dispose();
   }
-  const conflicts = conflictingRoutes(ordered, routes);
+}
+
+function renderRoutes(
+  ordered: readonly EdgeGeometry[],
+  { routes, blocked }: ReturnType<typeof validateLayout>,
+  rects: Rect[],
+) {
+  const paths = new Map<string, EdgePath>();
   for (const e of ordered) {
     const points = routes.get(e.id) ?? [],
-      clear = validRoute(points, e, rects) && !conflicts.has(e.id);
+      clear = !blocked.has(e.id);
     const center = points.length ? midpoint(points) : { x: e.sourceX, y: e.sourceY };
     paths.set(e.id, {
       path: clear ? points.map((p, i) => `${i ? 'L' : 'M'}${p.x} ${p.y}`).join('') : '',

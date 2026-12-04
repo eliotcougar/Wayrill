@@ -4,6 +4,8 @@
 mod export;
 #[path = "../../../service/http_source_url.rs"]
 mod http_source_url;
+#[path = "../../src/installer_exit.rs"]
+mod installer_exit;
 #[path = "../../src/picker.rs"]
 mod picker;
 #[path = "../../../service/pool_access.rs"]
@@ -128,15 +130,29 @@ async fn pool_folder(window: tauri::WebviewWindow) -> Result<Option<String>, Str
 }
 
 fn main() {
+    let exit_only = installer_exit::requested(&std::env::args().collect::<Vec<_>>());
+    let mut context = tauri::generate_context!();
+    if exit_only {
+        context.config_mut().app.windows.clear();
+    }
     tauri::Builder::default()
-        .plugin(tauri_plugin_single_instance::init(|app, _, _| {
+        .manage(installer_exit::InstallerExit::default())
+        .plugin(tauri_plugin_single_instance::init(|app, args, _| {
+            if installer_exit::requested(&args) {
+                installer_exit::request(app);
+                return;
+            }
             if let Some(window) = app.get_webview_window("main") {
                 let _ = window.unminimize();
                 let _ = window.set_focus();
             }
             let _ = app.emit("pool-inbox-changed", ());
         }))
-        .setup(|app| {
+        .setup(move |app| {
+            if exit_only {
+                app.handle().exit(0);
+                return Ok(());
+            }
             let base = app.path().app_local_data_dir()?;
             let legacy = base.with_file_name("app.wayrill.desktop");
             let lease = vault::lock_workspace(&base)?;
@@ -151,6 +167,8 @@ fn main() {
         })
         .on_window_event(simulation::window_event)
         .invoke_handler(tauri::generate_handler![
+            installer_exit::installer_exit_pending,
+            installer_exit::installer_exit_reply,
             pool_read,
             pool_accounts_read,
             pool_windows_catalog,
@@ -173,6 +191,6 @@ fn main() {
             simulation::pool_simulation_download,
             simulation::pool_simulation_route,
         ])
-        .run(tauri::generate_context!())
+        .run(context)
         .expect("Could not start Wayrill Pool");
 }

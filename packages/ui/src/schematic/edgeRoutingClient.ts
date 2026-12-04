@@ -73,10 +73,9 @@ export class EdgeRoutingClient {
           }
           this.running = undefined;
           clearTimeout(this.deadline);
-          if (event.data.error) this.release();
-          finished.complete(paths, event.data.error ?? '');
           // Retire the entire WASM heap periodically, including allocator high-water marks.
-          if (++this.transactions >= 32) this.release();
+          if (event.data.error || ++this.transactions >= 32) this.release();
+          finished.complete(paths, event.data.error ?? '');
           this.dispatch();
         };
         this.worker.onerror = (event) => {
@@ -97,6 +96,7 @@ export class EdgeRoutingClient {
   }
   dispose() {
     clearTimeout(this.timer);
+    this.timer = undefined;
     this.release();
     this.running = undefined;
     this.latest = undefined;

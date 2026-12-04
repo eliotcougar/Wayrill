@@ -1,1 +1,1 @@
-export { default, edgeGeometry, routingGeometry } from '@wayrill/ui/schematic/useEdgeRouting';
+export { default } from '@wayrill/ui/schematic/useEdgeRouting';

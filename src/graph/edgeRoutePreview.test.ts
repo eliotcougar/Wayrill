@@ -45,6 +45,51 @@ it('does not resurrect deleted links, show a new link before routing, or reuse a
     }).get('wire')!.blocked,
   ).toBe(true);
 });
+
+it('omits the preview when coincident ports leave no valid local route', () => {
+  const edge = {
+    ...from.edges[0],
+    targetX: 200,
+    targetY: 40,
+    targetPosition: Position.Right,
+  };
+  expect(previewEdgePaths(paths, from, { nodes: [], edges: [edge] }).has('wire')).toBe(false);
+});
+
+it('preserves a shared input only while its wires move together', () => {
+  const wire = { ...from.edges[0], kind: 'traffic' as const };
+  const peer = { ...wire, id: 'peer', source: 'c', sourceY: 80, kind: 'dns-traffic' as const };
+  const graph = { nodes: [], edges: [wire, peer] };
+  const decorated: EdgePath = {
+    ...route,
+    junctions: [{ x: 350, y: 160 }],
+    sharedWires: [{ path: 'M350 160L500 160', kinds: ['traffic', 'dns-traffic'] }],
+  };
+  const routed = new Map([['wire', decorated]]);
+  const translated = {
+    nodes: [],
+    edges: graph.edges.map((edge) => ({
+      ...edge,
+      sourceX: edge.sourceX + 20,
+      targetX: edge.targetX + 20,
+    })),
+  };
+  const translatedWire = previewEdgePaths(routed, graph, translated).get('wire');
+  expect(translatedWire?.junctions).toEqual([{ x: 370, y: 160 }]);
+  expect(translatedWire?.sharedWires[0]?.path).toBe('M370 160L520 160');
+
+  for (const edges of [
+    [wire, { ...peer, sourceY: 96 }],
+    [wire, { ...peer, kind: 'traffic' as const }],
+    [wire],
+  ]) {
+    const preview = previewEdgePaths(routed, graph, { nodes: [], edges }).get('wire');
+    expect(preview?.path).toBe(route.path);
+    expect(preview?.junctions).toEqual([]);
+    expect(preview?.sharedWires).toEqual([]);
+  }
+});
+
 it('keeps all port-direction combinations orthogonal, attached and free of retraced segments', () => {
   const sides = [Position.Left, Position.Right, Position.Top, Position.Bottom];
   for (const sourcePosition of sides)

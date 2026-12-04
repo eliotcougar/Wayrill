@@ -6,7 +6,10 @@ import { invoke } from '@tauri-apps/api/core';
 import { importProfiles, serializeStash } from '../profiles/import';
 import PoolWorkspace from './PoolWorkspace';
 
-vi.mock('@tauri-apps/api/core', () => ({ invoke: vi.fn() }));
+vi.mock('@tauri-apps/api/core', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('@tauri-apps/api/core')>()),
+  invoke: vi.fn(),
+}));
 vi.mock('@tauri-apps/api/event', () => ({ listen: vi.fn(async () => () => {}) }));
 
 it('keeps an imported replacement saved across restart while inbox cleanup is blocked', async () => {

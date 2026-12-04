@@ -30,15 +30,15 @@ integrity; they do not constitute a third-party legal audit.
 
 ## Rebuilding or replacing the schematic router
 
-`tools/Prepare-ThirdPartySources.ps1` prepares the locked npm package, wrapper
-source at commit 28a6fe20c2f1f809afdbeca8d789e65357614c4f and adaptagrams v1.0.4
-source as separate release assets with hashes. The package is also checked
-against npm's locked SHA-512 integrity.
+`tools/Prepare-ThirdPartySources.ps1` prepares the locked libavoid-js 0.5.0 npm
+package, wrapper source at commit `463f313458eecc7da6ba6cb703049832573edda8` and
+Adaptagrams v1.0.9 source at commit `4e6a54e11b9c5b8c6dc0226b404e29bb21eb20f7`.
+The script verifies the SHA-256 of each archive and checks the npm archive
+against the lockfile's SHA-512 integrity.
 
 The wrapper documents `python3 tools/generate.py` and `npm run build` using
-Python, Git and Docker/Emscripten. Its generator fetches an unpinned binding tool;
-review/pin that input for a reproducible rebuild. No byte-for-byte WASM rebuild
-claim is made. Retain the 0.4.5 binding interface, replace the compatible package
-runtime/WASM, rebuild Wayrill and run geometry/browser regressions. Adapter code
-is in src/graph/libavoid.ts and src/graph/edgePaths.ts. The sources are unmodified
-vendor inputs; preserve original licenses and notices when redistributing them.
+Python, Git and Docker with Emscripten 7.0.0. Replace the runtime and its matching
+WASM together, retain the 0.5 binding API, rebuild the apps and run the geometry
+and browser regressions. The shared router integration is in
+`packages/ui/src/schematic`. Preserve the original vendor licenses and notices
+when redistributing the dependency.

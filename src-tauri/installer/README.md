@@ -10,6 +10,13 @@ When WebView2 is missing, setup stages its installer under Program Files in a di
 
 The Resource files page offers Original, Russian, Iranian and Chinese GeoIP/GeoSite sets. The successful bitmask is remembered in the machine registry; /RESOURCES=N can choose it for unattended installs. Existing unselected DATs remain. Missing unselected DATs are accepted only by in-place installation; external bundles retain complete hash validation. Russian full files use ru- names and older russian- files are migrated before service resumption.
 
-The bundle also includes Wayrill Aquifer under `Aquifer/`. Both install and uninstall check only the installed Aquifer executable for write availability before touching the main application or networking service. A locked image produces Retry/Cancel (or a nonzero unattended exit), rather than killing a process or losing an unsaved server draft. No unrelated portable copy is inspected. The Aquifer Start-menu shortcut follows the selected folder and /NS preference, and is removed only when its target belongs to this installation. Its user settings and remote server jobs are not deleted by uninstalling the Windows bundle.
+Setup asks the installed Aquifer and Pool in the owner's session to close before replacing their executables. They accept the installer request when there is no unfinished edit or active operation to protect. Setup waits for the old processes to exit and reopens the tools it closed as the interactive owner after installation succeeds. On an upgrade from a version without the close handshake, interactive setup asks the user to finish and save their work before sending a normal close request. Unattended setup requires those older tools to be closed first. Standalone uninstall still checks the installed executable locks.
 
-Setup installs Aquifer without launching it, including on upgrades. The finish-page Run option and unattended /R option continue to apply only to the main Wayrill application. Aquifer opens only through an explicit shortcut, executable launch or File-menu command.
+The Aquifer and Pool Start-menu shortcuts follow the selected folder and `/NS` preference. The finish-page Run option and unattended `/R` option apply only to main Wayrill. Saved tool settings and accepted Aquifer server jobs are independent of the installer handoff.
+
+Pass `--silent` to install without setup pages and preserve the desktop's state.
+Setup records whether Wayrill is closed, in the tray, or has a normal,
+maximized, or taskbar-minimized window. After the service starts, it restores
+that presentation for the interactive owner. If the desktop apps were closed,
+setup starts only the service. Elevation requirements still apply, and legacy `/S`
+and `/R` retain their behavior when `--silent` is absent.

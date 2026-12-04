@@ -21,10 +21,11 @@ struct Exit {
     phase: Phase,
     sequence: Attempt,
     renderer_ready: bool,
+    interactive: bool,
 }
 
 impl Exit {
-    fn request(&mut self) -> Option<Attempt> {
+    fn request(&mut self, interactive: bool) -> Option<Attempt> {
         let attempt = match self.phase {
             Phase::Idle => {
                 self.sequence += 1;
@@ -33,9 +34,11 @@ impl Exit {
             // The user declined a forced close. Another request can offer it
             // again, while the renderer continues saving for the same attempt.
             Phase::Waiting(attempt) => attempt,
+            Phase::Saving(attempt) if interactive && !self.interactive => attempt,
             _ => return None,
         };
         self.phase = Phase::Saving(attempt);
+        self.interactive = interactive;
         Some(attempt)
     }
 
@@ -49,7 +52,7 @@ impl Exit {
     }
 
     fn prompt(&mut self, attempt: Attempt) -> bool {
-        if self.phase != Phase::Saving(attempt) {
+        if !self.interactive || self.phase != Phase::Saving(attempt) {
             return false;
         }
         self.phase = Phase::Prompting(attempt);
@@ -134,15 +137,18 @@ pub fn desktop_close_complete(
     attempt: Attempt,
     error: Option<String>,
 ) -> Result<bool, String> {
-    if !app
-        .state::<Shutdown>()
-        .exit()
-        .saved(attempt, error.is_none())
-    {
-        return Ok(false);
-    }
+    let interactive = {
+        let state = app.state::<Shutdown>();
+        let mut exit = state.exit();
+        if !exit.saved(attempt, error.is_none()) {
+            return Ok(false);
+        }
+        exit.interactive
+    };
     if let Some(error) = error {
-        crate::tray::show(&app);
+        if interactive {
+            crate::tray::show(&app);
+        }
         wayrill_diagnostics::log(
             "shutdown",
             "error",
@@ -172,14 +178,20 @@ pub fn desktop_ready(app: tauri::AppHandle) -> Result<(), String> {
 
 #[tauri::command]
 pub fn desktop_exit(app: tauri::AppHandle) -> Result<(), String> {
-    crate::tray::show(&app);
+    request_exit(app, true)
+}
+
+pub fn request_exit(app: tauri::AppHandle, interactive: bool) -> Result<(), String> {
+    if interactive {
+        crate::tray::show(&app);
+    }
     let window = app
         .get_webview_window("main")
         .ok_or("Cannot find the Wayrill window.")?;
     let (attempt, renderer_ready) = {
         let state = app.state::<Shutdown>();
         let mut exit = state.exit();
-        let Some(attempt) = exit.request() else {
+        let Some(attempt) = exit.request(interactive) else {
             return Ok(());
         };
         (attempt, exit.renderer_ready)
@@ -194,6 +206,9 @@ pub fn desktop_exit(app: tauri::AppHandle) -> Result<(), String> {
         "info",
         "Close requested; waiting for saved documents.",
     );
+    if !interactive {
+        return Ok(());
+    }
     tauri::async_runtime::spawn(async move {
         tokio::time::sleep(std::time::Duration::from_secs(15)).await;
         if !app.state::<Shutdown>().exit().prompt(attempt) {
@@ -253,25 +268,36 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_manual_exit_can_recover_a_stalled_silent_save() {
+        let mut exit = Exit::default();
+        let attempt = exit.request(false).unwrap();
+        assert!(!exit.prompt(attempt));
+        assert_eq!(exit.request(true), Some(attempt));
+        assert!(exit.prompt(attempt));
+        assert!(exit.saved(attempt, true));
+        assert!(!exit.prompt_reply(attempt, true));
+    }
+
+    #[test]
     fn declining_force_close_keeps_the_same_save_in_progress() {
         let mut exit = Exit::default();
-        let attempt = exit.request().unwrap();
+        let attempt = exit.request(true).unwrap();
         assert!(exit.prompt(attempt));
-        assert_eq!(exit.request(), None);
+        assert_eq!(exit.request(true), None);
         assert!(exit.prompt_reply(attempt, false));
-        assert_eq!(exit.request(), Some(attempt));
+        assert_eq!(exit.request(true), Some(attempt));
         assert!(exit.saved(attempt, true));
-        assert_eq!(exit.request(), None);
+        assert_eq!(exit.request(true), None);
         assert!(!exit.prompt(attempt));
     }
 
     #[test]
     fn a_stale_renderer_or_prompt_cannot_complete_a_new_attempt() {
         let mut exit = Exit::default();
-        let first = exit.request().unwrap();
+        let first = exit.request(true).unwrap();
         assert!(exit.prompt(first));
         assert!(exit.saved(first, false));
-        let second = exit.request().unwrap();
+        let second = exit.request(true).unwrap();
         assert!(!exit.saved(first, true));
         assert!(!exit.saved(first, false));
         assert!(!exit.prompt_reply(first, true));
@@ -282,12 +308,12 @@ mod tests {
     #[test]
     fn forced_close_wins_over_late_save_and_destroy_failure_allows_retry() {
         let mut exit = Exit::default();
-        let attempt = exit.request().unwrap();
+        let attempt = exit.request(true).unwrap();
         assert!(exit.prompt(attempt));
         assert!(exit.prompt_reply(attempt, true));
         assert!(!exit.saved(attempt, true));
         assert!(!exit.saved(attempt, false));
         exit.destroy_failed(attempt);
-        assert_ne!(exit.request(), Some(attempt));
+        assert_ne!(exit.request(true), Some(attempt));
     }
 }

@@ -34,10 +34,6 @@ ManifestDPIAwareness PerMonitorV2
 ${StrCase}
 ${StrLoc}
 
-{{#if installer_hooks}}
-!include "{{installer_hooks}}"
-{{/if}}
-
 !define WEBVIEW2APPGUID "{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}"
 
 !define MANUFACTURER "{{manufacturer}}"
@@ -101,6 +97,10 @@ VIAddVersionKey "ProductVersion" "${VERSION}"
 
 # additional plugins
 !addplugindir "${ADDITIONALPLUGINSPATH}"
+
+{{#if installer_hooks}}
+!include "{{installer_hooks}}"
+{{/if}}
 
 ; Uninstaller signing command
 !if "${UNINSTALLERSIGNCOMMAND}" != ""
@@ -441,6 +441,8 @@ FunctionEnd
 {{/each}}
 
 Function .onInit
+  Call WayrillEnableSilentMode
+
   ${GetOptions} $CMDLINE "/P" $PassiveMode
   ${IfNot} ${Errors}
     StrCpy $PassiveMode 1
@@ -508,6 +510,11 @@ Section EarlyChecks
     ${EndIf}
   ${EndIf}
   !endif
+
+  ${If} $WayrillSilentRestore = 1
+    Call WayrillStageInstallerScripts
+    Call WayrillRememberDesktopWindow
+  ${EndIf}
 
 SectionEnd
 
@@ -708,6 +715,7 @@ Section Install
   ; Never fall through to Tauri's force-termination macro.
 
   ; Copy main executable
+  StrCpy $WayrillWritingPackage 1
   File "${MAINBINARYSRCPATH}"
 
   ; Copy resources
@@ -819,7 +827,20 @@ Section "Restarting Wayrill service"
   ${EndIf}
 SectionEnd
 
+Function WayrillRestoreTools
+  !insertmacro WayrillRestoreTool "Aquifer" "Aquifer\wayrill-aquifer.exe"
+  !insertmacro WayrillRestoreTool "Pool" "Pool\wayrill-pool.exe"
+FunctionEnd
+
 Function .onInstSuccess
+  Call WayrillRestoreTools
+  ${If} $WayrillSilentRestore = 1
+    ${If} $WayrillDesktopWindow != "closed"
+      nsis_tauri_utils::RunAsUser "$INSTDIR\${MAINBINARYNAME}.exe" "--restore-window=$WayrillDesktopWindow"
+    ${EndIf}
+    Return
+  ${EndIf}
+
   ; Check for `/R` flag only in silent and passive installers because
   ; GUI installer has a toggle for the user to (re)start the app
   ${If} $PassiveMode = 1
@@ -829,6 +850,12 @@ Function .onInstSuccess
       ${GetOptions} $CMDLINE "/ARGS" $R0
       nsis_tauri_utils::RunAsUser "$INSTDIR\${MAINBINARYNAME}.exe" "$R0"
     ${EndIf}
+  ${EndIf}
+FunctionEnd
+
+Function .onInstFailed
+  ${If} $WayrillWritingPackage != 1
+    Call WayrillRestoreTools
   ${EndIf}
 FunctionEnd
 

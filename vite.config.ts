@@ -7,17 +7,6 @@ const { version } = JSON.parse(readFileSync(new URL('./package.json', import.met
 
 export default defineConfig({
   plugins: [react()],
-  // The pinned package exports JS but omits its WASM subpath.
-  resolve: {
-    alias: [
-      {
-        find: /^libavoid-wasm(\?.*)?$/,
-        replacement:
-          fileURLToPath(new URL('./node_modules/libavoid-js/dist/libavoid.wasm', import.meta.url)) +
-          '$1',
-      },
-    ],
-  },
   define: { __APP_VERSION__: JSON.stringify(version) },
   clearScreen: false,
   server: {

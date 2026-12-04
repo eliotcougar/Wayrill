@@ -1,5 +1,6 @@
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
+import { useInstallerExit } from '@wayrill/ui/useInstallerExit';
 import { Folder, Layers, Plus, Send, Settings, Users, Waves } from 'lucide-react';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import Dialog from '../components/Dialog';
@@ -108,6 +109,7 @@ export default function PoolWorkspace() {
   const [message, setMessage] = useState('');
   const fileInput = useRef<HTMLInputElement>(null);
   const operation = useRef(false);
+  useInstallerExit(() => !!pools && !modal && !operation.current);
   const pool = pools?.find((item) => item.id === selected) ?? pools?.[0];
   const assignedLayer = pool && assignedLayerId ? getLayer(pool, assignedLayerId) : undefined;
   const managedLayer = pool && modal && 'id' in modal ? getLayer(pool, modal.id) : undefined;

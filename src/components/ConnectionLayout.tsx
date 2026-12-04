@@ -5,8 +5,7 @@ import { EdgeRoutesContext } from './SchematicEdge';
 const LayoutStatusContext = createContext({ blocked: false, error: '', retry: () => {} });
 
 export function ConnectionLayoutProvider({ children }: { children: ReactNode }) {
-  const { paths, error, retry } = useEdgeRouting();
-  const blocked = Array.from(paths.values()).some((route) => route.blocked);
+  const { paths, blocked, error, retry } = useEdgeRouting();
   const status = useMemo(() => ({ blocked, error, retry }), [blocked, error, retry]);
   return (
     <LayoutStatusContext.Provider value={status}>

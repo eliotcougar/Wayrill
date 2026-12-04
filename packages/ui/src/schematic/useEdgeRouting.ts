@@ -36,7 +36,7 @@ function endpoint(node: InternalNode | undefined, type: 'source' | 'target', id?
 
 type RoutingStore = Pick<EdgesStore, 'edges'> & Pick<NodesStore, 'nodeLookup'>;
 
-export function edgeGeometry(state: RoutingStore): EdgeGeometry[] {
+function edgeGeometry(state: RoutingStore): EdgeGeometry[] {
   const geometry: EdgeGeometry[] = [];
   for (const edge of state.edges) {
     if (edge.hidden) continue;
@@ -66,8 +66,10 @@ export function edgeGeometry(state: RoutingStore): EdgeGeometry[] {
   return geometry;
 }
 
-export function routingGeometry(state: RoutingStore) {
+function routingGeometry(state: RoutingStore) {
+  const edges = edgeGeometry(state);
   const nodes: NodeBounds[] = [];
+  if (!edges.length) return { edges, nodes, dragging: false };
   let dragging = false;
   for (const node of state.nodeLookup.values()) {
     if (node.dragging) dragging = true;
@@ -84,7 +86,7 @@ export function routingGeometry(state: RoutingStore) {
       nodes.push({ id: node.id, x, y, width, height });
     }
   }
-  return { edges: edgeGeometry(state), nodes, dragging };
+  return { edges, nodes, dragging };
 }
 
 const sameGeometry = (
@@ -127,6 +129,9 @@ export default function useEdgeRouting() {
       sameGeometry,
     ),
   );
+  const [liveDragRouting] = useState(
+    () => typeof navigator !== 'undefined' && navigator.hardwareConcurrency >= 4,
+  );
   const client = useRef<EdgeRoutingClient | null>(null);
   const [retry, setRetry] = useState(0);
   const retryLayout = useCallback(() => setRetry((current) => current + 1), []);
@@ -150,13 +155,14 @@ export default function useEdgeRouting() {
     };
   }, []);
   useEffect(() => {
-    // Project endpoints onto the last layout while the pointer is moving.
-    // Only settled geometry needs another whole-graph worker transaction.
-    if (geometry.dragging) return;
     if (!geometry.edges.length) {
+      client.current?.dispose();
       setState({ paths: new Map(), geometry, attempt: retry, error: '' });
       return;
     }
+    // On smaller machines, project the last layout until the drag settles.
+    // Otherwise the worker keeps only the newest geometry while it solves.
+    if (geometry.dragging && !liveDragRouting) return;
     client.current?.request(geometry, (paths, error) => {
       if (
         !alive.current ||
@@ -167,18 +173,30 @@ export default function useEdgeRouting() {
       // Completed drag frames can supply useful lanes, without ever clearing
       // visible links between worker transactions. Live endpoints are projected below.
       setState((previous) => {
-        if (geometry === latestGeometry.current) return { paths, geometry, attempt: retry, error };
-        // An intermediate overlapping position can be blocked. It cannot erase
-        // a usable displayed link after the pointer has already moved away.
+        if (geometry === latestGeometry.current && !geometry.dragging)
+          return { paths, geometry, attempt: retry, error };
+
+        const provisional = { paths, geometry, attempt: retry, error: '' };
+        const unresolved = geometry.edges.filter(({ id }) => {
+          const route = paths.get(id);
+          return !route || route.blocked;
+        });
+        if (!unresolved.length) return provisional;
+
+        // Preserve the stroke of a blocked provisional route while the graph is
+        // moving. Its old merges may no longer describe the other routes.
         const carried = previewEdgePaths(previous.paths, previous.geometry, geometry);
         const visible = new Map(paths);
-        for (const [id, route] of carried)
-          if (!route.blocked && (!visible.has(id) || visible.get(id)?.blocked))
-            visible.set(id, route);
-        return { paths: visible, geometry, attempt: retry, error };
+        for (const { id } of unresolved) {
+          const route = carried.get(id);
+          if (route && !route.blocked)
+            visible.set(id, { ...route, junctions: [], sharedWires: [] });
+          else visible.delete(id);
+        }
+        return { ...provisional, paths: visible };
       });
     });
-  }, [geometry, retry]);
+  }, [geometry, liveDragRouting, retry]);
   const paths = useMemo(
     () => previewEdgePaths(state.paths, state.geometry, geometry),
     [state.paths, state.geometry, geometry],
@@ -186,6 +204,7 @@ export default function useEdgeRouting() {
   const pending = state.geometry !== geometry || state.attempt !== retry;
   return {
     paths,
+    blocked: !pending && [...paths.values()].some((route) => route.blocked),
     pending: pending && geometry.edges.length > 0,
     error: pending ? '' : state.error,
     retry: retryLayout,

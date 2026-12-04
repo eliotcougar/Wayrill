@@ -1,4 +1,4 @@
-﻿param([ValidateSet('Prepare','Install','Uninstall')][string]$Action,[string]$PreviousManifest,[string]$LogPath,[int]$InstallerPid)
+﻿param([ValidateSet('DesktopProcess','WaitTool','Prepare','Install','Uninstall')][string]$Action,[string]$PreviousManifest,[string]$LogPath,[int]$InstallerPid,[switch]$SilentDesktop,[ValidateSet('Desktop','Aquifer','Pool')][string]$Tool='Desktop',[int]$ProcessId)
 $ErrorActionPreference='Stop'
 if ($LogPath) {
  # NSIS reads this fixed UTF-16LE boundary. Do not send localized PowerShell
@@ -6,7 +6,7 @@ if ($LogPath) {
  $taskLog=[IO.StreamWriter]::new($LogPath,$false,[Text.Encoding]::Unicode)
  $taskExit=0
  try {
- & $PSCommandPath -Action $Action -PreviousManifest $PreviousManifest -InstallerPid $InstallerPid *>&1 |
+ & $PSCommandPath -Action $Action -PreviousManifest $PreviousManifest -InstallerPid $InstallerPid -SilentDesktop:$SilentDesktop -Tool $Tool -ProcessId $ProcessId *>&1 |
    Out-String -Stream | ForEach-Object { $taskLog.WriteLine($_) }
  } catch {
   $taskLog.WriteLine($_.Exception.Message)
@@ -25,11 +25,14 @@ $taskOwners=@($taskShells | ForEach-Object { (Invoke-CimMethod -InputObject $_ -
 if ($taskOwners.Count -ne 1 -or $taskSession -eq 0) { throw 'Install from the intended user desktop.' }
 $taskOwner=$taskOwners[0]
 if ($taskOwner -notmatch '^S-1-(5-21|12-1)-[0-9-]+$') { throw 'Cannot identify the interactive owner.' }
+if ($Action -eq 'DesktopProcess' -and $Tool -eq 'Desktop') { Get-WayrillDesktopId $taskOwner $Tool; return }
 foreach($taskDir in @($taskRoot,(Join-Path $env:ProgramData 'Wayrill'))) {
  if (Test-Path -LiteralPath $taskDir) {
   if ((Get-Item -LiteralPath $taskDir -Force).Attributes -band [IO.FileAttributes]::ReparsePoint -or @(Get-ChildItem -LiteralPath $taskDir -Recurse -Force | Where-Object { $_.Attributes -band [IO.FileAttributes]::ReparsePoint }).Count) { throw 'Installation directories contain a reparse point.' }
  }
 }
+if ($Action -eq 'DesktopProcess') { Get-WayrillDesktopId $taskOwner $Tool; return }
+if ($Action -eq 'WaitTool') { Wait-WayrillTool $taskOwner $Tool $ProcessId; return }
 $taskService=Get-CimInstance Win32_Service -Filter "Name='WayrillService'"
 if($taskService -and $taskService.PathName -ne ('"'+$taskTarget+'\wayrill-service.exe" --owner-sid '+$taskOwner)) { throw 'An existing service belongs to a different installation or user.' }
 $taskInstallerLock=Lock-WayrillInstallerRecovery
@@ -43,7 +46,7 @@ switch($Action) {
   if((Test-Path -LiteralPath $taskSys) -and (Get-FileHash -LiteralPath $taskSys -Algorithm SHA256).Hash -ne $taskDriver.sha256) { throw 'A different shared WinDivert driver needs explicit maintenance before this upgrade.' }
   if ($taskService -and $InstallerPid) { Start-WayrillInstallerRecovery $InstallerPid $taskOwner $taskService }
   Invoke-WayrillWithoutCompanion -Path (Join-Path $taskTarget 'wayrill-companion.exe') -OwnerSid $taskOwner -Action {
-  Close-WayrillDesktop $taskOwner
+  Close-WayrillDesktop $taskOwner -SilentDesktop:$SilentDesktop
   $taskResume=Join-Path $env:ProgramData 'Wayrill\upgrade-resume.json'
   $taskIntent=$null
   if (Test-Path -LiteralPath $taskResume) {

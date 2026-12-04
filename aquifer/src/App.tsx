@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useInstallerExit } from '@wayrill/ui/useInstallerExit';
 import {
   FileJson,
   FolderOpen,
@@ -207,9 +208,20 @@ export default function App({
   );
   const documentDirty = !!documentBaseline && documentText !== documentBaseline;
   const usersDirty = !!users && stable(users) !== usersBaseline;
+  const draftDirty = usersDirty || settingsDirty || documentDirty || inlineDirty;
+  useInstallerExit(
+    () =>
+      !draftDirty &&
+      !busy &&
+      !setupBusy &&
+      !settingsId &&
+      !usersDialog &&
+      chainRoot === null &&
+      !deploymentOpen &&
+      !statusOpen,
+  );
   const mayReplaceDraft = () =>
-    (!usersDirty && !settingsDirty && !documentDirty && !inlineDirty) ||
-    window.confirm('Discard this local configuration draft?');
+    !draftDirty || window.confirm('Discard this local configuration draft?');
   const canvasView = useMemo(() => {
     if (!displayedView) return null;
     const shown = shownNodes;

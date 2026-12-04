@@ -144,28 +144,57 @@ Move-Item -LiteralPath (Join-Path $PSScriptRoot 'result.tmp') -Destination (Join
     if ($taskExit -ne 0 -or -not $taskReply.ok) { throw ("Service handoff failed ($($taskReply.error.code)): $($taskReply.error.message)") }
     return $taskReply.result
 }
-function Close-WayrillDesktop([string]$OwnerSid) {
-    $taskPath=Join-Path $env:ProgramFiles 'Wayrill\Wayrill.exe'
+function Get-WayrillDesktopProcess([string]$OwnerSid,[string]$Tool='Desktop') {
+    $taskBinary=switch($Tool) {
+        'Aquifer' { 'Aquifer\wayrill-aquifer.exe' }
+        'Pool' { 'Pool\wayrill-pool.exe' }
+        default { 'Wayrill.exe' }
+    }
+    $taskPath=Join-Path (Join-Path $env:ProgramFiles 'Wayrill') $taskBinary
+    $taskName=Split-Path $taskPath -Leaf
     $taskSession=[Diagnostics.Process]::GetCurrentProcess().SessionId
-    foreach($taskInstance in @(Get-CimInstance Win32_Process -Filter "Name='Wayrill.exe'" | Where-Object ExecutablePath -EQ $taskPath)) {
+    foreach($taskInstance in @(Get-CimInstance Win32_Process -Filter "Name='$taskName'" | Where-Object ExecutablePath -EQ $taskPath)) {
         $taskOwner=(Invoke-CimMethod -InputObject $taskInstance -MethodName GetOwnerSid).Sid
-        if ($taskOwner -ne $OwnerSid -or $taskInstance.SessionId -ne $taskSession) { throw 'Wayrill is open in another desktop session. Close it there before installing or removing it.' }
-        $taskProcess=Get-Process -Id $taskInstance.ProcessId -ErrorAction SilentlyContinue
-        if (-not $taskProcess) { continue }
+        if ($taskOwner -ne $OwnerSid -or $taskInstance.SessionId -ne $taskSession) { throw "$taskName is open in another desktop session. Close it there before installing or removing it." }
+        Get-Process -Id $taskInstance.ProcessId -ErrorAction SilentlyContinue
+    }
+}
+function Get-WayrillDesktopId([string]$OwnerSid,[string]$Tool) {
+    $taskDesktopId='closed'
+    foreach($taskProcess in @(Get-WayrillDesktopProcess $OwnerSid $Tool)) {
+        try {
+            if (-not $taskProcess.HasExited) { $taskDesktopId=$taskProcess.Id.ToString() }
+        } finally { $taskProcess.Dispose() }
+    }
+    return $taskDesktopId
+}
+function Wait-WayrillTool([string]$OwnerSid,[string]$Tool,[int]$ProcessId) {
+    foreach($taskProcess in @(Get-WayrillDesktopProcess $OwnerSid $Tool)) {
+        try {
+            if ($taskProcess.Id -eq $ProcessId -and -not $taskProcess.WaitForExit(45000)) {
+                throw "Wayrill $Tool could not close. Finish active operations, save your work, close open editors, then retry setup."
+            }
+        } finally { $taskProcess.Dispose() }
+    }
+}
+function Close-WayrillDesktop([string]$OwnerSid,[switch]$SilentDesktop) {
+    $taskPath=Join-Path $env:ProgramFiles 'Wayrill\Wayrill.exe'
+    foreach($taskProcess in @(Get-WayrillDesktopProcess $OwnerSid)) {
         try {
             # Hidden tray windows have no MainWindowHandle. The single-instance
             # activation requests a saved exit in the existing owner's session.
             # Older installations still use their original WM_CLOSE workflow.
             $taskVersion=[Diagnostics.FileVersionInfo]::GetVersionInfo($taskPath)
             if ([Version]::new($taskVersion.FileMajorPart,$taskVersion.FileMinorPart,$taskVersion.FileBuildPart) -ge [Version]'0.29.38') {
-                $taskActivation=Start-Process -FilePath $taskPath -ArgumentList '--exit' -PassThru -WindowStyle Hidden
+                $taskArguments=if ($SilentDesktop) { '--exit --silent' } else { '--exit' }
+                $taskActivation=Start-Process -FilePath $taskPath -ArgumentList $taskArguments -PassThru -WindowStyle Hidden
                 $taskActivation.Dispose()
             } elseif (-not $taskProcess.CloseMainWindow()) {
                 $taskProcess.Refresh()
-                if (-not $taskProcess.HasExited) { throw "Wayrill (PID $($taskInstance.ProcessId)) could not receive a close request. Close its open dialog or window before retrying setup." }
+                if (-not $taskProcess.HasExited) { throw "Wayrill (PID $($taskProcess.Id)) could not receive a close request. Close its open dialog or window before retrying setup." }
             }
             if (-not $taskProcess.WaitForExit(90000)) {
-                throw "Wayrill (PID $($taskInstance.ProcessId)) did not finish saving and closing. Check its window for a save error or close-recovery prompt, then retry setup. No files were replaced."
+                throw "Wayrill (PID $($taskProcess.Id)) did not finish saving and closing. Check its window for a save error or close-recovery prompt, then retry setup. No files were replaced."
             }
         } finally { $taskProcess.Dispose() }
     }

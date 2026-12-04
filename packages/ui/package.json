@@ -8,6 +8,7 @@
     "./OutputList": "./src/OutputList.tsx",
     "./OrderedEntries": "./src/OrderedEntries.tsx",
     "./usePointerDrag": "./src/usePointerDrag.ts",
+    "./useInstallerExit": "./src/useInstallerExit.ts",
     "./MenuBar": "./src/MenuBar.tsx",
     "./NodeContextMenu": "./src/NodeContextMenu.tsx",
     "./NodeIcon": "./src/NodeIcon.tsx",
@@ -27,14 +28,14 @@
     "./schematic/SchematicEdge": "./src/schematic/SchematicEdge.tsx",
     "./EditorTabs": "./src/EditorTabs.tsx",
     "./StashOutboundPicker": "./src/StashOutboundPicker.tsx",
-    "./browserTestSetup": "./src/browserTestSetup.ts",
-    "./libavoidTypes": "./src/libavoidTypes.d.ts"
+    "./browserTestSetup": "./src/browserTestSetup.ts"
   },
   "peerDependencies": {
+    "@tauri-apps/api": "^2.13.0",
     "react": "^19.3.0",
     "react-dom": "^19.3.0",
     "lucide-react": "^1.66.0",
     "@xyflow/react": "^13.0.3",
-    "libavoid-js": "0.4.5"
+    "libavoid-js": "0.5.0"
   }
 }

@@ -156,6 +156,8 @@ import useGraphEditor from './useGraphEditor';
 import useTheme from './useTheme';
 import AppearanceSettings from './components/AppearanceSettings';
 import UpdateDialog from './components/UpdateDialog';
+import UpdateDownloadOption from './components/UpdateDownloadOption';
+import { useUpdateDownloadPreference } from './useUpdateDownloadPreference';
 import PoolExport from './pool/PoolExport';
 import { openPool, sendPoolExport } from './pool/handoff';
 import PoolConnection from './pool/PoolConnection';
@@ -181,7 +183,7 @@ import type { StashLink } from './graph/types';
 
 const nodeTypes = { rule: RuleNode };
 const edgeTypes = { schematic: SchematicEdge };
-type DialogKind = 'help' | 'updates' | 'about' | 'validation' | null;
+type DialogKind = 'help' | 'updates' | 'updateSettings' | 'about' | 'validation' | null;
 
 type LayerWorkspace = {
   graph: GraphState;
@@ -215,6 +217,7 @@ function GraphEditor({ layer, simulation }: AppProps) {
   const layerOperation = useRef(false);
   const theme = useTheme();
   const trafficGlow = useGraphActivityPreference();
+  const updateDownload = useUpdateDownloadPreference();
   const [appearanceOpen, setAppearanceOpen] = useState(false);
   const [companionOpen, setCompanionOpen] = useState(false);
   const [timezoneOpen, setTimezoneOpen] = useState(false);
@@ -1246,6 +1249,7 @@ function GraphEditor({ layer, simulation }: AppProps) {
             setTestSettingsOpen(true);
           },
         },
+        { label: 'Updates…', action: () => setDialog('updateSettings') },
         { label: '', separator: true },
         {
           label: 'System traffic capture…',
@@ -2526,7 +2530,14 @@ function GraphEditor({ layer, simulation }: AppProps) {
                           onIssue={reviewIssue}
                         />
                       )}
-                      {dialog === 'updates' && <UpdateDialog onClose={() => setDialog(null)} />}
+                      {dialog === 'updates' && (
+                        <UpdateDialog onClose={() => setDialog(null)} preference={updateDownload} />
+                      )}
+                      {dialog === 'updateSettings' && (
+                        <Dialog title="Updates" onClose={() => setDialog(null)}>
+                          <UpdateDownloadOption preference={updateDownload} />
+                        </Dialog>
+                      )}
                       {(dialog === 'help' || dialog === 'about') && (
                         <Dialog
                           title={dialog === 'help' ? 'Keyboard & canvas' : 'About Wayrill'}
@@ -2579,7 +2590,7 @@ function GraphEditor({ layer, simulation }: AppProps) {
                               <p>A visual workspace for finding a way through.</p>
                               <span>Wayrill · {appVersion}</span>
                               <p className="scope-note">
-                                Schematic routing uses libavoid-js 0.4.5 / libavoid.{' '}
+                                Schematic routing uses libavoid-js and libavoid.{' '}
                                 <a
                                   href="/licenses/libavoid-LGPL-2.1.txt"
                                   target="_blank"

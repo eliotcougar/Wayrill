@@ -67,7 +67,7 @@ function RoutedCanvas({
   const wrapper = useRef<HTMLDivElement>(null);
   const flow = useReactFlow<ViewNode>();
   const focusNode = useInternalNode<ViewNode>(focusId);
-  const { paths, error, retry } = useEdgeRouting();
+  const { paths, blocked, error, retry } = useEdgeRouting();
   const viewReady = useRef(!!layout.viewport);
   const nodesInitialized = useNodesInitialized();
   useImperativeHandle(
@@ -234,6 +234,11 @@ function RoutedCanvas({
           <button className="secondary-button" type="button" onClick={retry}>
             Retry layout
           </button>
+        </div>
+      )}
+      {blocked && (
+        <div className="canvas-error" role="status">
+          Connections need more space. Move overlapping nodes apart.
         </div>
       )}
     </div>

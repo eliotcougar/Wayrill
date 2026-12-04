@@ -8,8 +8,9 @@ $cache=Join-Path $root '.tools\downloads\third-party-source'
 New-Item -ItemType Directory -Path $cache,$OutputDirectory -Force | Out-Null
 $curl=$null
 foreach($file in $pins.files){
-    if($file.name -notmatch '^[a-zA-Z0-9._-]+$' -or $file.url -notmatch '^https://'){throw 'Unsafe source input.'}
-    $cached=Join-Path $cache $file.name
+    if($file.name -notmatch '^[a-zA-Z0-9._-]+$' -or $file.url -notmatch '^https://' -or
+        $file.sha256 -notmatch '^[0-9a-f]{64}$'){throw 'Unsafe source input.'}
+    $cached=Join-Path $cache ($file.sha256.ToLowerInvariant()+'-'+$file.name)
     if(-not(Test-Path -LiteralPath $cached)){
         if(-not $curl){$curl=& (Join-Path $PSScriptRoot 'Get-Curl.ps1') -Path $CurlPath}
         $temporary=Join-Path $cache ([Guid]::NewGuid().ToString('N')+'.partial')

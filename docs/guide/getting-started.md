@@ -32,6 +32,26 @@ If you already have a development build, export a [backup](backups.md), then use
 files; it does not mean “erase my configuration.” Removing saved user data is a
 separate uninstaller choice.
 
+Setup closes and reopens Aquifer and Pool when they have no unfinished edits or
+active work. Save or finish your work if either tool asks setup to wait. When
+upgrading from an older version that cannot check for unsaved work, confirm
+that work is saved in interactive setup, or close the tools before unattended
+setup.
+
+For unattended setup, pass `--silent` to the installer from the intended
+Windows user's desktop. Setup still requires elevation. It starts the service
+and restores Wayrill to the tray, taskbar, or visible window if it was open
+when setup began. Desktop apps that were closed stay closed.
+
+To upgrade from the app, open **Help → Check for updates…**. **Install update**
+downloads the Windows installer, verifies its SHA-256 checksum against GitHub's
+release metadata, and starts silent setup. Windows can still ask for administrator
+approval. **View on GitHub** opens the release notes and downloads.
+
+By default, Wayrill downloads the installer through its running connection.
+To use the Windows internet connection, turn on **Download updates directly**.
+The same checkbox is available under **Settings → Updates…**.
+
 ## Import a profile or subscription
 
 1. Click **Stash** on the main toolbar, or open

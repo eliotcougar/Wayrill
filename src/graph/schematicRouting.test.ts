@@ -1,8 +1,14 @@
 import { Position } from '@xyflow/react';
 import { beforeAll, describe, expect, it } from 'vitest';
-import { routeEdgePaths, type EdgePath, type NodeBounds, type Point } from './edgePaths';
+import {
+  EdgePathRouter,
+  routeEdgePaths,
+  type EdgePath,
+  type NodeBounds,
+  type Point,
+} from './edgePaths';
 import type { EdgeGeometry } from './edgeGeometry';
-import { edgeRouterBindings, initializeEdgeRouter } from './libavoid';
+import { initializeEdgeRouter } from './libavoid';
 import verificationFixture from './fixtures/schematic-verification.json';
 
 beforeAll(() => initializeEdgeRouter());
@@ -160,6 +166,35 @@ describe('schematic routing', () => {
     expect(r.blocked).toBe(true);
     expect(r.path).toBe('');
   });
+  it('keeps the usable link when tighter spacing cannot recover a covered input', () => {
+    const nodes = [
+      { id: 'left', x: 15, y: -67, width: 173, height: 122 },
+      { id: 'middle', x: 167, y: 60, width: 187, height: 114 },
+      { id: 'right', x: 347, y: 26, width: 189, height: 114 },
+      { id: 'cover', x: 11, y: 76, width: 165, height: 70 },
+    ];
+    const edges = [
+      edge('covered', {
+        source: 'left',
+        target: 'middle',
+        sourceX: 193,
+        sourceY: -43,
+        targetX: 162,
+        targetY: 95,
+      }),
+      edge('usable', {
+        source: 'right',
+        target: 'left',
+        sourceX: 541,
+        sourceY: 63,
+        targetX: 10,
+        targetY: -32,
+      }),
+    ];
+    const routes = routeEdgePaths(edges, nodes);
+    expect(routes.get('covered')?.blocked).toBe(true);
+    assertClear(routes.get('usable')!, nodes);
+  });
   it('handles dense fan-in with shared terminal suffixes only', () => {
     const nodes = Array.from({ length: 8 }, (_, i) => ({
       id: `s${i}`,
@@ -186,21 +221,31 @@ describe('schematic routing', () => {
     );
     assertSchematic(edges, routeEdgePaths(edges, nodes), nodes);
   });
-  it('releases native and borrowed wrapper allocations after repeated edits', () => {
-    const A = edgeRouterBindings();
-    const constructors = [
-      A.Router,
-      A.ShapeRef,
-      A.ConnRef,
-      A.ShapeConnectionPin,
-      A.Point,
-      A.Rectangle,
-    ];
-    const counts = () => constructors.map((c) => Object.keys(A.getCache(c)).length);
-    routeEdgePaths([edge('warm')], [obstacle]);
-    const before = counts();
-    for (let i = 0; i < 30; i++)
-      routeEdgePaths([edge('move', { sourceY: i * 7 })], [{ ...obstacle, x: 100 + i }]);
-    expect(counts()).toEqual(before);
+  it('reroutes a live connector when an unrelated card moves, then handles removal and reconnection', () => {
+    const router = new EdgePathRouter();
+    const wire = edge('wire', { sourceY: 150, targetY: 150 });
+    const source = { id: wire.source!, x: -120, y: 100, width: 120, height: 100 };
+    const target = { id: wire.target!, x: 300, y: 100, width: 120, height: 100 };
+    const ends = [source, target];
+    const distant = { ...obstacle, y: 260 };
+    try {
+      const direct = router.route([wire], [...ends, distant]);
+      assertSchematic([wire], direct, [...ends, distant]);
+      expect(direct.get(wire.id)?.points).toHaveLength(2);
+
+      const detour = router.route([wire], [...ends, obstacle]);
+      assertSchematic([wire], detour, [...ends, obstacle]);
+      expect(detour.get(wire.id)?.points.length).toBeGreaterThan(2);
+
+      const restored = router.route([wire], ends);
+      assertSchematic([wire], restored, ends);
+      expect(restored.get(wire.id)?.points).toEqual(direct.get(wire.id)?.points);
+
+      expect(router.route([], ends).size).toBe(0);
+      const reconnected = { ...wire, targetHandle: 'second-input', targetY: 175 };
+      assertSchematic([reconnected], router.route([reconnected], ends), ends);
+    } finally {
+      router.dispose();
+    }
   });
 });

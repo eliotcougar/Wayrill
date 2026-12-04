@@ -9,6 +9,7 @@ import {
 import { TRAFFIC_UNITS_KEY } from '../trafficUnits';
 import { TRAFFIC_SORTING_KEY } from '../trafficSorting';
 import { GRAPH_ACTIVITY_KEY } from '../graph/activity';
+import { UPDATE_DIRECT_KEY } from '../useUpdateDownloadPreference';
 
 const keys = [
   THEME_STORAGE_KEY,
@@ -16,6 +17,7 @@ const keys = [
   TRAFFIC_UNITS_KEY,
   TRAFFIC_SORTING_KEY,
   GRAPH_ACTIVITY_KEY,
+  UPDATE_DIRECT_KEY,
 ] as const;
 export type Preferences = Partial<Record<(typeof keys)[number], string | null>>;
 
@@ -35,6 +37,10 @@ export function validatePreferences(value: unknown): Preferences {
     }
     if (key === GRAPH_ACTIVITY_KEY) {
       if (!['true', 'false'].includes(text)) throw new Error('Invalid traffic glow preference.');
+      continue;
+    }
+    if (key === UPDATE_DIRECT_KEY) {
+      if (!['true', 'false'].includes(text)) throw new Error('Invalid update download preference.');
       continue;
     }
     let parsed: unknown;

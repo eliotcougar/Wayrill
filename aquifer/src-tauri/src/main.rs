@@ -1,5 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 mod app_data;
+#[path = "../../../src-tauri/src/installer_exit.rs"]
+mod installer_exit;
 mod nginx;
 #[path = "../../../src-tauri/src/pool_accounts.rs"]
 mod pool_accounts;
@@ -292,16 +294,32 @@ fn main() {
     }
     let state = Arc::new(remote::Operation::default());
     let closing = state.clone();
+    let exit_only = installer_exit::requested(&args);
+    let mut context = tauri::generate_context!();
+    if exit_only {
+        context.config_mut().app.windows.clear();
+    }
     tauri::Builder::default()
-        .plugin(tauri_plugin_single_instance::init(|app, _, _| {
-            if let Some(window) = app.get_webview_window("main") {
+        .manage(installer_exit::InstallerExit::default())
+        .plugin(tauri_plugin_single_instance::init(|app, args, _| {
+            if installer_exit::requested(&args) {
+                installer_exit::request(app);
+            } else if let Some(window) = app.get_webview_window("main") {
                 let _ = window.show();
                 let _ = window.unminimize();
                 let _ = window.set_focus();
             }
         }))
+        .setup(move |app| {
+            if exit_only {
+                app.handle().exit(0);
+            }
+            Ok(())
+        })
         .manage(state)
         .invoke_handler(tauri::generate_handler![
+            installer_exit::installer_exit_pending,
+            installer_exit::installer_exit_reply,
             ssh_sessions,
             pool_accounts_cache,
             ssh_discover,
@@ -320,7 +338,7 @@ fn main() {
             ssh_set_config,
             ssh_reset_setup
         ])
-        .build(tauri::generate_context!())
+        .build(context)
         .expect("Wayrill Aquifer initialization failed")
         .run(move |_, event| {
             if matches!(

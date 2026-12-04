@@ -1,7 +1,7 @@
 use std::ptr;
 use windows_sys::Win32::UI::{Shell::ShellExecuteW, WindowsAndMessaging::SW_SHOWNORMAL};
 
-const RELEASES: &str = "https://github.com/eliotcougar/Wayrill/releases";
+pub(crate) const RELEASES: &str = "https://github.com/eliotcougar/Wayrill/releases";
 
 #[tauri::command]
 pub fn open_release_page(tag: Option<String>) -> Result<(), String> {

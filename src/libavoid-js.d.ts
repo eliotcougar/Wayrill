@@ -1,1 +1,0 @@
-import '@wayrill/ui/libavoidTypes';

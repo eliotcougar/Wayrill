@@ -1,6 +1,6 @@
 [package]
 name = "wayrill"
-version = "0.39.12"
+version = "0.40.0"
 description = "Wayrill routing workspace"
 edition = "2021"
 rust-version = "1.99"
@@ -15,10 +15,14 @@ serde_json = "1"
 serde = { version = "1", features = ["derive"] }
 url = "2"
 windows = { version = "0.62.2", features = ["Win32_Foundation", "Win32_System_Com", "Win32_UI_Shell", "Win32_UI_Shell_Common"] }
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security_Cryptography", "Win32_Storage_FileSystem", "Win32_UI_Controls_Dialogs", "Win32_UI_WindowsAndMessaging", "Win32_UI_Shell", "Win32_System_Com"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security_Cryptography", "Win32_Storage_FileSystem", "Win32_UI_Controls_Dialogs", "Win32_UI_WindowsAndMessaging", "Win32_UI_Shell", "Win32_System_Com", "Win32_System_Threading", "Win32_System_SystemInformation", "Win32_NetworkManagement_Dns", "Win32_NetworkManagement_IpHelper", "Win32_NetworkManagement_Ndis", "Win32_Networking_WinSock"] }
 webview2-com = "0.39.1"
-tokio.workspace = true
+tokio = { workspace = true, features = ["fs", "io-util"] }
 reqwest.workspace = true
+semver = "1"
+sha2 = "0.11"
+tempfile = "3"
+hex = "0.4"
 wayrill-ipc = { path = "../service/ipc" }
 wayrill-protocol = { path = "../service/protocol" }
 tauri-plugin-single-instance = "2.5.2"

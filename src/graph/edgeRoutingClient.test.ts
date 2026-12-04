@@ -45,6 +45,14 @@ it('coalesces pending layouts, recovers from timeout and disposes scheduled work
   vi.runAllTimers();
   expect(workers[1].postMessage).toHaveBeenCalledOnce();
   expect(workers[1].terminate).toHaveBeenCalledOnce();
+  const reconnected = vi.fn();
+  client.request(geometry, reconnected);
+  vi.advanceTimersByTime(16);
+  expect(workers).toHaveLength(3);
+  const newId = workers[2].postMessage.mock.calls[0][0].id;
+  workers[2].onmessage?.({ data: { id: newId, paths: [] } });
+  expect(reconnected).toHaveBeenCalledOnce();
+  client.dispose();
 });
 
 it('continues routing during uninterrupted pointer movement rather than debouncing until release', () => {

@@ -1,4 +1,4 @@
-import { invoke, isTauri } from '@tauri-apps/api/core';
+import { Channel, invoke, isTauri } from '@tauri-apps/api/core';
 import { compare, valid } from 'semver';
 import { jsonArray, jsonRecord } from './graph/xrayJson';
 
@@ -7,6 +7,23 @@ const releasePages = 'https://github.com/eliotcougar/Wayrill/releases';
 
 type Release = { tag: string; version: string; comparison: number };
 export type ReleaseUpdates = { stable: Release | null; prerelease: Release | null };
+export type UpdateProgress =
+  | { phase: 'preparing' | 'verifying' | 'installing' }
+  | { phase: 'downloading'; received: number; total: number };
+
+export function installRelease(
+  tag: string,
+  direct: boolean,
+  onProgress: (progress: UpdateProgress) => void,
+): Promise<void> {
+  const progress = new Channel<UpdateProgress>();
+  progress.onmessage = onProgress;
+  return invoke('install_update', { tag, direct, progress });
+}
+
+export function cancelUpdateDownload(): Promise<void> {
+  return invoke('cancel_update_download');
+}
 
 export async function checkForUpdates(
   installed: string,

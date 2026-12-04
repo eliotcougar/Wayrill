@@ -174,7 +174,7 @@ async fn running_proxy_port() -> Result<u16, String> {
     })
 }
 
-fn proxy_port(applied: &Value, status: &Value) -> Option<u16> {
+pub(crate) fn proxy_port(applied: &Value, status: &Value) -> Option<u16> {
     if status["core"]["state"] != "running"
         || status["config"]["revision"].as_u64()? != applied["revision"].as_u64()?
     {

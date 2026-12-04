@@ -17,6 +17,7 @@ mod pool_open;
 #[allow(dead_code)]
 mod pool_transfer;
 mod release_page;
+mod release_update;
 mod routing_source;
 mod shutdown;
 mod tray;
@@ -227,22 +228,53 @@ fn service_events_start(app: tauri::AppHandle, worker: tauri::State<shutdown::Sh
         })
     });
 }
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WindowRestore {
+    Normal,
+    Maximized,
+    Minimized,
+    Tray,
+}
+
+impl WindowRestore {
+    fn from_args(args: &[String]) -> Option<Self> {
+        args.iter().skip(1).find_map(|arg| match arg.as_str() {
+            "--restore-window=normal" => Some(Self::Normal),
+            "--restore-window=maximized" => Some(Self::Maximized),
+            "--restore-window=minimized" => Some(Self::Minimized),
+            "--restore-window=tray" => Some(Self::Tray),
+            _ => None,
+        })
+    }
+}
+
 fn main() {
     let initial_args: Vec<String> = std::env::args().collect();
-    let exit_only = std::env::args().skip(1).any(|arg| arg == "--exit");
+    let exit_only = initial_args.iter().skip(1).any(|arg| arg == "--exit");
+    let restore = WindowRestore::from_args(&initial_args);
     let mut context = tauri::generate_context!();
     if exit_only {
         context.config_mut().app.windows.clear();
+    } else if let Some(window) = context.config_mut().app.windows.first_mut() {
+        match restore {
+            Some(WindowRestore::Tray | WindowRestore::Minimized) => {
+                window.visible = false;
+                window.focus = false;
+            }
+            Some(WindowRestore::Maximized) => window.maximized = true,
+            _ => {}
+        }
     }
     tauri::Builder::default()
         .manage(companion::Requests::default())
         .manage(editor_memory::EditorMemory::default())
         .plugin(tauri_plugin_single_instance::init(|app, args, _| {
             if args.iter().skip(1).any(|arg| arg == "--exit") {
-                if let Err(error) = shutdown::desktop_exit(app.clone()) {
+                let interactive = !args.iter().skip(1).any(|arg| arg == "--silent");
+                if let Err(error) = shutdown::request_exit(app.clone(), interactive) {
                     wayrill_diagnostics::log("shutdown", "error", &error);
                 }
-            } else {
+            } else if WindowRestore::from_args(&args).is_none() {
                 companion::receive(app, &args);
                 tray::show(app);
             }
@@ -273,20 +305,35 @@ fn main() {
                     "Wayrill {} · Xray {core_version}",
                     app.package_info().version
                 ))?;
-                if let (Ok(Some(monitor)), Ok(size)) =
-                    (window.current_monitor(), window.outer_size())
-                {
-                    let available = monitor.work_area().size;
-                    // The configured logical size can exceed a scaled laptop work area.
-                    if size.width > available.width || size.height > available.height {
-                        let _ = window.maximize();
+                if restore.is_none() {
+                    if let (Ok(Some(monitor)), Ok(size)) =
+                        (window.current_monitor(), window.outer_size())
+                    {
+                        let available = monitor.work_area().size;
+                        // The configured logical size can exceed a scaled laptop work area.
+                        if size.width > available.width || size.height > available.height {
+                            let _ = window.maximize();
+                        }
                     }
                 }
             }
-            if let Err(error) = tray::install(app.handle()) {
+            let tray = tray::install(app.handle());
+            if let Err(error) = &tray {
                 // Keep normal close/save available if the notification area
                 // cannot be initialized; never hide an inaccessible app.
                 wayrill_diagnostics::log("desktop", "error", &format!("Tray unavailable: {error}"));
+            }
+            if let Some(window) = app.get_webview_window("main") {
+                match restore {
+                    Some(WindowRestore::Minimized) => {
+                        window.minimize()?;
+                        window.show()?;
+                        editor_memory::refresh(&window);
+                    }
+                    Some(WindowRestore::Tray) if tray.is_ok() => editor_memory::refresh(&window),
+                    Some(WindowRestore::Tray) => tray::show(app.handle()),
+                    _ => {}
+                }
             }
             companion::receive(app.handle(), &initial_args);
             Ok(())
@@ -321,6 +368,8 @@ fn main() {
         .invoke_handler(tauri::generate_handler![
             aquifer::aquifer_open,
             release_page::open_release_page,
+            release_update::install_update,
+            release_update::cancel_update_download,
             pool_open::pool_open,
             pool_open::pool_send,
             companion::companion_status,
