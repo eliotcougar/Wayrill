@@ -91,9 +91,16 @@ by another app is checked before activation. Resolve a reported conflict before
 starting both clients; installing Wayrill does not authorize unloading their
 shared driver.
 
-The WinDivert panel has explicit capture and driver controls. Install/uninstall
-affects Wayrill's driver registration, not every application using WinDivert.
-If Windows security software blocks the driver, inspect its recorded reason.
+The WinDivert panel has explicit capture and driver controls. **Uninstall
+driver** removes Wayrill's Windows registration. **External WinDivert drivers**
+lists registrations from other apps that use the standard WinDivert service and
+driver filenames. Select **Uninstall…** beside a registration and approve the
+Windows administrator prompt to remove it.
+
+Close apps that use the external driver before removing it. Those apps can lose
+network filtering or connectivity and may register the driver again when they
+start. Wayrill removes the registration and leaves the driver file on disk.
+Windows may finish removing a loaded driver after a restart.
 
 ## Assign Windows proxy settings
 

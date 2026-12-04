@@ -45,6 +45,14 @@ export interface DriverState {
   state: string;
   owned: boolean;
   version: string;
+  external?: ExternalWinDivertDriver[];
+  externalError?: string;
+}
+export interface ExternalWinDivertDriver {
+  name: string;
+  image: string;
+  state: 'running' | 'stopped' | 'transitioning';
+  version: string;
 }
 export interface SystemCaptureSnapshot {
   rows: CaptureSettingsRow[];

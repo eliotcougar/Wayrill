@@ -1,5 +1,6 @@
 pub mod companion;
 mod config_guard;
+pub mod windivert;
 pub use config_guard::validate_udp_listener_environment;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};

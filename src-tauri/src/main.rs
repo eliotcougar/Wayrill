@@ -8,7 +8,9 @@ use std::sync::{
 mod aquifer;
 mod companion;
 mod diagnostics;
+mod driver_maintenance;
 mod editor_memory;
+mod elevated_process;
 mod export;
 #[path = "../../service/http_source_url.rs"]
 mod http_source_url;
@@ -370,6 +372,7 @@ fn main() {
             release_page::open_release_page,
             release_update::install_update,
             release_update::cancel_update_download,
+            driver_maintenance::uninstall_external_windivert,
             pool_open::pool_open,
             pool_open::pool_send,
             companion::companion_status,

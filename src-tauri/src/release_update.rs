@@ -11,11 +11,7 @@ use std::{
     fs::{self, OpenOptions},
     io::{self, Read},
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
-    os::windows::{
-        ffi::OsStrExt,
-        fs::OpenOptionsExt,
-        io::{AsRawHandle, FromRawHandle, OwnedHandle},
-    },
+    os::windows::{fs::OpenOptionsExt, io::OwnedHandle},
     path::Path,
     ptr,
     sync::{Arc, Mutex},
@@ -26,7 +22,6 @@ use tempfile::TempPath;
 use tokio::{io::AsyncWriteExt, sync::oneshot};
 use wayrill_ipc::windows::request;
 use windows_sys::Win32::{
-    Foundation::{ERROR_CANCELLED, HWND, WAIT_OBJECT_0},
     NetworkManagement::{
         Dns::{
             DnsFree, DnsFreeRecordList, DnsQueryEx, DNS_QUERY_BYPASS_CACHE,
@@ -41,17 +36,7 @@ use windows_sys::Win32::{
     },
     Networking::WinSock::{AF_INET, AF_INET6, SOCKADDR_INET},
     Storage::FileSystem::FILE_SHARE_READ,
-    System::{
-        SystemInformation::GetSystemDirectoryW,
-        Threading::{GetExitCodeProcess, WaitForSingleObject, INFINITE},
-    },
-    UI::{
-        Shell::{
-            ShellExecuteExW, SEE_MASK_FLAG_NO_UI, SEE_MASK_NOASYNC, SEE_MASK_NOCLOSEPROCESS,
-            SHELLEXECUTEINFOW,
-        },
-        WindowsAndMessaging::SW_SHOWNORMAL,
-    },
+    UI::WindowsAndMessaging::SW_SHOWNORMAL,
 };
 
 use crate::{release_page::RELEASES, routing_source::proxy_port};
@@ -174,7 +159,9 @@ pub async fn install_update(
             let result = window
                 .hwnd()
                 .map_err(|_| "Could not find the Wayrill window.".into())
-                .and_then(|hwnd| launch(hwnd.0, &path));
+                .and_then(|hwnd| {
+                    crate::elevated_process::launch(hwnd.0, &path, "--silent", SW_SHOWNORMAL)
+                });
             drop(verified);
             let _ = started.send(result.map(|process| (process, path)));
         })
@@ -555,55 +542,9 @@ fn resolve_on_uplink(host: &str, index: u32, query_type: u16) -> io::Result<Vec<
     Ok(addresses)
 }
 
-fn launch(hwnd: HWND, path: &Path) -> Result<OwnedHandle, String> {
-    let executable: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
-    let mut working_directory = [0u16; 260];
-    // The elevated installer starts in the trusted Windows system directory.
-    let length = unsafe {
-        GetSystemDirectoryW(
-            working_directory.as_mut_ptr(),
-            working_directory.len() as u32,
-        )
-    };
-    if length == 0 || length as usize >= working_directory.len() {
-        return Err("Could not locate the Windows system directory.".into());
-    }
-    let mut info = SHELLEXECUTEINFOW {
-        cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
-        fMask: SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI,
-        hwnd,
-        lpVerb: windows::core::w!("runas").as_ptr(),
-        lpFile: executable.as_ptr(),
-        lpParameters: windows::core::w!("--silent").as_ptr(),
-        lpDirectory: working_directory.as_ptr(),
-        nShow: SW_SHOWNORMAL,
-        ..Default::default()
-    };
-    // The shell reads the pointers during this call and transfers ownership of hProcess.
-    if unsafe { ShellExecuteExW(&mut info) } == 0 {
-        let error = io::Error::last_os_error();
-        return Err(if error.raw_os_error() == Some(ERROR_CANCELLED as i32) {
-            "Administrator approval was cancelled.".into()
-        } else {
-            format!("Could not start the Wayrill installer. {error}")
-        });
-    }
-    if info.hProcess.is_null() {
-        return Err("Windows did not return an installer process.".into());
-    }
-    Ok(unsafe { OwnedHandle::from_raw_handle(info.hProcess) })
-}
-
 fn wait_for_installer(process: OwnedHandle) -> Result<(), String> {
-    let process = process.as_raw_handle();
-    let mut code = 0;
-    // The caller owns the handle throughout the wait, and code is a writable DWORD.
-    if unsafe {
-        WaitForSingleObject(process, INFINITE) != WAIT_OBJECT_0
-            || GetExitCodeProcess(process, &mut code) == 0
-    } {
-        return Err("Could not check the result of the installer.".into());
-    }
+    let code = crate::elevated_process::wait_for_exit(process)
+        .map_err(|_| "Could not check the result of the installer.")?;
     if code != 0 {
         return Err(format!(
             "The installer stopped without completing (exit {code})."

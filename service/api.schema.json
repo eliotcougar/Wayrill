@@ -1231,7 +1231,9 @@
             },
             "params": {
               "type": "object",
-              "properties": {},
+              "properties": {
+                "checkWinDivert": { "type": "boolean" }
+              },
               "required": [],
               "additionalProperties": false
             }

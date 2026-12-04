@@ -1,4 +1,5 @@
 import { Fragment, useEffect, useRef, useState } from 'react';
+import { invoke } from '@tauri-apps/api/core';
 import { X, RefreshCw, Play, Square } from 'lucide-react';
 import { EditorTabs, EditorTabPanels, useEditorTabs } from './EditorTabs';
 import useModalDialog from './useModalDialog';
@@ -6,6 +7,7 @@ import WindowsCaptureSettings from './WindowsCaptureSettings';
 import AppProtectionSettings from './AppProtectionSettings';
 import WinHttpDiagnostics from './WinHttpDiagnostics';
 import WindowsProxyScope from './WindowsProxyScope';
+import Dialog from './Dialog';
 import {
   desktopServiceAvailable,
   errorText,
@@ -20,6 +22,7 @@ import {
   type CaptureChannel,
   type CaptureRequest,
   type CaptureSettingsRow,
+  type ExternalWinDivertDriver,
   type ProxyInput,
   type SystemCaptureSnapshot,
 } from '../systemCapture';
@@ -373,6 +376,7 @@ export default function SystemCaptureSettings({
     [httpScope, setHttpScope] = useState<CaptureChannel>('winhttpLegacy'),
     [captureInput, setCaptureInput] = useState('*'),
     [confirmDriver, setConfirmDriver] = useState(false);
+  const [externalDriver, setExternalDriver] = useState<ExternalWinDivertDriver | null>(null);
   const desktop = desktopServiceAvailable(),
     busy = pending !== null || childBusy,
     closeBlocked = pending === 'change' || childBusy;
@@ -412,7 +416,7 @@ export default function SystemCaptureSettings({
       if (mounted.current) setPending(null);
     }
   }
-  const run: Run = async (method, params = {}) => {
+  async function change(action: () => Promise<string>, checkWinDivert = false) {
     if (working.current || childBusy) return;
     working.current = true;
     setPending('change');
@@ -420,21 +424,17 @@ export default function SystemCaptureSettings({
     setNotice(null);
     let confirmed = false;
     try {
-      await serviceCall(method, params);
+      const text = await action();
       confirmed = true;
-      const value = await serviceCall<SystemCaptureSnapshot>('system.capture.get');
+      const value = await serviceCall<SystemCaptureSnapshot>(
+        'system.capture.get',
+        checkWinDivert ? { checkWinDivert: true } : {},
+      );
       if (mounted.current) {
         setSnapshot(value);
         setNotice({
           scope: noticeScope,
-          text:
-            method === 'system.capture.clear'
-              ? 'Settings cleared.'
-              : method === 'system.capture.restore'
-                ? 'Previous settings restored.'
-                : method === 'capture.stop'
-                  ? 'Capture stopped.'
-                  : 'Updated.',
+          text,
         });
       }
       await onRuntimeRefresh();
@@ -457,7 +457,33 @@ export default function SystemCaptureSettings({
       working.current = false;
       if (mounted.current) setPending(null);
     }
-  };
+  }
+  const run: Run = (method, params = {}) =>
+    change(async () => {
+      await serviceCall(method, params);
+      switch (method) {
+        case 'system.capture.clear':
+          return 'Settings cleared.';
+        case 'system.capture.restore':
+          return 'Previous settings restored.';
+        case 'capture.stop':
+          return 'Capture stopped.';
+        default:
+          return 'Updated.';
+      }
+    });
+  function uninstallExternal(driver: ExternalWinDivertDriver) {
+    setExternalDriver(null);
+    void change(async () => {
+      const pending = await invoke<boolean>('uninstall_external_windivert', {
+        name: driver.name,
+        expectedVersion: driver.version,
+      });
+      return pending
+        ? `${driver.name} removal is pending. Windows may need a restart to finish.`
+        : `${driver.name} registration uninstalled.`;
+    }, true);
+  }
   const inputs = captureProxyInputs(compiled, snapshot?.inputs ?? []);
   const row = (channel: CaptureChannel) => snapshot?.rows.find((r) => r.channel === channel);
   const form = (channel: CaptureChannel) => (
@@ -484,7 +510,9 @@ export default function SystemCaptureSettings({
       ref={dialog}
       className="rule-editor-window system-capture-window"
       aria-labelledby="system-capture-title"
-      onClose={onClose}
+      onClose={(event) => {
+        if (event.target === event.currentTarget) onClose();
+      }}
       onCancel={(e) => {
         if (closeBlocked) e.preventDefault();
       }}
@@ -714,10 +742,71 @@ export default function SystemCaptureSettings({
                   Other WinDivert applications are stopped
                 </label>
                 <p className="field-help">
-                  Uninstall removes this app’s driver registration, not the bundled files. Foreign
-                  registrations and active captures are preserved.
+                  Uninstall removes Wayrill’s driver registration. The bundled files stay on disk.
                 </p>
               </section>
+              {(snapshot?.driver.external || snapshot?.driver.externalError) && (
+                <section className="capture-driver" aria-label="External WinDivert drivers">
+                  <h3>External WinDivert drivers</h3>
+                  {snapshot.driver.externalError ? (
+                    <p className="notice notice--error">{snapshot.driver.externalError}</p>
+                  ) : snapshot.driver.external?.length ? (
+                    <div className="item-list">
+                      {snapshot.driver.external.map((driver) => (
+                        <div className="item-row" key={driver.name}>
+                          <div className="item-content">
+                            <strong>
+                              {driver.name} · {driver.state}
+                            </strong>
+                            <small title={driver.image}>{driver.image}</small>
+                          </div>
+                          <button
+                            className="secondary-button"
+                            aria-label={`Uninstall external driver ${driver.name}`}
+                            disabled={
+                              !desktop || busy || captureRunning || driver.state === 'transitioning'
+                            }
+                            onClick={() => setExternalDriver(driver)}
+                          >
+                            Uninstall…
+                          </button>
+                        </div>
+                      ))}
+                    </div>
+                  ) : (
+                    <p className="field-help">No external WinDivert drivers detected.</p>
+                  )}
+                </section>
+              )}
+              {externalDriver && (
+                <Dialog
+                  title={`Uninstall external driver ${externalDriver.name}?`}
+                  onClose={() => setExternalDriver(null)}
+                  footer={
+                    <>
+                      <button className="secondary-button" onClick={() => setExternalDriver(null)}>
+                        Cancel
+                      </button>
+                      <button
+                        className="secondary-button button--danger"
+                        onClick={() => uninstallExternal(externalDriver)}
+                      >
+                        Uninstall external driver
+                      </button>
+                    </>
+                  }
+                >
+                  <p className="field-help">{externalDriver.image}</p>
+                  <p>
+                    Other apps may rely on this driver. Removing its registration can interrupt
+                    their network filtering or connections. Close those apps before continuing.
+                  </p>
+                  <p>
+                    The driver file stays on disk, and another app may register it again. Windows
+                    may need a restart to finish removal. Administrator approval is required.
+                  </p>
+                </Dialog>
+              )}
             </>
           ) : (
             <WindowsCaptureSettings

@@ -1532,7 +1532,15 @@ impl Kernel {
                 Ok(self.snapshot())
             }
             "system.capture.get" => {
-                let _: Empty = params(input)?;
+                #[derive(Deserialize)]
+                #[serde(rename_all = "camelCase", deny_unknown_fields)]
+                struct CaptureStatus {
+                    #[serde(default)]
+                    check_win_divert: bool,
+                }
+                if params::<CaptureStatus>(input)?.check_win_divert {
+                    self.capture.refresh_availability(true);
+                }
                 let profile = self.profile.as_ref();
                 let config = profile.map(|p| &p.config).cloned().unwrap_or(json!({}));
                 let mut inputs = crate::system_settings::inputs(
@@ -1547,7 +1555,7 @@ impl Kernel {
                         .unwrap_or_else(|| tag.into()));
                 }
                 Ok(
-                    json!({"rows":self.proxy.capture_status()?,"inputs":inputs,"revision":self.revision(),"running":self.core.is_some(),"capture":self.capture.status(),"tun":self.tun.status(),"fakeDns":self.fake_dns_status(),"network":self.network.snapshot(),"captureInputs":profile.and_then(|p|p.capture.as_ref()).map(|p|p.inputs.iter().map(|i|&i.tag).collect::<Vec<_>>()).unwrap_or_default(),"driver":self.driver.status()?}),
+                    json!({"rows":self.proxy.capture_status()?,"inputs":inputs,"revision":self.revision(),"running":self.core.is_some(),"capture":self.capture.status(),"tun":self.tun.status(),"fakeDns":self.fake_dns_status(),"network":self.network.snapshot(),"captureInputs":profile.and_then(|p|p.capture.as_ref()).map(|p|p.inputs.iter().map(|i|&i.tag).collect::<Vec<_>>()).unwrap_or_default(),"driver":self.driver.maintenance_status()?}),
                 )
             }
             "system.capture.diagnose" => {

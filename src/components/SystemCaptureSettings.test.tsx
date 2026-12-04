@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
+import { invoke } from '@tauri-apps/api/core';
 import { beforeEach, afterEach, it, expect, vi } from 'vitest';
 import SystemCaptureSettings from './SystemCaptureSettings';
 import { serviceCall } from '../serviceClient';
@@ -8,6 +9,10 @@ import { factoryDefaults } from '../graph/defaults';
 import { localDirectExample } from '../serviceClient';
 import type { SystemCaptureSnapshot } from '../systemCapture';
 import type { RuntimeCompilation } from '../graph/runtime';
+vi.mock('@tauri-apps/api/core', async (original) => ({
+  ...(await original<typeof import('@tauri-apps/api/core')>()),
+  invoke: vi.fn(),
+}));
 vi.mock('../serviceClient', async () => ({
   ...(await vi.importActual('../serviceClient')),
   desktopServiceAvailable: () => true,
@@ -167,8 +172,21 @@ it('keeps user and machine environment scopes distinct', async () => {
     }),
   );
 });
-it('keeps foreign driver removal disabled even after the maintenance acknowledgement', async () => {
+it('requires separate confirmation for an external driver even when it blocks Wayrill capture', async () => {
   snapshot.driver.owned = false;
+  snapshot.capture.availability = { state: 'blocked', message: 'External registration' };
+  snapshot.driver.external = [
+    {
+      name: 'WinDivert1.4',
+      image: 'C:\\Example\\WinDivert64.sys',
+      state: 'running',
+      version: 'a'.repeat(64),
+    },
+  ];
+  vi.mocked(invoke).mockImplementation(async () => {
+    snapshot.driver.external = [];
+    return true;
+  });
   await render();
   await act(async () => button('WinDivert').click());
   const check = [...host.querySelectorAll('label')]
@@ -176,6 +194,20 @@ it('keeps foreign driver removal disabled even after the maintenance acknowledge
     .querySelector<HTMLInputElement>('input')!;
   await act(async () => check.click());
   expect(button('Uninstall driver').disabled).toBe(true);
+  await act(async () => button('Uninstall…').click());
+  expect(host.textContent).toContain('Other apps may rely on this driver.');
+  expect(invoke).not.toHaveBeenCalled();
+  await act(async () => button('Cancel').click());
+  expect(invoke).not.toHaveBeenCalled();
+  await act(async () => button('Uninstall…').click());
+  await act(async () => button('Uninstall external driver').click());
+  expect(invoke).toHaveBeenCalledExactlyOnceWith('uninstall_external_windivert', {
+    name: 'WinDivert1.4',
+    expectedVersion: 'a'.repeat(64),
+  });
+  expect(serviceCall).toHaveBeenCalledWith('system.capture.get', { checkWinDivert: true });
+  expect(host.textContent).toContain('Windows may need a restart to finish.');
+  expect(host.textContent).toContain('No external WinDivert drivers detected.');
 });
 it('distinguishes a confirmed change from a subsequent status refresh failure and never repeats it', async () => {
   await render();
