@@ -185,7 +185,7 @@ export function compileResolvedRuntimeGraph(source: GraphState): RuntimeCompilat
     try {
       if (input.data.kind === 'ics-tun')
         return sharedRuleVariants(row, sharedFilterSources(graph, node.id).host, warnings, node);
-      const captured = ['windivert-inbound', 'tun-inbound'].includes(input.data.kind);
+      const captured = input.data.kind === 'tun-inbound';
       const shared = !captured && captureFilters.has(node.id);
       if (shared && hasCaptureOnlyApplications(row))
         warnings.push(

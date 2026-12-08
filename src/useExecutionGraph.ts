@@ -11,7 +11,6 @@ export function sameExecutionGraph(a: GraphState, b: GraphState): boolean {
     a.mainOutboundId === b.mainOutboundId &&
     a.defaults === b.defaults &&
     a.xray === b.xray &&
-    a.captureOptions === b.captureOptions &&
     a.nodes.length === b.nodes.length &&
     a.nodes.every((node, i) => node.id === b.nodes[i].id && node.data === b.nodes[i].data) &&
     a.edges.length === b.edges.length &&

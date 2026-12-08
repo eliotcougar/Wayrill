@@ -107,7 +107,7 @@ const networkFactoryDefaults: Record<string, SettingValue> = {
 };
 const fields: GlobalField[] = [],
   bindings: DefaultBinding[] = [];
-const inputKinds: NodeKind[] = ['windivert-inbound', 'proxy-inbound', ...protocolInboundKinds],
+const inputKinds: NodeKind[] = ['proxy-inbound', ...protocolInboundKinds],
   outputs: NodeKind[] = [
     'vless-outbound',
     'socks-outbound',
@@ -157,12 +157,12 @@ for (const key of [
 ])
   bind('inputs', key, inputKinds);
 bind('inputs', 'udp', ['proxy-inbound']);
-bind('inputs', 'sniffQuic', ['windivert-inbound', 'proxy-inbound', ...protocolInboundKinds]);
+bind('inputs', 'sniffQuic', ['proxy-inbound', ...protocolInboundKinds]);
 bind('inputs', 'userLevel', inputKinds, 'inboundUserLevel', 'Input policy level');
 bind(
   'advanced',
   'streamSettings',
-  inputKinds.filter((kind) => kind !== 'tun-inbound' && kind !== 'windivert-inbound'),
+  inputKinds,
   'inboundStreamSettings',
   'Input stream settings (JSON)',
 );

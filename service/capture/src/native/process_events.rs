@@ -32,11 +32,6 @@ use windows_sys::{
 };
 
 const PROVIDER: GUID = GUID::from_u128(0x22fb2cd6_0e7b_422b_a0c7_2fad1fd0e716);
-#[derive(Clone, Copy)]
-pub enum Scope {
-    Capture,
-    Tun,
-}
 #[repr(C)]
 struct Properties {
     native: EVENT_TRACE_PROPERTIES,
@@ -50,7 +45,7 @@ impl Properties {
         };
         value.name[..name.len()].copy_from_slice(name);
         value.native.Wnode.BufferSize = std::mem::size_of::<Self>() as u32;
-        value.native.Wnode.ClientContext = 1; // raw QPC, same clock as WinDivert
+        value.native.Wnode.ClientContext = 1; // Raw query-performance-counter timestamps.
         value.native.Wnode.Flags = WNODE_FLAG_TRACED_GUID;
         value.native.BufferSize = 64;
         value.native.MinimumBuffers = 64;
@@ -65,7 +60,7 @@ impl Properties {
         value
     }
 }
-fn name(scope: Scope) -> Result<Vec<u16>> {
+fn name() -> Result<Vec<u16>> {
     let path = std::env::current_exe()?;
     let root = path
         .parent()
@@ -96,12 +91,8 @@ fn name(scope: Scope) -> Result<Vec<u16>> {
         .iter()
         .map(|b| format!("{b:02X}"))
         .collect::<String>();
-    let suffix = match scope {
-        Scope::Capture => "",
-        Scope::Tun => ".TUN",
-    };
     Ok(wide(&format!(
-        "v2rayN.ApplicationRouting.Processes.{installation}{suffix}"
+        "v2rayN.ApplicationRouting.Processes.{installation}.TUN"
     )))
 }
 struct Owner(OwnedHandle);
@@ -248,7 +239,6 @@ unsafe extern "system" fn event_callback(pointer: *mut EVENT_RECORD) {
         let info = process_event::decode(
             header.EventDescriptor.Id,
             header.EventDescriptor.Version,
-            header.TimeStamp,
             payload,
             // Keep the ETW callback bounded. Drive/package resolution can call
             // Windows repeatedly and must run on the snapshot reader instead.
@@ -288,13 +278,13 @@ pub struct ProcessEvents {
     reader: Option<JoinHandle<()>>,
 }
 impl ProcessEvents {
-    pub fn open(scope: Scope, changed: Arc<Notify>) -> Result<Self> {
-        let queue = Arc::new(EventQueue::new("process"));
+    pub fn open(changed: Arc<Notify>) -> Result<Self> {
+        let queue = Arc::new(EventQueue::default());
         let stopping = Arc::new(AtomicBool::new(false));
         let control = Arc::new(Mutex::new(Control {
             session: None,
             consumer: None,
-            name: name(scope)?,
+            name: name()?,
             losses: [0; 2],
             cleanup_error: None,
         }));
@@ -307,7 +297,7 @@ impl ProcessEvents {
         });
         let worker_control = control.clone();
         let reader = thread::Builder::new()
-            .name("capture-processes".into())
+            .name("tun-processes".into())
             .spawn(move || {
                 let mut owner = None;
                 let run = || -> Result<()> {
@@ -456,7 +446,7 @@ impl ProcessEvents {
         Ok(observer)
     }
     pub fn drain(&self, flush: bool) -> Result<EventBatch<ProcessInfo>> {
-        let mut batch = self.queue.drain_reconciling(|| {
+        let mut batch = self.queue.drain(|| {
             if !self.stopping.load(Ordering::Acquire)
                 && self
                     .reader
@@ -525,7 +515,7 @@ mod tests {
     fn cleanup_failure_is_not_erased_by_repeated_close() {
         let mut observer = ProcessEvents {
             started: 0,
-            queue: Arc::new(EventQueue::new("process")),
+            queue: Arc::new(EventQueue::default()),
             stopping: Arc::new(AtomicBool::new(false)),
             control: Arc::new(Mutex::new(Control {
                 session: None,
@@ -580,7 +570,7 @@ mod tests {
         reader.join().unwrap();
         let mut observer = ProcessEvents {
             started: 0,
-            queue: Arc::new(EventQueue::new("process")),
+            queue: Arc::new(EventQueue::default()),
             stopping: Arc::new(AtomicBool::new(false)),
             control,
             reader: Some(thread::spawn(|| {})),
@@ -597,7 +587,7 @@ mod tests {
         }
         let mut observer = ProcessEvents {
             started: 0,
-            queue: Arc::new(EventQueue::new("process")),
+            queue: Arc::new(EventQueue::default()),
             stopping: Arc::new(AtomicBool::new(false)),
             control: Arc::new(Mutex::new(Control {
                 session: None,

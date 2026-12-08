@@ -1,4 +1,13 @@
 # Installer-only maintenance. Remove only unchanged files recorded by the prior package.
+function Test-WayrillLegacyDriverRegistered {
+    try {
+        # A different application's registration can still point at Wayrill's old driver file.
+        return @(Get-CimInstance Win32_SystemDriver -Filter "Name LIKE 'WinDivert%' OR PathName LIKE '%WinDivert%.sys%'" -ErrorAction Stop).Count -gt 0
+    } catch {
+        return $true
+    }
+}
+
 function Read-WayrillPackageManifest([string]$Path) {
     $taskManifestFile=Get-Item -LiteralPath $Path -Force
     if ($taskManifestFile.PSIsContainer -or ($taskManifestFile.Attributes -band [IO.FileAttributes]::ReparsePoint) -or $taskManifestFile.Length -gt 2MB) { throw 'Unsafe package manifest.' }
@@ -30,15 +39,19 @@ function Remove-WayrillObsoletePackageFiles {
         if ($taskItem.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'Package cleanup found a reparse point.' }
     }
     $taskRemoved=0;$taskPreserved=0
+    $taskProtectDriver=$null
     foreach ($taskPair in $taskOld.GetEnumerator()) {
         $taskRelative=$taskPair.Key
-        # Resource data can be updated by the app; driver files may be shared.
-        if ($taskNew.ContainsKey($taskRelative) -or $taskRelative -ieq 'manifest.json' -or $taskRelative -match '(^|\\)WinDivert[^\\]*\.sys$' -or $taskRelative -match '^xray\\.*\.dat$') { continue }
+        if ($taskNew.ContainsKey($taskRelative) -or $taskRelative -ieq 'manifest.json' -or $taskRelative -match '^xray\\.*\.dat$') { continue }
         $taskPath=[IO.Path]::GetFullPath((Join-Path $taskRoot $taskRelative))
         if (-not $taskPath.StartsWith($taskRoot+'\',[StringComparison]::OrdinalIgnoreCase)) { throw 'Package cleanup escaped its directory.' }
         if (-not (Test-Path -LiteralPath $taskPath -PathType Leaf)) { continue }
         try {
             if ((Get-FileHash -LiteralPath $taskPath -Algorithm SHA256).Hash -ine $taskPair.Value.sha256) { $taskPreserved++;continue }
+            if ($taskRelative -match '(^|\\)WinDivert[^\\]*\.sys$') {
+                if ($null -eq $taskProtectDriver) { $taskProtectDriver=Test-WayrillLegacyDriverRegistered }
+                if ($taskProtectDriver) { $taskPreserved++;continue }
+            }
             Remove-Item -LiteralPath $taskPath -Force
             $taskRemoved++
         } catch {

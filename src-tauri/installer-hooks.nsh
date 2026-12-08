@@ -274,10 +274,6 @@ FunctionEnd
   ${EndIf}
   !insertmacro MUI_HEADER_TEXT "Restarting Wayrill service" "Starting the networking service and restoring the previous routing state."
   DetailPrint "Restarting Wayrill service"
-  SetOutPath "$INSTDIR\Service\windivert"
-  SetOverwrite off
-  File /oname=WinDivert64.sys "${WAYRILL_HOOK_DIR}\..\.tools\installer-service\windivert\WinDivert64.sys"
-  SetOverwrite on
   Delete "$PLUGINSDIR\Wayrill-Service.log"
   ${DisableX64FSRedirection}
   nsExec::Exec '"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$INSTDIR\Service\scripts\Installer-Service.ps1" -Action Install -PreviousManifest "$PLUGINSDIR\previous-manifest.json" -LogPath "$PLUGINSDIR\Wayrill-Service.log" -InstallerPid $WayrillInstallerPid'

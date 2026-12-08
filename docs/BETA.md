@@ -14,7 +14,7 @@ downloaded bytes, but do not provide an Authenticode publisher identity.
 ## What to expect
 
 The beta includes graph-based traffic and DNS routing, host TUN, ICS sharing,
-WinDivert, proxy listeners, reusable Stash outbounds/groups/chains, maintenance,
+proxy listeners, reusable Stash outbounds/groups/chains, maintenance,
 diagnostics and portable backups. Development validation includes Windows 10
 Hyper-V scenarios and real Windows 11 use. Physical adapter, network and VPN
 combinations need broader testing; there has been no independent security audit.

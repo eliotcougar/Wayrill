@@ -11,11 +11,9 @@ export interface WindowsCatalog {
     name: string;
     description: string;
     status: number;
-    captureExcluded?: boolean;
+
     addresses?: { address: string; prefixLength: number }[];
   }[];
-  excludedCaptureInterfaces?: string[];
-  captureInterfaces?: { id: string; name: string; monitored: boolean }[];
 }
 export function useWindowsCatalog(enabled = true) {
   const pool = document.documentElement.dataset.app === 'pool';

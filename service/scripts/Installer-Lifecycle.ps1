@@ -239,7 +239,7 @@ function Test-WayrillRetiredRuntime($Snapshot) {
         $Snapshot.tun.state -eq 'stopped' -and
         -not $Snapshot.tun.pid -and -not $Snapshot.tun.keeperPid -and
         -not $Snapshot.tun.sharedPid -and -not $Snapshot.tun.interfaceIndex -and
-        $Snapshot.capture.state -eq 'stopped' -and -not $Snapshot.fakeDns -and
+        (-not $Snapshot.capture -or ($Snapshot.capture.state -eq 'stopped' -and -not $Snapshot.capture.firewallRecoveryPending)) -and -not $Snapshot.fakeDns -and
         $Snapshot.tun.sharing.managed -eq $false -and
         $Snapshot.tun.sharing.recoveryPending -eq $false -and
         $Snapshot.systemProxy.managed -eq $false -and

@@ -1,7 +1,7 @@
 # Wayrill contributor instructions
 
 Windows routing application: React/TypeScript/React Flow, Tauri, a privileged
-Rust service, separate capture/attribution workers and custom pinned Xray cores.
+Rust service, a separate attribution worker and custom pinned Xray cores.
 
 ## Preserve the boundaries
 
@@ -37,7 +37,7 @@ for every patch, copied Go file, transform or upstream upgrade. Review/rebuild
 defaults with core changes. Never bypass binary/source integrity guards.
 Use existing upstream mechanisms before adding a core extension.
 
-Capture/attribution is a separate GPL leaf workspace, not linked into the MIT
+Attribution is a separate GPL leaf workspace, not linked into the MIT
 coordinator. Preserve its contained processes, optimization level 3, static CRT,
 source/provenance and notices. Never unload a shared WinDivert driver as cleanup.
 

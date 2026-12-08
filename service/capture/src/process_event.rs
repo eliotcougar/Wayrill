@@ -59,7 +59,6 @@ impl<'a> Reader<'a> {
 pub fn decode(
     id: u16,
     version: u8,
-    timestamp: i64,
     payload: &[u8],
     normalize: impl FnOnce(&str) -> Option<String>,
     family: impl FnOnce(&str) -> Option<String>,
@@ -90,8 +89,7 @@ pub fn decode(
                 exited: Some(reader.i64()?),
                 sequence,
                 parent_sequence: 0,
-                started_at: 0,
-                exited_at: Some(timestamp),
+                saw_start_event: false,
                 package: None,
             });
         }
@@ -121,8 +119,7 @@ pub fn decode(
             exited: None,
             sequence,
             parent_sequence,
-            started_at: timestamp,
-            exited_at: None,
+            saw_start_event: true,
             package,
         })
     };

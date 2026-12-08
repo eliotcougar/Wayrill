@@ -10,7 +10,6 @@ export type RuntimeStage =
   | 'startSharing'
   | 'updateRules'
   | 'renameAdapters'
-  | 'drainCapture'
   | 'saveCounters'
   | 'restoreSettings'
   | 'stopCore'
@@ -19,7 +18,6 @@ export type RuntimeStage =
   | 'startCore'
   | 'waitCore'
   | 'startTun'
-  | 'startCapture'
   | 'applySettings'
   | 'commit';
 export interface NativeActivity {
@@ -69,7 +67,6 @@ const stages: Record<RuntimeStage, string> = {
   startSharing: 'Configuring Internet sharing',
   updateRules: 'Updating routing rules',
   renameAdapters: 'Renaming TUN adapters',
-  drainCapture: 'Draining packet capture',
   saveCounters: 'Saving traffic counters',
   restoreSettings: 'Restoring Windows settings',
   stopCore: 'Stopping Xray',
@@ -78,7 +75,6 @@ const stages: Record<RuntimeStage, string> = {
   startCore: 'Starting Xray',
   waitCore: 'Waiting for Xray',
   startTun: 'Configuring TUN capture',
-  startCapture: 'Starting packet capture',
   applySettings: 'Applying Windows settings',
   commit: 'Finishing activation',
 };

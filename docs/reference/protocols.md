@@ -9,7 +9,7 @@ transport, security mode, peer and Windows runtime support.
 | Role | Available families |
 | --- | --- |
 | **Inbounds** | Proxy (SOCKS / HTTP / Mixed), Tunnel, VLESS, VMess, Trojan, Shadowsocks, WireGuard, Hysteria 2 and MASQUE. |
-| **Local capture** | Host TUN, ICS TUN and WinDivert. |
+| **Local capture** | Host TUN and ICS TUN. |
 | **Outbounds** | Direct, Block, Loopback, HTTP CONNECT, SOCKS, VLESS, VMess, Trojan, Shadowsocks, WireGuard, Hysteria 2, MASQUE and DNS. Policy groups and proxy chains are reusable outbound choices too. |
 
 Some similar names have different jobs:
@@ -62,7 +62,7 @@ An optional metrics HTTP listener has a narrower boundary: an unused loopback
 port from **1024 to 65535**. Tag-only metrics can use routing instead. The
 service manages log destinations and its own control endpoints.
 
-TUN and WinDivert need [Local capture setup](../guide/capture.md); a protocol
+TUN needs [Local capture setup](../guide/capture.md); a protocol
 listener's redirect option does not install system packet capture. WireGuard
 uses Xray's userspace implementation on Windows.
 

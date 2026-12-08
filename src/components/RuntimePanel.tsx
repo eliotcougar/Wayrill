@@ -58,8 +58,7 @@ function RuntimePanelView({
     canStop,
     canApply,
     captureAvailable,
-    captureOwnership,
-    ownershipUnavailable,
+
     activationAvailable,
     nativeAvailable,
     observationAvailable,
@@ -86,11 +85,7 @@ function RuntimePanelView({
       <Square size={14} /> Stop
     </button>
   );
-  const ownershipExplains = (message: string | null | undefined) =>
-    ownershipUnavailable &&
-    !!message &&
-    message.replace(/^WINDIVERT_CONFLICT:\s*/, '') === captureOwnership?.message;
-  const visibleCommandError = !!error && !ownershipExplains(error);
+  const visibleCommandError = !!error;
   const resourceFailure = coreResourceFailure(
     graph,
     error || snapshot?.core.lastError?.message || '',
@@ -169,23 +164,6 @@ function RuntimePanelView({
                       Update the networking service to run these local capture conditions.
                     </div>
                   )}
-                  {connected && ownershipUnavailable && captureOwnership && (
-                    <div className="notice notice--error" role="alert">
-                      <strong>
-                        {captureOwnership.state === 'blocked'
-                          ? 'WinDivert is in use'
-                          : 'WinDivert ownership could not be verified'}
-                      </strong>
-                      <br />
-                      {captureOwnership.message ||
-                        'Wayrill capture remains off. Refresh before trying again.'}
-                    </div>
-                  )}
-                  {connected && snapshot?.capture?.firewallRecoveryError && (
-                    <div className="notice notice--error" role="alert">
-                      {snapshot.capture.firewallRecoveryError}
-                    </div>
-                  )}
                   {connected &&
                     (snapshot?.appProtection?.phase === 'clearing' ||
                       snapshot?.appProtection?.blocked ||
@@ -198,20 +176,6 @@ function RuntimePanelView({
                         {snapshot.appProtection.error && (
                           <p role="alert">{snapshot.appProtection.error.message}</p>
                         )}
-                      </div>
-                    )}
-                  {connected &&
-                    snapshot?.capture?.lastError &&
-                    !ownershipExplains(snapshot.capture.lastError) &&
-                    snapshot.capture.lastError !== snapshot.core.lastError?.message && (
-                      <div className="notice notice--error" role="alert">
-                        <strong>
-                          {snapshot.capture.state === 'failed'
-                            ? 'Capture failure'
-                            : 'Previous capture failure'}
-                        </strong>
-                        <br />
-                        {snapshot.capture.lastError}
                       </div>
                     )}
                   {connected && !activationAvailable && (
@@ -322,8 +286,7 @@ function RuntimePanelView({
                   {!visibleCommandError &&
                     connected &&
                     snapshot?.core.lastError &&
-                    snapshot.core.lastError.message !== snapshot.config.recoveryError?.message &&
-                    !ownershipExplains(snapshot.core.lastError.message) && (
+                    snapshot.core.lastError.message !== snapshot.config.recoveryError?.message && (
                       <div className="notice notice--error" role="alert">
                         <strong>
                           {snapshot.core.state === 'failed'
@@ -374,11 +337,6 @@ function RuntimePanelView({
                       <span>Windows proxy</span>
                       <strong>{view.proxy.value}</strong>
                       {view.current && <small>{view.proxy.detail}</small>}
-                    </div>
-                    <div className="editor-panel editor-panel--outlined">
-                      <span>WinDivert capture</span>
-                      <strong>{view.capture.value}</strong>
-                      {view.current && <small>{view.capture.detail}</small>}
                     </div>
                     {snapshot?.tun &&
                       (snapshot.tun.state === 'running' ||

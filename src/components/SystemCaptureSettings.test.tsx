@@ -1,11 +1,9 @@
 // @vitest-environment jsdom
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
-import { invoke } from '@tauri-apps/api/core';
 import { beforeEach, afterEach, it, expect, vi } from 'vitest';
 import SystemCaptureSettings from './SystemCaptureSettings';
 import { serviceCall } from '../serviceClient';
-import { factoryDefaults } from '../graph/defaults';
 import { localDirectExample } from '../serviceClient';
 import type { SystemCaptureSnapshot } from '../systemCapture';
 import type { RuntimeCompilation } from '../graph/runtime';
@@ -31,7 +29,6 @@ const compiled: RuntimeCompilation = {
   },
   warnings: [],
 };
-const graph = { name: 'QA', nodes: [], edges: [], defaults: factoryDefaults() };
 const button = (text: string) =>
   [...host.querySelectorAll('button')].find(
     (b) => !b.closest('[hidden]') && b.textContent === text,
@@ -62,9 +59,6 @@ beforeEach(() => {
       { tag: 'local-http', label: 'Browser', port: 2081, http: true, socks: false },
       { tag: 'local-socks', label: 'Tools', port: 2080, http: true, socks: true },
     ],
-    captureInputs: ['capture-one'],
-    capture: { state: 'stopped', inputs: [], availability: { state: 'available', message: null } },
-    driver: { registered: true, state: 'running', owned: true, version: 'driver-v' },
     rows: [
       'wininet',
       'envUser',
@@ -103,9 +97,7 @@ const render = async (value: RuntimeCompilation | null = compiled) =>
   act(async () =>
     root.render(
       <SystemCaptureSettings
-        graph={graph}
         compiled={value}
-        onApply={vi.fn()}
         onClose={vi.fn()}
         onRuntimeRefresh={async () => {}}
       />,
@@ -171,43 +163,6 @@ it('keeps user and machine environment scopes distinct', async () => {
       https: true,
     }),
   );
-});
-it('requires separate confirmation for an external driver even when it blocks Wayrill capture', async () => {
-  snapshot.driver.owned = false;
-  snapshot.capture.availability = { state: 'blocked', message: 'External registration' };
-  snapshot.driver.external = [
-    {
-      name: 'WinDivert1.4',
-      image: 'C:\\Example\\WinDivert64.sys',
-      state: 'running',
-      version: 'a'.repeat(64),
-    },
-  ];
-  vi.mocked(invoke).mockImplementation(async () => {
-    snapshot.driver.external = [];
-    return true;
-  });
-  await render();
-  await act(async () => button('WinDivert').click());
-  const check = [...host.querySelectorAll('label')]
-    .find((l) => l.textContent?.includes('Other WinDivert'))!
-    .querySelector<HTMLInputElement>('input')!;
-  await act(async () => check.click());
-  expect(button('Uninstall driver').disabled).toBe(true);
-  await act(async () => button('Uninstall…').click());
-  expect(host.textContent).toContain('Other apps may rely on this driver.');
-  expect(invoke).not.toHaveBeenCalled();
-  await act(async () => button('Cancel').click());
-  expect(invoke).not.toHaveBeenCalled();
-  await act(async () => button('Uninstall…').click());
-  await act(async () => button('Uninstall external driver').click());
-  expect(invoke).toHaveBeenCalledExactlyOnceWith('uninstall_external_windivert', {
-    name: 'WinDivert1.4',
-    expectedVersion: 'a'.repeat(64),
-  });
-  expect(serviceCall).toHaveBeenCalledWith('system.capture.get', { checkWinDivert: true });
-  expect(host.textContent).toContain('Windows may need a restart to finish.');
-  expect(host.textContent).toContain('No external WinDivert drivers detected.');
 });
 it('distinguishes a confirmed change from a subsequent status refresh failure and never repeats it', async () => {
   await render();

@@ -42,7 +42,7 @@ it('rejects invalid selector paths and enhanced application conditions outside c
   const graph: GraphState = { name: 'None', nodes: [], edges: [] };
   expect(() =>
     compileCaptureRouting(graph, { routing: { rules: [{ _wayrillApplications: ['[]'] }] } }),
-  ).toThrow(/WinDivert/);
+  ).toThrow(/TUN/);
 });
 
 const unavailableIdentity = (kind: 'service' | 'package') => ({
@@ -55,11 +55,11 @@ const unavailableIdentity = (kind: 'service' | 'package') => ({
 function captureBridge(rules: Record<string, unknown>[]) {
   const graph: GraphState = {
     name: 'Capture bridge',
-    nodes: [makeNode('windivert-inbound', { x: 0, y: 0 }, 'capture')],
+    nodes: [makeNode('tun-inbound', { x: 0, y: 0 }, 'capture')],
     edges: [],
   };
   const config = {
-    inbounds: [{ tag: 'captured-traffic' }, { tag: 'ordinary' }],
+    inbounds: [{ tag: 'tun-inbound' }, { tag: 'ordinary' }],
     routing: { rules },
   };
   const plan = compileCaptureRouting(graph, config)!;
@@ -80,7 +80,7 @@ it.each(['service', 'package'] as const)(
     const direct = result.rules.filter((rule) => rule.outboundTag === 'direct');
     expect(direct).toHaveLength(1);
     expect(direct[0]).toMatchObject({
-      inboundTag: ['captured-traffic'],
+      inboundTag: ['tun-inbound'],
       user: [processMaskPattern([0], 1)],
       port: '443',
       domain: ['full:private.example'],

@@ -15,7 +15,6 @@ export function hasNodeEditor(data: RuleNodeData) {
       'policy-group',
       'proxy-chain',
       'observatory',
-      'windivert-inbound',
       'fakedns',
       'xray-inbound',
       'xray-outbound',

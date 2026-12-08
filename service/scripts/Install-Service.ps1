@@ -63,7 +63,6 @@ foreach ($taskEntry in $taskManifest.files) {
     New-Item -ItemType Directory -Path (Split-Path $taskDestination -Parent) -Force | Out-Null
     if (-not $taskInPlace -and $taskEntry.path -match '^xray\\[^\\/]+\.dat$' -and (Test-Path -LiteralPath $taskDestination) -and (Get-Item -LiteralPath $taskDestination).LastWriteTimeUtc -gt (Get-Item -LiteralPath $taskSource).LastWriteTimeUtc) { continue }
     if ((Test-Path -LiteralPath $taskDestination) -and (Get-FileHash -LiteralPath $taskDestination -Algorithm SHA256).Hash -eq $taskEntry.sha256) { continue }
-    if ($taskEntry.path -eq 'windivert\WinDivert64.sys' -and (Test-Path -LiteralPath $taskDestination) -and @(Get-CimInstance Win32_SystemDriver | Where-Object { $_.Name -like 'WinDivert*' -and $_.State -eq 'Running' }).Count) { throw 'A shared WinDivert driver is active; an in-place driver binary upgrade requires explicit maintenance.' }
     Copy-Item -LiteralPath $taskSource -Destination $taskDestination -Force
 }
 if ([IO.Path]::GetFullPath($taskBundle) -ne [IO.Path]::GetFullPath($taskTarget)) { Copy-Item -LiteralPath (Join-Path $taskBundle 'manifest.json') -Destination $taskTarget -Force }

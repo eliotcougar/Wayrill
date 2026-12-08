@@ -14,14 +14,6 @@ use windows::{
     },
 };
 
-#[cfg(feature = "windivert")]
-use windows::{
-    core::BSTR,
-    Win32::System::{
-        Ole::{SafeArrayGetDim, SafeArrayGetElement, SafeArrayGetLBound, SafeArrayGetUBound},
-        Variant::{VT_ARRAY, VT_BSTR, VT_EMPTY, VT_NULL},
-    },
-};
 pub(super) struct Apartment {
     initialized: bool,
     _thread: PhantomData<Rc<()>>,
@@ -95,39 +87,6 @@ impl Variant {
                     .cast()?);
             }
             Err(Error::invalid("Unexpected COM enumeration value."))
-        }
-    }
-    #[cfg(feature = "windivert")]
-    pub fn interface_names(&self) -> Result<String> {
-        // SAFETY: all union reads are guarded by the native VARTYPE. SAFEARRAY
-        // dimensions/bounds are checked and every copied BSTR is owned locally.
-        unsafe {
-            let value = &self.0.Anonymous.Anonymous;
-            if value.vt == VT_EMPTY || value.vt == VT_NULL {
-                return Ok(String::new());
-            }
-            if value.vt == VT_BSTR {
-                return Ok(value.Anonymous.bstrVal.to_string());
-            }
-            if value.vt.0 != VT_ARRAY.0 | VT_BSTR.0 {
-                return Err(Error::invalid("Unexpected firewall interface scope."));
-            }
-            let array = value.Anonymous.parray;
-            if array.is_null() || SafeArrayGetDim(array) != 1 {
-                return Err(Error::invalid("Invalid firewall interface array."));
-            }
-            let (low, high) = (SafeArrayGetLBound(array, 1)?, SafeArrayGetUBound(array, 1)?);
-            if i64::from(high) - i64::from(low) > 65536 {
-                return Err(Error::invalid("Firewall interface scope exceeds capacity."));
-            }
-            let mut names = Vec::new();
-            for index in low..=high {
-                let mut text = BSTR::default();
-                SafeArrayGetElement(array, &index, (&mut text as *mut BSTR).cast())?;
-                names.push(text.to_string());
-            }
-            names.sort_by(|a, b| crate::text::ordinal_compare(a, b));
-            Ok(names.join(","))
         }
     }
 }

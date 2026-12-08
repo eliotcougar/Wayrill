@@ -6,16 +6,13 @@ MPL-2.0 with the initializer, shared patch and private TUN additions described i
 [the inventory](../docs/development/xray-customizations.md). Complete corresponding
 source and Go module pins are packaged in xray/source.zip and tun-core/source.zip.
 
-WinDivert is the unmodified LGPL-3.0-or-later vendor distribution. Retain its
-LICENSE/header and upstream source reference: https://github.com/basil00/WinDivert.
-The runtime does not unload the shared driver as automatic cleanup. The signed
-Wintun DLL and its redistribution license come from the verified Wintun archive:
+The signed Wintun DLL and its redistribution license come from the verified Wintun archive:
 https://www.wintun.net/.
 
-Capture and attribution are separate GPL-3.0-only Rust executables derived from
+The attribution worker is a separate GPL-3.0-only Rust executable derived from
 the v2rayN application-routing work identified in service/capture/provenance.json.
-Their corresponding source, locked/vendored dependencies, notices and rebuild
-instructions are in capture-source.zip. Neither .NET nor TraceEvent ships.
+Its corresponding source, locked and vendored dependencies, notices and rebuild
+instructions are in attribution-source.zip.
 
 Original XTLS DATs are bundled. Optional Russian, Iranian and Chinese DATs are
 downloaded from the latest upstream release when selected during fresh/clean

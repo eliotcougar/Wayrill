@@ -2,7 +2,6 @@ import { icsNodeProblems } from './internetSharing';
 import { jsonArray, parseJson } from './xrayJson';
 import { enabledInboundGraph, isGraphInbound } from './inboundState';
 import { udpDnsPolicyWarnings } from './dnsTransport';
-import { parseCaptureOptions } from './capture';
 import { diagnoseXrayGraph } from './xrayCompiler';
 import { parseNativeProjection, parseXrayMetadata } from './xrayProjection';
 import {
@@ -104,7 +103,6 @@ export function toDocument(graph: GraphState): GraphDocument {
       sourceHandle: edge.sourceHandle,
       targetHandle: edge.targetHandle,
     })),
-    ...(graph.captureOptions ? { captureOptions: graph.captureOptions } : {}),
     ...(graph.xray ? { xray: graph.xray } : {}),
     ...(graph.viewport ? { viewport: { ...graph.viewport } } : {}),
     ...(graph.defaults
@@ -152,14 +150,25 @@ export function parseGraph(text: string): GraphState {
     );
   const defaults = parseDefaults(raw.defaults);
   const ids = new Set<string>();
-  const nodes: RuleNode[] = raw.nodes.map((item) => {
+  const skipped = new Set<string>();
+  const nodes: RuleNode[] = [];
+  for (const item of raw.nodes) {
     if (
       !isRecord(item) ||
       !validId(item.id) ||
       ids.has(item.id) ||
-      !isRecord(item.position) ||
       !isRecord(item.data) ||
-      !isNodeKind(item.data.kind) ||
+      !validText(item.data.kind, 128) ||
+      !item.data.kind
+    )
+      throw new Error('Invalid or duplicate node.');
+    ids.add(item.id);
+    if (!isNodeKind(item.data.kind)) {
+      skipped.add(item.id);
+      continue;
+    }
+    if (
+      !isRecord(item.position) ||
       !validText(item.data.label, 128) ||
       !validText(item.data.description, 4096)
     )
@@ -174,7 +183,6 @@ export function parseGraph(text: string): GraphState {
       Math.abs(y) > 100000
     )
       throw new Error('Invalid node position.');
-    ids.add(item.id);
     if (
       item.data.enabled !== undefined &&
       (typeof item.data.enabled !== 'boolean' || !isGraphInbound(item.data.kind))
@@ -193,7 +201,7 @@ export function parseGraph(text: string): GraphState {
         ))
     )
       throw new Error('Invalid Stash link.');
-    return {
+    nodes.push({
       id: item.id,
       type: 'rule',
       position: { x, y },
@@ -211,8 +219,8 @@ export function parseGraph(text: string): GraphState {
         label: item.data.label,
         description: item.data.description,
       },
-    };
-  });
+    });
+  }
   if (nodes.filter((n) => n.data.kind === 'ics-tun').length > 1)
     throw new Error('Keep only one ICS TUN node, including disabled nodes.');
   const graph: GraphState = {
@@ -239,10 +247,12 @@ export function parseGraph(text: string): GraphState {
       !validId(item.id) ||
       edgeIds.has(item.id) ||
       !validId(item.source) ||
-      !validId(item.target) ||
-      typeof item.sourceHandle !== 'string' ||
-      typeof item.targetHandle !== 'string'
+      !validId(item.target)
     )
+      throw new Error('Invalid or duplicate connection.');
+    edgeIds.add(item.id);
+    if (skipped.has(item.source) || skipped.has(item.target)) continue;
+    if (typeof item.sourceHandle !== 'string' || typeof item.targetHandle !== 'string')
       throw new Error('Invalid or duplicate connection.');
     const edge: RuleEdge = {
       id: item.id,
@@ -253,7 +263,6 @@ export function parseGraph(text: string): GraphState {
     };
     const problem = connectionProblem(graph, edge);
     if (problem) throw new Error(problem);
-    edgeIds.add(item.id);
     graph.edges.push(edge);
   }
   if (raw.viewport !== undefined) {
@@ -274,8 +283,6 @@ export function parseGraph(text: string): GraphState {
       throw new Error('Invalid canvas view.');
     graph.viewport = { x, y, zoom };
   }
-  if (raw.captureOptions !== undefined)
-    graph.captureOptions = parseCaptureOptions(raw.captureOptions);
   return resolveGraph(graph);
 }
 

@@ -11,6 +11,8 @@ foreach($state in @('running','starting','stopping')){$s=Retired;$s.core.state=$
 foreach($field in @('pid','keeperPid','sharedPid','interfaceIndex')){$s=Retired;$s.tun[$field]=12;Assert (-not (Test-WayrillRetiredRuntime $s)) "Must refuse retained $field"}
 $s=Retired;$s.core.pid=11;Assert (-not (Test-WayrillRetiredRuntime $s)) 'Live core must block upgrade'
 $s=Retired;$s.capture.state='running';Assert (-not (Test-WayrillRetiredRuntime $s)) 'Live WinDivert must block upgrade'
+$s=Retired;$s.capture.firewallRecoveryPending=$true;Assert (-not (Test-WayrillRetiredRuntime $s)) 'Pending legacy firewall recovery must block upgrade'
+$s=Retired;$s.Remove('capture');Assert (Test-WayrillRetiredRuntime $s) 'Service without legacy capture can prove retirement'
 $s=Retired;$s.tun.state='running';Assert (-not (Test-WayrillRetiredRuntime $s)) 'Live TUN must block upgrade'
 $s=Retired;$s.fakeDns=@{state='ready'};Assert (-not (Test-WayrillRetiredRuntime $s)) 'Retained FakeDNS must block upgrade'
 foreach($field in @('managed','recoveryPending')){$s=Retired;$s.tun.sharing[$field]=$true;Assert (-not (Test-WayrillRetiredRuntime $s)) "Must refuse sharing $field"}

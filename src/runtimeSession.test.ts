@@ -15,13 +15,7 @@ const snapshot = (revision = 1, state = 'stopped', instanceId = 'service-a'): Se
   uptimeSeconds: 1,
   config: { present: true, revision, sha256: 'fictional' },
   core: { state, generation: 1, pid: null, version: 'test', lastError: null },
-  winDivert: {
-    available: true,
-    mode: 'sniffOnly',
-    state: 'stopped',
-    packets: 0,
-    bytes: 0,
-  },
+
   systemProxy: { managed: false, conflict: false, recoveryPending: false },
 });
 const deferred = <T>() => {
@@ -101,7 +95,6 @@ describe('runtime synchronization', () => {
         payload: {
           ...snapshot(1, 'running'),
           uptimeSeconds: sequence,
-          winDivert: { ...snapshot().winDivert, packets: sequence },
         },
       });
     send(2);

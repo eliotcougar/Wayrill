@@ -36,22 +36,16 @@ export default function createGraphRuntimeActions(
       (snapshot.recovery?.desiredState === 'running' ||
         snapshot.recovery?.state === 'waiting' ||
         snapshot.core.state !== 'stopped' ||
-        snapshot.capture?.state === 'running' ||
-        snapshot.capture?.firewallManaged ||
         snapshot.systemProxy.managed ||
         snapshot.systemCapture?.managed ||
         snapshot.systemProxy.recoveryPending ||
         snapshot.tun?.sharing?.managed ||
         snapshot.tun?.sharing?.recoveryPending));
-  const winCapture = compiled?.capture?.inputs.some((i) => i.source !== 'tun');
-  const tunApplications = compiled?.capture?.inputs.some((i) => i.source === 'tun');
+
+  const tunApplications = !!compiled?.capture?.inputs.length;
   const captureAvailable =
-    (!winCapture || runtime.capabilities.includes('windivert.ruleProcesses')) &&
     (!tunApplications || runtime.capabilities.includes('windows.tun.applications')) &&
     (!compiled?.capture?.tunSharing || runtime.capabilities.includes('windows.ics.graph'));
-  const captureOwnership = snapshot?.capture?.availability;
-  const ownershipUnavailable = !!captureOwnership && captureOwnership.state !== 'available';
-  const captureBlocked = !!winCapture && ownershipUnavailable;
   const view = runtimePresentation(runtime, compiled, poolDocumentMatches, syncingPool);
   const mode = view.appliedMatch
     ? snapshot?.core.state === 'stopped'
@@ -134,11 +128,9 @@ export default function createGraphRuntimeActions(
     validateReason ||
     (!activationAvailable
       ? 'Update the service to enable this action.'
-      : captureBlocked
-        ? captureOwnership?.message || 'Capture ownership must be verified.'
-        : !adapterAvailable
-          ? 'The service cannot run this adapter input.'
-          : '');
+      : !adapterAvailable
+        ? 'The service cannot run this adapter input.'
+        : '');
   const setupOutbounds = graph.nodes.filter(
     (node) =>
       node.data.kind === 'vless-outbound' &&
@@ -229,9 +221,7 @@ export default function createGraphRuntimeActions(
     activate,
     stop,
     captureAvailable,
-    captureOwnership,
-    ownershipUnavailable,
-    captureBlocked,
+
     activationAvailable,
     nativeAvailable,
     observationAvailable,

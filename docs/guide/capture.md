@@ -2,11 +2,15 @@
 
 Choose an entry point that matches the apps you want to route. A configured proxy
 is sufficient for apps that use it. TUN captures host traffic without per-app
-proxy setup. WinDivert is an alternative packet-capture mechanism. ICS TUN routes
+proxy setup. ICS TUN routes
 a shared connection; it has a [separate setup guide](sharing.md).
 
 Begin with one mechanism and verify it before combining sources. Multiple active
 sources need deliberate paths, especially when other VPNs are installed.
+
+Wayrill skips unsupported nodes and their connections when opening a graph. If
+an old graph relied on a retired capture node, add a TUN adapter and connect
+its Data and DNS outputs before starting routing.
 
 ## Use a local proxy
 
@@ -77,30 +81,6 @@ intended guest paths, for example Direct for guest data, instead of relying on
 the host application's process rules to distinguish translated sessions. This
 requires sessions the Windows NAT integration can identify; it does not add
 per-client identification to ICS sharing.
-
-## Use WinDivert
-
-Load **WinDivert → Direct**, or add WinDivert from Local capture and connect Data
-and DNS. Open **Settings → System traffic capture… → WinDivert** to select the
-monitored adapters. Use Refresh adapters, Select active adapters or Clear
-selection as needed, then apply the graph's capture settings.
-
-Wayrill's TUN and ICS TUN adapters cannot be monitored by WinDivert. Capturing them
-would risk recapturing traffic already handled by Wayrill. Existing capture use
-by another app is checked before activation. Resolve a reported conflict before
-starting both clients; installing Wayrill does not authorize unloading their
-shared driver.
-
-The WinDivert panel has explicit capture and driver controls. **Uninstall
-driver** removes Wayrill's Windows registration. **External WinDivert drivers**
-lists registrations from other apps that use the standard WinDivert service and
-driver filenames. Select **Uninstall…** beside a registration and approve the
-Windows administrator prompt to remove it.
-
-Close apps that use the external driver before removing it. Those apps can lose
-network filtering or connectivity and may register the driver again when they
-start. Wayrill removes the registration and leaves the driver file on disk.
-Windows may finish removing a loaded driver after a restart.
 
 ## Assign Windows proxy settings
 

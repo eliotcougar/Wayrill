@@ -42,17 +42,11 @@ try {
             if ($LASTEXITCODE) { throw "$taskComponent formatting failed." }
             $taskCheckArgs = @('--manifest-path', $taskManifest, '--locked')
             if ($taskComponent -eq 'service') { $taskCheckArgs += '--workspace' }
-            $taskVariants = @('default')
-            if ($taskComponent -eq 'capture') { $taskVariants += 'attribution-only' }
-            foreach ($taskVariant in $taskVariants) {
-                $taskFeatureArgs = @()
-                if ($taskVariant -eq 'attribution-only') { $taskFeatureArgs += '--no-default-features' }
-                & cargo clippy @taskCheckArgs @taskFeatureArgs --all-targets -- -D warnings
-                if ($LASTEXITCODE) { throw "$taskComponent ($taskVariant) lint failed." }
-                if (-not $SkipTests) {
-                    & cargo test @taskCheckArgs @taskFeatureArgs
-                    if ($LASTEXITCODE) { throw "$taskComponent ($taskVariant) tests failed." }
-                }
+            & cargo clippy @taskCheckArgs --all-targets -- -D warnings
+            if ($LASTEXITCODE) { throw "$taskComponent lint failed." }
+            if (-not $SkipTests) {
+                & cargo test @taskCheckArgs
+                if ($LASTEXITCODE) { throw "$taskComponent tests failed." }
             }
         } finally {
             $env:TAURI_CONFIG = $taskPreviousTauri

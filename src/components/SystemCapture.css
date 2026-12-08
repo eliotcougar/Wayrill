@@ -51,18 +51,6 @@
   max-width: 300px;
   margin-bottom: 14px;
 }
-.capture-driver {
-  margin-top: 22px;
-  padding-top: 12px;
-  border-top: 1px solid var(--border);
-}
-.capture-driver h3 {
-  font-size: 13px;
-  margin: 0;
-}
-.capture-driver p {
-  font-size: 12px;
-}
 .system-capture-feedback {
   padding: 0 24px;
   font-size: 12px;

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 use crate::{
-    policy::{Identity, SharedPolicy, Target},
+    policy::{Identity, SharedPolicy},
     text, Error, Result,
 };
 use serde::Serialize;
@@ -23,8 +23,7 @@ pub struct ProcessInfo {
     pub exited: Option<i64>,
     pub sequence: u64,
     pub parent_sequence: u64,
-    pub started_at: i64,
-    pub exited_at: Option<i64>,
+    pub saw_start_event: bool,
     pub package: Option<String>,
 }
 impl ProcessInfo {
@@ -98,10 +97,8 @@ impl ApplicationProof {
 pub struct Decision {
     pub kind: Kind,
     pub process: Option<ProcessKey>,
-    pub rule: Option<Arc<Target>>,
-    pub endpoint: u64,
+    pub mask: Option<Arc<str>>,
     pub service_pending: bool,
-    pub accepted: bool,
     pub application_proof: Option<Arc<ApplicationProof>>,
 }
 impl Decision {
@@ -109,42 +106,18 @@ impl Decision {
         Self {
             kind,
             process: None,
-            rule: None,
-            endpoint: 0,
+            mask: None,
             service_pending: false,
-            accepted: false,
             application_proof: None,
         }
-    }
-    pub fn for_flow(&self, flow: crate::packet::Flow) -> Self {
-        if self.kind != Kind::Selected {
-            return self.clone();
-        }
-        let Some(rule) = self.rule.as_ref() else {
-            return self.clone();
-        };
-        let mut result = self.clone();
-        result.rule = rule.for_flow(flow);
-        if result.rule.is_none() {
-            result.kind = Kind::Unselected;
-            result.service_pending = false;
-            result.accepted = false;
-        }
-        result
     }
 }
 impl PartialEq for Decision {
     fn eq(&self, other: &Self) -> bool {
         self.kind == other.kind
             && self.process == other.process
-            && self.endpoint == other.endpoint
             && self.service_pending == other.service_pending
-            && self.accepted == other.accepted
-            && match (&self.rule, &other.rule) {
-                (None, None) => true,
-                (Some(a), Some(b)) => Arc::ptr_eq(a, b),
-                _ => false,
-            }
+            && self.mask == other.mask
     }
 }
 impl Eq for Decision {}
@@ -243,7 +216,7 @@ impl ProcessTree {
                 let previous = &node.info;
                 // Keep the parent recorded by the kernel start event when a
                 // later inventory sample or exit reports the same generation.
-                if info.started_at == 0 && (previous.started_at != 0 || info.name.is_empty()) {
+                if !info.saw_start_event && (previous.saw_start_event || info.name.is_empty()) {
                     info.parent_pid = previous.parent_pid;
                     info.parent_sequence = previous.parent_sequence;
                 }
@@ -260,13 +233,7 @@ impl ProcessTree {
                 if info.sequence == 0 {
                     info.sequence = previous.sequence;
                 }
-                if info.started_at == 0 {
-                    info.started_at = previous.started_at;
-                }
-                info.exited_at = match (previous.exited_at, info.exited_at) {
-                    (Some(a), Some(b)) => Some(a.min(b)),
-                    (a, b) => a.or(b),
-                };
+                info.saw_start_event |= previous.saw_start_event;
                 node.info = info;
             } else {
                 self.nodes.insert(
@@ -396,7 +363,6 @@ impl ProcessTree {
             if observed_since != 0 && info.key.started >= observed_since {
                 // Current ownership comes from an exact native process generation.
                 // A lost ETW start must not poison that identity permanently;
-                // historical socket lookups separately require its QPC lifetime.
                 // Missing ancestors still prevent a safe child-process decision.
                 incomplete |= node.parent.is_none() && info.parent_pid > 4;
             }
@@ -418,7 +384,7 @@ impl ProcessTree {
             return Ok(Decision::new(Kind::Unresolved));
         }
         let mut witnesses = Vec::new();
-        let rule = self
+        let mask = self
             .rules
             .as_ref()
             .map(|r| {
@@ -426,17 +392,16 @@ impl ProcessTree {
                     .iter()
                     .map(|info| info.identity())
                     .collect::<Vec<_>>();
-                r.select_with_witnesses(&identities, service, &mut witnesses)
+                r.classify(&identities, service, &mut witnesses)
             })
-            .transpose()?
-            .flatten();
-        let mut decision = Decision::new(if rule.is_some() {
+            .transpose()?;
+        let mut decision = Decision::new(if mask.is_some() {
             Kind::Selected
         } else {
             Kind::Unselected
         });
         decision.process = Some(key);
-        decision.rule = rule;
+        decision.mask = mask;
         decision.application_proof = ApplicationProof::new(&lineage, witnesses);
         Ok(decision)
     }

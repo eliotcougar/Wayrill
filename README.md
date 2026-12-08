@@ -115,7 +115,7 @@ full browser restart. [Timezone setup and supported behavior](docs/guide/browser
 
 Traffic filters contain ordered rules: the first match wins, followed by an
 explicit **Unmatched traffic** route. Match domains, IP ranges, GeoSite/GeoIP
-groups, ports and protocols. Host TUN and WinDivert also support executable names,
+groups, ports and protocols. Host TUN also supports executable names,
 paths and folders, child processes, Windows services and packaged apps.
 Chain filters when it makes a large ruleset easier to organize.
 
@@ -150,7 +150,6 @@ from deletion during updates.
 | **Proxy inbound** | Apps or clients configured to use SOCKS, HTTP or Mixed mode. |
 | **TUN** | Capturing host traffic, including apps that ignore system proxy settings. Wayrill manages its adapter and routes. |
 | **ICS TUN** | Routing a Windows Internet Connection Sharing connection separately from host traffic. |
-| **WinDivert** | Packet capture on selected network adapters as an alternative to TUN. |
 
 The **System traffic capture** window also manages Windows proxy settings, proxy
 environment variables, WinHTTP and AppContainer loopback permissions. The
@@ -228,7 +227,7 @@ Report security issues through the [private reporting process](SECURITY.md).
 
 ## License and acknowledgements
 
-The application and coordinator are MIT-licensed. The separate capture/attribution
+The application and coordinator are MIT-licensed. The separate attribution
 worker is GPL-3.0-only; Xray-derived code is MPL-2.0. See [LICENSE](LICENSE), the
 [worker license](service/capture/LICENSE) and [third-party notices](THIRD_PARTY_NOTICES.md)
 for the full component breakdown.

@@ -6,4 +6,4 @@ Wayrill Aquifer and the shared frontend packages are MIT licensed. Dependencies 
 - WinSCP is an external prerequisite, supplied and installed by the user. Aquifer uses that installation's `WinSCP.exe` and `WinSCP.com`; no WinSCP binaries or source archives are bundled.
 - React, React DOM and React Flow: MIT; Lucide: ISC. Tauri and Rust dependencies retain the licenses in their pinned npm/Cargo distributions. The root package-lock.json and aquifer/src-tauri/Cargo.lock identify their resolved versions.
 
-Aquifer does not bundle Xray, WinDivert, the Windows networking service or a VPN adapter driver. The main Wayrill bundle documents those separate components in its root notices. Shared-source extraction does not change these boundaries.
+Aquifer does not bundle Xray, the Windows networking service or a VPN adapter driver. The main Wayrill bundle documents those separate components in its root notices. Shared-source extraction does not change these boundaries.

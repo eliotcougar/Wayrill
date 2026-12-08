@@ -1,9 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 use std::sync::Arc;
 use wayrill_capture::{
-    address::Address,
-    packet::Flow,
-    policy::{Endpoint, Identity, Input, InterfaceOptions, Plan, Selector, SharedPolicy},
+    policy::{Identity, Selector, SharedPolicy},
     process::{Kind, Presence, ProcessInfo, ProcessKey, ProcessTree},
     text,
 };
@@ -17,48 +15,11 @@ fn selector(kind: &str, value: &str, mode: &str, children: bool) -> Selector {
         enabled: true,
     }
 }
-fn input(tag: &str, ports: &str, selectors: Vec<Selector>) -> Input {
-    Input {
-        tag: tag.into(),
-        ports: ports.into(),
-        selectors,
-        networks: vec!["tcp".into(), "udp".into()],
-        endpoint: Endpoint {
-            port: 22080,
-            username: "private".into(),
-            password: "secret".into(),
-        },
-        predicates: vec![],
-        masks: vec!["0".into()],
-    }
-}
-fn policy(inputs: Vec<Input>) -> Arc<SharedPolicy> {
-    Arc::new(
-        SharedPolicy::new(Plan {
-            inputs,
-            interfaces: InterfaceOptions::default(),
-            bypass_local_traffic: true,
-        })
-        .unwrap(),
-    )
+fn policy(selectors: Vec<Selector>) -> Arc<SharedPolicy> {
+    Arc::new(SharedPolicy::new(&[selectors], &["0".into(), "1".into()]).unwrap())
 }
 fn client() -> Identity {
     Identity::new("client.exe", Some("C:\\apps\\client.exe"), Some(""))
-}
-fn tcp() -> Flow {
-    Flow {
-        protocol: 6,
-        local: Address {
-            ip: "127.0.0.1".parse().unwrap(),
-            scope: 0,
-        },
-        remote: Address {
-            ip: "203.0.113.7".parse().unwrap(),
-            scope: 0,
-        },
-        local_port: 50000,
-        remote_port: 443,
-    }
 }
 fn process(pid: u32, started: i64, parent: u32, name: &str) -> ProcessInfo {
     ProcessInfo {
@@ -69,8 +30,7 @@ fn process(pid: u32, started: i64, parent: u32, name: &str) -> ProcessInfo {
         exited: None,
         sequence: 0,
         parent_sequence: 0,
-        started_at: 10,
-        exited_at: None,
+        saw_start_event: true,
         package: Some("".into()),
     }
 }
@@ -108,11 +68,7 @@ impl TestSnapshot for ProcessTree {
 
 #[test]
 fn loss_reconciliation_keeps_proven_ancestry_and_blocks_gap_generations() {
-    let rules = policy(vec![input(
-        "selected",
-        "",
-        vec![selector("process", "parent", "name", true)],
-    )]);
+    let rules = policy(vec![selector("process", "parent", "name", true)]);
     let mut tree = ProcessTree::new(Some(rules), []);
     let mut parent = process(100, 1000, 0, "parent.exe");
     parent.exited = Some(1400);
@@ -126,7 +82,7 @@ fn loss_reconciliation_keeps_proven_ancestry_and_blocks_gap_generations() {
     // Complete polling after loss must not invent a missing start/ancestry
     // event or reset the observation epoch, even for a directly matching name.
     let mut gap = process(102, 1600, 100, "parent.exe");
-    gap.started_at = 0;
+    gap.saw_start_event = false;
     tree.update([child.clone(), gap.clone()], 1700).unwrap();
     assert_eq!(
         tree.decide(child.key, 900, None).unwrap().kind,
@@ -155,46 +111,12 @@ fn process_history_budget_accounts_for_string_capacity() {
         .contains("capacity"));
 }
 #[test]
-fn process_decisions_do_not_attribute_historical_packets_to_poll_only_reused_pid() {
-    use wayrill_capture::process_decisions::ProcessDecisions;
-    let mut tree = ProcessTree::new(Some(policy(vec![input("all", "", vec![])])), []);
-    let mut old = process(100, 1000, 0, "old.exe");
-    old.started_at = 50;
-    old.exited = Some(2100);
-    old.exited_at = Some(150);
-    let mut new = process(100, 2200, 0, "new.exe");
-    new.started_at = 0;
-    tree.update([old, new.clone()], 2300).unwrap();
-    let mut decisions = ProcessDecisions::new(&tree, 2000, None);
-    assert_eq!(decisions.at(100, 100, None).unwrap().kind, Kind::Unresolved);
-    assert!(decisions.owner_at(100, 100).is_none());
-    new.started_at = 200;
-    tree.update([new], 2300).unwrap();
-    let mut decisions = ProcessDecisions::new(&tree, 2000, None);
-    assert_eq!(decisions.owner_at(100, 100).unwrap().key.started, 1000);
-    assert!(decisions.owner_at(100, 175).is_none());
-    assert_eq!(decisions.owner_at(100, 250).unwrap().key.started, 2200);
-    assert_eq!(
-        decisions
-            .current(100, None)
-            .unwrap()
-            .process
-            .unwrap()
-            .started,
-        2200
-    );
-}
-#[test]
 fn shared_service_host_pending_decision_does_not_poison_resolved_service_cache() {
     use wayrill_capture::{
         process_decisions::ProcessDecisions,
         services::{ServiceInfo, ServiceSnapshot},
     };
-    let rules = policy(vec![input(
-        "selected",
-        "",
-        vec![selector("service", "DnsClient", "name", false)],
-    )]);
+    let rules = policy(vec![selector("service", "DnsClient", "name", false)]);
     let mut tree = ProcessTree::new(Some(rules), []);
     tree.update([process(100, 1000, 0, "svchost.exe")], 1000)
         .unwrap();
@@ -221,8 +143,12 @@ fn shared_service_host_pending_decision_does_not_poison_resolved_service_cache()
         Kind::Selected
     );
     assert_eq!(
-        decisions.current(100, Some("OtherService")).unwrap().kind,
-        Kind::Unselected
+        decisions
+            .current(100, Some("OtherService"))
+            .unwrap()
+            .mask
+            .as_deref(),
+        Some("0")
     );
     assert!(
         decisions
@@ -235,145 +161,95 @@ fn shared_service_host_pending_decision_does_not_poison_resolved_service_cache()
         Kind::Selected
     );
 }
+
 #[test]
-fn first_eligible_input_wins_after_port_and_network_selection() {
-    let mut udp = input("udp", "443", vec![]);
-    udp.networks = vec!["udp".into()];
-    let policy = policy(vec![
-        udp,
-        input("https", "443", vec![]),
-        input("last", "", vec![]),
-    ]);
-    let target = policy.select(&[client()], None).unwrap().unwrap();
-    assert_eq!(target.for_flow(tcp()).unwrap().id, "input:1:0");
-    assert_eq!(
-        target
-            .for_flow(Flow {
-                protocol: 17,
-                ..tcp()
-            })
-            .unwrap()
-            .id,
-        "input:0:0"
-    );
-    assert_eq!(
-        target
-            .for_flow(Flow {
-                remote_port: 80,
-                ..tcp()
-            })
-            .unwrap()
-            .id,
-        "input:2:0"
-    );
-}
-#[test]
-fn masks_encode_every_matching_predicate_and_stable_arc_identity() {
-    let mut branch = input("rules", "", vec![]);
-    branch.predicates = vec![
-        vec![selector("process", "client.exe", "name", false)],
-        vec![selector("process", "C:\\apps", "folder", false)],
-        vec![selector("service", "Dnscache", "name", false)],
-    ];
-    branch.masks = (0..8).map(|i| format!("{i:x}")).collect();
-    let policy = policy(vec![branch]);
+fn tuns_report_the_combined_mask_and_the_nearest_matching_witness() {
+    let policy = SharedPolicy::new(
+        &[
+            vec![
+                selector("process", "launcher.exe", "name", true),
+                selector("process", "client.exe", "name", false),
+            ],
+            vec![selector("process", "C:\\apps", "folder", false)],
+            vec![selector("service", "Dnscache", "name", false)],
+        ],
+        &(0..8).map(|mask| format!("{mask:x}")).collect::<Vec<_>>(),
+    )
+    .unwrap();
+    let lineage = [client(), Identity::new("launcher.exe", None, Some(""))];
+    let mut witnesses = Vec::new();
     let first = policy
-        .select(&[client()], Some("dnscache"))
-        .unwrap()
+        .classify(&lineage, Some("dnscache"), &mut witnesses)
         .unwrap();
-    let second = policy
-        .select(&[client()], Some("DNSCACHE"))
-        .unwrap()
-        .unwrap();
-    assert!(Arc::ptr_eq(&first, &second));
-    assert_eq!(first.endpoint.as_ref().unwrap().username, "wr-7-private");
-    let plain = policy.select(&[client()], None).unwrap().unwrap();
-    assert_eq!(plain.endpoint.as_ref().unwrap().username, "wr-3-private");
-    assert!(policy.retains(&first));
+    assert_eq!(&*first, "7");
+    assert_eq!(witnesses, [(0, 0), (1, 0), (2, 0)]);
+    assert!(Arc::ptr_eq(
+        &first,
+        &policy
+            .classify(&lineage, Some("DNSCACHE"), &mut Vec::new())
+            .unwrap()
+    ));
+    assert_eq!(
+        &*policy.classify(&lineage, None, &mut Vec::new()).unwrap(),
+        "3"
+    );
     assert!(policy.needs_path("client.exe", false));
-    assert!(!policy.needs_path("client.exe", true));
-    assert_eq!(policy.service_names, vec!["Dnscache"]);
-    let replacement = super_policy();
-    assert!(!replacement.retains(&first));
 }
-fn super_policy() -> Arc<SharedPolicy> {
-    policy(vec![input("replacement", "", vec![])])
-}
+
 #[test]
 fn package_ancestry_folder_boundaries_and_service_names_are_exact() {
-    let package = policy(vec![input(
-        "package",
-        "",
-        vec![selector("package", "App_family", "name", true)],
-    )]);
-    let parent = Identity::new(
-        "launcher.exe",
-        Some("C:/apps/launcher.exe"),
-        Some("App_family"),
+    let mut witnesses = Vec::new();
+    let package = policy(vec![selector("package", "App_family", "name", true)]);
+    let parent = Identity::new("launcher.exe", None, Some("App_family"));
+    assert_eq!(
+        &*package
+            .classify(&[client(), parent], None, &mut witnesses)
+            .unwrap(),
+        "1"
     );
-    assert!(package.select(&[client(), parent], None).unwrap().is_some());
-    assert!(package.select(&[client()], None).unwrap().is_none());
-    let folder = policy(vec![input(
-        "folder",
-        "",
-        vec![selector("process", "C:\\apps", "folder", true)],
-    )]);
-    assert!(folder.select(&[client()], None).unwrap().is_some());
-    assert!(folder
-        .select(
-            &[Identity::new(
-                "client.exe",
-                Some("C:/apps-other/client.exe"),
-                Some("")
-            )],
-            None
-        )
-        .unwrap()
-        .is_none());
-    let services = policy(vec![input(
-        "DNS",
-        "",
-        vec![selector("service", "Dnscache", "name", true)],
-    )]);
-    assert!(services
-        .select(&[client()], Some("BITS"))
-        .unwrap()
-        .is_none());
-    assert!(services.select(&[client()], None).unwrap().is_none());
-    assert!(services
-        .select(&[client()], Some("DNSCache"))
-        .unwrap()
-        .is_some());
+    assert_eq!(witnesses, [(0, 1)]);
+    assert_eq!(
+        &*package
+            .classify(&[client()], None, &mut Vec::new())
+            .unwrap(),
+        "0"
+    );
+    let folder = policy(vec![selector("process", "C:\\apps", "folder", true)]);
+    assert_eq!(
+        &*folder.classify(&[client()], None, &mut Vec::new()).unwrap(),
+        "1"
+    );
+    let other = Identity::new("client.exe", Some("C:/apps-other/client.exe"), Some(""));
+    assert_eq!(
+        &*folder.classify(&[other], None, &mut Vec::new()).unwrap(),
+        "0"
+    );
+    let service = policy(vec![selector("service", "Dnscache", "name", false)]);
+    assert_eq!(
+        &*service
+            .classify(&[client()], Some("DNSCache"), &mut Vec::new())
+            .unwrap(),
+        "1"
+    );
+    assert_eq!(
+        &*service
+            .classify(&[client()], Some("BITS"), &mut Vec::new())
+            .unwrap(),
+        "0"
+    );
 }
+
 #[test]
 fn missing_or_uncompiled_identity_is_an_error_not_fallback() {
-    let mut branch = input("bad", "", vec![]);
-    branch.masks.clear();
-    assert!(SharedPolicy::new(Plan {
-        inputs: vec![branch],
-        interfaces: InterfaceOptions::default(),
-        bypass_local_traffic: true
-    })
-    .is_err());
-    let mut branch = input("bad", "", vec![]);
-    branch.predicates = vec![vec![selector("process", "client.exe", "name", false)]];
-    let policy = policy(vec![branch]);
-    assert!(policy.select(&[client()], None).is_err());
+    assert!(SharedPolicy::new(&[], &[]).is_err());
+    let policy = SharedPolicy::new(
+        &[vec![selector("process", "client.exe", "name", false)]],
+        &["0".into()],
+    )
+    .unwrap();
+    assert!(policy.classify(&[client()], None, &mut Vec::new()).is_err());
 }
-#[test]
-fn malformed_ports_do_not_broaden_capture() {
-    for invalid in ["0", "1-0", "65536", "443,", "1-2-3", "bad"] {
-        assert!(
-            SharedPolicy::new(Plan {
-                inputs: vec![input("bad", invalid, vec![])],
-                interfaces: InterfaceOptions::default(),
-                bypass_local_traffic: true
-            })
-            .is_err(),
-            "{invalid}"
-        );
-    }
-}
+
 #[test]
 fn windows_ordinal_matching_handles_unicode_without_expanding_or_using_locale() {
     assert!(text::equal("КЛИЕНТ🌍.exe", "клиент🌍.exe"));
@@ -386,11 +262,7 @@ fn windows_ordinal_matching_handles_unicode_without_expanding_or_using_locale() 
 }
 #[test]
 fn recycled_parent_does_not_inherit_and_live_ancestry_survives_launcher_exit() {
-    let policy = policy(vec![input(
-        "launcher",
-        "",
-        vec![selector("process", "launcher.exe", "name", true)],
-    )]);
+    let policy = policy(vec![selector("process", "launcher.exe", "name", true)]);
     let mut tree = ProcessTree::new(Some(policy), []);
     let parent = process(10, 100, 0, "launcher.exe");
     let child = process(20, 150, 10, "client.exe");
@@ -419,8 +291,11 @@ fn recycled_parent_does_not_inherit_and_live_ancestry_survives_launcher_exit() {
     tree.update([process(10, 170, 0, "other.exe"), next_child.clone()], 400)
         .unwrap();
     assert_eq!(
-        tree.decide(next_child.key, 0, None).unwrap().kind,
-        Kind::Unselected
+        tree.decide(next_child.key, 0, None)
+            .unwrap()
+            .mask
+            .as_deref(),
+        Some("0")
     );
     tree.update([], 200_000_000).unwrap();
     assert!(tree.contains(parent.key));
@@ -439,24 +314,18 @@ fn stopped_generation_is_not_resurrected_and_package_identity_is_not_erased() {
         path: None,
         package: None,
         exited: Some(200),
-        exited_at: Some(50),
         ..p.clone()
     };
     tree.update([stopped], 1000).unwrap();
     tree.update([p], 1000).unwrap();
     let observed = tree.processes().next().unwrap();
     assert_eq!(observed.exited, Some(200));
-    assert_eq!(observed.exited_at, Some(50));
     assert_eq!(observed.name, "client.exe");
     assert_eq!(observed.package.as_deref(), Some("App_family"));
 }
 #[test]
 fn uncertain_ancestry_and_package_identity_remain_unresolved() {
-    let policy = policy(vec![input(
-        "package",
-        "",
-        vec![selector("package", "App_family", "name", false)],
-    )]);
+    let policy = policy(vec![selector("package", "App_family", "name", false)]);
     let mut tree = ProcessTree::new(Some(policy), []);
     let mut child = process(20, 150, 10, "client.exe");
     child.package = None;
@@ -480,11 +349,7 @@ fn uncertain_ancestry_and_package_identity_remain_unresolved() {
 
 #[test]
 fn native_absence_retires_lost_exits_but_preserves_known_ancestry() {
-    let rules = policy(vec![input(
-        "selected",
-        "",
-        vec![selector("process", "parent", "name", true)],
-    )]);
+    let rules = policy(vec![selector("process", "parent", "name", true)]);
     let mut tree = ProcessTree::new(Some(rules), []);
     let parent = process(100, 1000, 0, "parent.exe");
     let child = process(101, 1200, 100, "child.exe");
@@ -568,11 +433,7 @@ fn repeated_missing_exit_batches_remain_bounded_without_resetting_live_history()
 #[test]
 fn current_snapshot_reconciles_lost_start_with_proven_parent() {
     use wayrill_capture::process_decisions::ProcessDecisions;
-    let rules = policy(vec![input(
-        "selected",
-        "",
-        vec![selector("process", "parent", "name", true)],
-    )]);
+    let rules = policy(vec![selector("process", "parent", "name", true)]);
     let mut tree = ProcessTree::new(Some(rules), []);
     let parent = process(100, 1000, 0, "parent.exe");
     let other = process(200, 1000, 0, "other.exe");
@@ -583,7 +444,7 @@ fn current_snapshot_reconciles_lost_start_with_proven_parent() {
     let mut helper = process(102, 2300, 101, "network.exe");
     let mut unrelated = process(201, 2400, 200, "client.exe");
     for info in [&mut child, &mut helper, &mut unrelated] {
-        info.started_at = 0;
+        info.saw_start_event = false;
     }
     tree.update(
         [
@@ -599,27 +460,19 @@ fn current_snapshot_reconciles_lost_start_with_proven_parent() {
     let mut decisions = ProcessDecisions::new(&tree, 2000, None);
     assert_eq!(decisions.current(101, None).unwrap().kind, Kind::Selected);
     assert_eq!(decisions.current(102, None).unwrap().kind, Kind::Selected);
-    assert_eq!(decisions.current(201, None).unwrap().kind, Kind::Unselected);
+    assert_eq!(
+        decisions.current(201, None).unwrap().mask.as_deref(),
+        Some("0")
+    );
     assert_eq!(
         decisions.current(102, None).unwrap().process,
         Some(helper.key)
     );
-    // Polling cannot fabricate the QPC lifetime of historical socket events.
-    assert_eq!(decisions.at(101, 100, None).unwrap().kind, Kind::Unresolved);
-    assert_eq!(decisions.at(102, 100, None).unwrap().kind, Kind::Unresolved);
-    assert!(tree
-        .processes()
-        .filter(|p| p.key.started >= 2000)
-        .all(|p| p.started_at == 0));
 }
 
 #[test]
 fn late_child_cannot_adopt_an_absent_generation_with_unknown_exit() {
-    let rules = policy(vec![input(
-        "selected",
-        "",
-        vec![selector("process", "parent", "name", true)],
-    )]);
+    let rules = policy(vec![selector("process", "parent", "name", true)]);
     let mut tree = ProcessTree::new(Some(rules), []);
     let parent = process(100, 1000, 0, "parent.exe");
     tree.update([parent], 1500).unwrap();
@@ -636,14 +489,10 @@ fn late_child_cannot_adopt_an_absent_generation_with_unknown_exit() {
 
 #[test]
 fn refreshed_parent_identity_cannot_keep_a_contradictory_cached_edge() {
-    let rules = policy(vec![input(
-        "selected",
-        "",
-        vec![selector("process", "parent", "name", true)],
-    )]);
+    let rules = policy(vec![selector("process", "parent", "name", true)]);
     let mut tree = ProcessTree::new(Some(rules), []);
     let mut child = process(101, 1700, 100, "child.exe");
-    child.started_at = 0;
+    child.saw_start_event = false;
     tree.update(
         [
             process(100, 1000, 0, "parent.exe"),
@@ -660,18 +509,14 @@ fn refreshed_parent_identity_cannot_keep_a_contradictory_cached_edge() {
     child.parent_pid = 200;
     tree.update([child.clone()], 2100).unwrap();
     assert_eq!(
-        tree.decide(child.key, 900, None).unwrap().kind,
-        Kind::Unselected
+        tree.decide(child.key, 900, None).unwrap().mask.as_deref(),
+        Some("0")
     );
 }
 
 #[test]
 fn late_parent_event_cannot_leave_a_browser_on_a_recycled_launchers_route() {
-    let rules = policy(vec![input(
-        "codex",
-        "",
-        vec![selector("process", "codex.exe", "name", true)],
-    )]);
+    let rules = policy(vec![selector("process", "codex.exe", "name", true)]);
     let mut tree = ProcessTree::new(Some(rules), []);
     let old_launcher = process(100, 1000, 0, "codex.exe");
     tree.update([old_launcher], 1100).unwrap();
@@ -693,45 +538,43 @@ fn late_parent_event_cannot_leave_a_browser_on_a_recycled_launchers_route() {
     tree.ingest([explorer]);
     tree.refresh(1700).unwrap();
     assert_eq!(
-        tree.decide(network.key, 900, None).unwrap().kind,
-        Kind::Unselected
+        tree.decide(network.key, 900, None).unwrap().mask.as_deref(),
+        Some("0")
     );
 }
 
 #[test]
 fn a_cold_inventory_cannot_link_opera_to_a_later_use_of_its_parent_pid() {
-    let rules = policy(vec![input(
-        "codex",
-        "",
-        vec![selector("process", "codex.exe", "name", true)],
-    )]);
+    let rules = policy(vec![selector("process", "codex.exe", "name", true)]);
     let mut codex = process(100, 1000, 0, "codex.exe");
     let mut opera = process(101, 1400, 100, "opera.exe");
     let mut network = process(102, 1600, 101, "opera.exe");
     for info in [&mut codex, &mut opera, &mut network] {
-        info.started_at = 0;
+        info.saw_start_event = false;
     }
     opera.sequence = 72;
     network.sequence = 74;
 
     // The service restarted with Opera open. Windows reused its exited
     // launcher's PID after an adjustment to the system clock.
-    for (sequence, expected) in [(73, Kind::Unselected), (71, Kind::Selected)] {
+    for (sequence, expected) in [(73, "0"), (71, "1")] {
         codex.sequence = sequence;
         let mut tree = ProcessTree::new(Some(rules.clone()), []);
         tree.update([codex.clone(), opera.clone(), network.clone()], 1800)
             .unwrap();
-        assert_eq!(tree.decide(network.key, 1750, None).unwrap().kind, expected);
+        assert_eq!(
+            tree.decide(network.key, 1750, None)
+                .unwrap()
+                .mask
+                .as_deref(),
+            Some(expected)
+        );
     }
 }
 
 #[test]
 fn native_poll_does_not_replace_a_browser_parent_from_its_start_event() {
-    let rules = policy(vec![input(
-        "codex",
-        "",
-        vec![selector("process", "codex.exe", "name", true)],
-    )]);
+    let rules = policy(vec![selector("process", "codex.exe", "name", true)]);
     let mut tree = ProcessTree::new(Some(rules), []);
     let launcher = process(100, 1000, 0, "codex.exe");
     let mut explorer = process(200, 1100, 0, "explorer.exe");
@@ -741,20 +584,20 @@ fn native_poll_does_not_replace_a_browser_parent_from_its_start_event() {
     tree.update([launcher, explorer, browser.clone()], 1500)
         .unwrap();
     assert_eq!(
-        tree.decide(browser.key, 900, None).unwrap().kind,
-        Kind::Unselected
+        tree.decide(browser.key, 900, None).unwrap().mask.as_deref(),
+        Some("0")
     );
 
     let snapshot = ProcessInfo {
         parent_pid: 100,
         parent_sequence: 0,
-        started_at: 0,
+        saw_start_event: false,
         ..browser.clone()
     };
     tree.update([snapshot], 1600).unwrap();
     assert_eq!(
-        tree.decide(browser.key, 900, None).unwrap().kind,
-        Kind::Unselected
+        tree.decide(browser.key, 900, None).unwrap().mask.as_deref(),
+        Some("0")
     );
 }
 
@@ -764,11 +607,7 @@ fn stale_selected_service_host_waits_for_a_fresh_catalog_after_pid_reuse() {
         process_decisions::ProcessDecisions,
         services::{ServiceInfo, ServiceSnapshot},
     };
-    let rules = policy(vec![input(
-        "dns",
-        "",
-        vec![selector("service", "DnsClient", "name", false)],
-    )]);
+    let rules = policy(vec![selector("service", "DnsClient", "name", false)]);
     let mut tree = ProcessTree::new(Some(rules), []);
     let mut host = process(100, 1000, 0, "host.exe");
     tree.update([host.clone()], 1100).unwrap();
@@ -791,17 +630,16 @@ fn stale_selected_service_host_waits_for_a_fresh_catalog_after_pid_reuse() {
     assert_eq!(pending.process, Some(replacement.key));
     let fresh = ServiceSnapshot::new(&[], tree.processes(), &["DnsClient".into()]);
     let mut decisions = ProcessDecisions::new(&tree, 900, Some(&fresh));
-    assert_eq!(decisions.current(100, None).unwrap().kind, Kind::Unselected);
+    assert_eq!(
+        decisions.current(100, None).unwrap().mask.as_deref(),
+        Some("0")
+    );
 }
 
 #[test]
 fn native_absence_blocks_current_ownership_without_erasing_child_history() {
     use wayrill_capture::process_decisions::ProcessDecisions;
-    let rules = policy(vec![input(
-        "selected",
-        "",
-        vec![selector("process", "parent", "name", true)],
-    )]);
+    let rules = policy(vec![selector("process", "parent", "name", true)]);
     let mut tree = ProcessTree::new(Some(rules), []);
     let parent = process(100, 1000, 0, "parent.exe");
     let child = process(101, 1200, 100, "child.exe");
@@ -821,11 +659,7 @@ fn native_absence_blocks_current_ownership_without_erasing_child_history() {
 
 #[test]
 fn presence_is_applied_to_new_etw_nodes_before_building_parent_edges() {
-    let rules = policy(vec![input(
-        "selected",
-        "",
-        vec![selector("process", "parent", "name", true)],
-    )]);
+    let rules = policy(vec![selector("process", "parent", "name", true)]);
     let mut tree = ProcessTree::new(Some(rules), []);
     let parent = process(100, 1000, 0, "parent.exe");
     let mut child = process(101, 1200, 100, "child.exe");
@@ -851,32 +685,4 @@ fn presence_is_applied_to_new_etw_nodes_before_building_parent_edges() {
         tree.decide(child.key, 900, None).unwrap().kind,
         Kind::Selected
     );
-}
-
-#[test]
-fn parallel_classification_keeps_the_same_cached_target_identity() {
-    let rules = policy(vec![input(
-        "selected",
-        "",
-        vec![selector("process", "client", "name", false)],
-    )]);
-    let threads = (0..8)
-        .map(|_| {
-            let rules = rules.clone();
-            std::thread::spawn(move || {
-                let mut results = Vec::new();
-                for _ in 0..100 {
-                    results.push(rules.select(&[client()], None).unwrap().unwrap());
-                }
-                results
-            })
-        })
-        .collect::<Vec<_>>();
-    let results = threads
-        .into_iter()
-        .flat_map(|t| t.join().unwrap())
-        .collect::<Vec<_>>();
-    assert!(results
-        .iter()
-        .all(|target| Arc::ptr_eq(target, &results[0]) && rules.retains(target)));
 }

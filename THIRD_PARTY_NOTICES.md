@@ -7,9 +7,8 @@ included code/data is covered by the root MIT license.
 | --- | --- |
 | Wayrill Aquifer | [MIT](aquifer/LICENSE); [Aquifer dependency notices](aquifer/THIRD_PARTY_NOTICES.md). WinSCP is an external user-installed prerequisite, not bundled |
 | Wayrill desktop/coordinator | [MIT](LICENSE); frontend and Rust application/service source in this repository |
-| Contained capture/attribution worker | [GPL-3.0-only](service/capture/LICENSE); [source/provenance](service/capture/README.md) and `service/capture/provenance.json` |
+| Contained attribution worker | [GPL-3.0-only](service/capture/LICENSE); [source/provenance](service/capture/README.md) and `service/capture/provenance.json` |
 | Modified Xray executables | MPL-2.0; [upstream](https://github.com/XTLS/Xray-core), `service/xray-patches`, `service/core-init`, `service/core-control`, `service/tun-core` and [inventory](docs/development/xray-customizations.md) |
-| WinDivert | LGPL-3.0-or-later; unmodified vendor distribution, [source](https://github.com/basil00/WinDivert) |
 | Wintun | License/notices supplied with the pinned Xray vendor archive |
 | libavoid-js/libavoid | [LGPL-2.1-or-later](public/licenses/libavoid-LGPL-2.1.txt); [notice and source](public/licenses/libavoid-NOTICE.txt) |
 | node-semver | [ISC](public/licenses/node-semver-ISC.txt) |
@@ -20,7 +19,7 @@ included code/data is covered by the root MIT license.
 React, React Flow, Tauri, Lucide and other dependencies retain their package
 licenses. npm/Cargo/Go lockfiles identify resolved versions. The service's
 [detailed notices](service/THIRD-PARTY-NOTICES.md) include embedded subscription
-engine licenses; the capture source archive retains vendored notices.
+engine licenses; the attribution source archive retains vendored notices.
 
 Resource DATs, downloaded SDKs and built executables are not Git source files.
 Release packaging must retain vendor licenses and complete corresponding

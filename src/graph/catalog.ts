@@ -7,13 +7,7 @@ import { fakeDnsDefinition, fakeDnsPools } from './fakeDns';
 import { blockPolicyFallback, emptyPolicySources, readPolicySources } from './policySources';
 import { nodeTag, GENERATED_DNS_TAG } from './tags';
 import { outboundDefinitions, isOutboundKind } from './outbounds';
-import {
-  captureDefinition,
-  isInboundKind,
-  proxyDefinition,
-  proxyModeLabels,
-  type ProxyMode,
-} from './inbounds';
+import { isInboundKind, proxyDefinition, proxyModeLabels, type ProxyMode } from './inbounds';
 import { isRuleTableKind, namedOutputs, readRuleTable, ruleTableDefinitions } from './rules';
 import {
   dnsDefinitions,
@@ -36,7 +30,6 @@ import { proxyChainDefinition, readProxyChain } from './proxyChains';
 let catalog: NodeDefinition[] | undefined;
 export const availableNodes = () =>
   (catalog ??= [
-    captureDefinition,
     proxyDefinition,
     placeholderDefinition,
     ...ruleTableDefinitions,
@@ -253,8 +246,6 @@ export function summarizeNode(data: RuleNodeData): [string, string][] {
         ['Listen', `${value('listen')}:${value('port')}`],
         ['Mode', proxyModeLabels[settings.mode as ProxyMode]],
       ];
-    case 'windivert-inbound':
-      return [];
     case 'socks-outbound':
       return [
         ['Server', `${value('address')}:${value('port')}`],

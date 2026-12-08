@@ -265,7 +265,7 @@ it('validates app rules through the TUN placeholder and keeps Proxy-only deliver
   graph.edges.find(
     ({ source, sourceHandle }) => source === tun.id && sourceHandle === 'data',
   )!.target = 'direct';
-  expect(() => validatePublishedGraph(delivery())).toThrow('requires TUN or WinDivert');
+  expect(() => validatePublishedGraph(delivery())).toThrow('requires TUN');
 });
 
 it('blocks local paths in portable identity files', () => {

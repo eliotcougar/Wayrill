@@ -161,66 +161,7 @@ export const proxyDefinition: NodeDefinition = {
 };
 export const isHttpInbound = (data: RuleNodeData) =>
   data.kind === 'proxy-inbound' && data.settings.mode === 'http';
-export const captureDefinition: NodeDefinition = {
-  kind: 'windivert-inbound',
-  title: 'WinDivert',
-  group: 'Local capture',
-  category: 'inbound',
-  summary: 'Capture selected Windows traffic into Data and DNS paths',
-  fields: [
-    ...listenerFields
-      .filter(
-        (f) =>
-          ['tag', 'port'].includes(f.key) ||
-          f.section?.startsWith('sniffing') ||
-          f.section === 'dnsClassification',
-      )
-      .map((f) => ({
-        ...f,
-        ...(f.key === 'tag'
-          ? {
-              label: 'Capture tag',
-              defaultValue: 'captured-traffic',
-              help: 'Used by routing rules to identify this capture source.',
-            }
-          : {}),
-        ...(f.key === 'port'
-          ? {
-              defaultValue: 22080,
-              min: 1024,
-              help: 'Private local relay port. The service adds temporary authentication when running.',
-            }
-          : {}),
-      })),
-    {
-      key: 'capturePriority',
-      label: 'Capture priority',
-      section: 'capture',
-      type: 'number',
-      defaultValue: 100,
-      min: 0,
-      max: 65535,
-      help: 'Lower priorities win when capture inputs overlap. Equal priorities follow graph node order.',
-    },
-  ],
-  defaults: {
-    ...Object.fromEntries(listenerFields.map((f) => [f.key, f.defaultValue!])),
-    tag: 'captured-traffic',
-    port: 22080,
-    listen: '127.0.0.1',
-    auth: 'noauth',
-    udp: true,
-    capturePriority: 100,
-  },
-  sections: [
-    { id: 'capture', title: 'Windows capture' },
-    { id: 'dnsClassification', title: 'DNS connections' },
-    { id: 'listener', title: 'Private relay' },
-    ...listenerSections.filter((s) => s.id.startsWith('sniffing')),
-  ],
-};
-export const isInboundKind = (kind: string) =>
-  isProtocolInbound(kind) || kind === 'windivert-inbound' || kind === 'proxy-inbound';
+export const isInboundKind = (kind: string) => isProtocolInbound(kind) || kind === 'proxy-inbound';
 
 // SOCKS/Mixed UDP ASSOCIATE uses per-request ephemeral sockets, not this port.
 export function inboundEndpoints(data: RuleNodeData): string[] {
@@ -240,21 +181,7 @@ export function inboundProblems(data: RuleNodeData): Diagnostic[] {
 function configuredInboundPreview(data: RuleNodeData): Record<string, unknown> {
   if (isProtocolInbound(data.kind)) return protocolConfig(data);
   if (!isInboundKind(data.kind)) throw new Error('No core preview for this input type.');
-  const s =
-    data.kind === 'windivert-inbound'
-      ? {
-          ...data.settings,
-          mode: 'socks',
-          listen: '127.0.0.1',
-          auth: 'noauth',
-          udp: true,
-          extraAccounts: '',
-          streamSettings: '',
-          settingsExtra: '',
-          userLevel: 0,
-        }
-      : data.settings;
-  return proxyInboundConfig(s);
+  return proxyInboundConfig(data.settings);
 }
 
 // Ordered branch predicates for the runtime graph compiler. These are not SOCKS protocol output channels.

@@ -30,13 +30,7 @@ function fixture(): RuntimeController {
       version: 'test',
       lastError: null,
     },
-    winDivert: {
-      available: true,
-      mode: 'sniffOnly',
-      state: 'stopped',
-      packets: 0,
-      bytes: 0,
-    },
+
     systemProxy: { managed: false, conflict: false, recoveryPending: false },
   };
   const session = new RuntimeSession(async <T,>() => ({}) as T);

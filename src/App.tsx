@@ -87,7 +87,6 @@ import {
 } from 'lucide-react';
 import Dialog from './components/Dialog';
 import XrayImportDialog from './components/XrayImportDialog';
-import CaptureEditor from './components/CaptureEditor';
 import SystemCaptureSettings from './components/SystemCaptureSettings';
 import Inspector from './components/Inspector';
 import { TagGraphContext } from './components/TagReferencePicker';
@@ -2113,23 +2112,6 @@ function GraphEditor({ layer, simulation }: AppProps) {
                             Retry Pool graph sync
                           </button>
                         )}
-                        {runtime.connected &&
-                          runtime.snapshot?.capture?.availability &&
-                          runtime.snapshot.capture.availability.state !== 'available' && (
-                            <button
-                              className="graph-status has-errors"
-                              onClick={() => setRuntimeOpen(true)}
-                              title={
-                                runtime.snapshot.capture.availability.message ??
-                                'Capture remains off.'
-                              }
-                              aria-label={`Open capture warning. ${runtime.snapshot.capture.availability.message ?? 'Capture remains off.'}`}
-                            >
-                              {runtime.snapshot.capture.availability.state === 'blocked'
-                                ? 'WinDivert in use'
-                                : 'Capture check failed'}
-                            </button>
-                          )}
                         <ConnectionLayoutStatus />
                         <span className="status-help">
                           {pan
@@ -2639,17 +2621,8 @@ function GraphEditor({ layer, simulation }: AppProps) {
                       )}
                       {windowsCaptureOpen && (
                         <SystemCaptureSettings
-                          graph={editor.graph}
                           compiled={windowsCaptureOpen === 'applied' ? null : graphCompilation}
                           onRuntimeRefresh={runtime.refresh}
-                          onApply={(next) =>
-                            requireGraphSave(
-                              editor.change((current) => ({
-                                ...current,
-                                captureOptions: next.captureOptions,
-                              })),
-                            )
-                          }
                           onClose={() => setWindowsCaptureOpen(false)}
                         />
                       )}
@@ -2659,15 +2632,6 @@ function GraphEditor({ layer, simulation }: AppProps) {
                             key={editingNode.id}
                             node={editingNode}
                             graph={editor.graph}
-                            onApply={saveNodeGraph}
-                            onClose={closeNodeEditor}
-                          />
-                        ) : editingNode.data.kind === 'windivert-inbound' ? (
-                          <CaptureEditor
-                            key={editingNode.id}
-                            node={editingNode}
-                            graph={editor.graph}
-                            defaults={editor.graph.defaults}
                             onApply={saveNodeGraph}
                             onClose={closeNodeEditor}
                           />

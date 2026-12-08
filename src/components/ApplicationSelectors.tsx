@@ -137,8 +137,8 @@ export default function ApplicationSelectors({
     <fieldset className="editor-panel application-selectors" data-diagnostic-field="applications">
       <legend>Processes, Windows apps & services</legend>
       <p className="field-help">
-        Local inputs match process names and paths. TUN and WinDivert also match child processes,
-        Windows apps and services.
+        Local inputs match process names and paths. TUN also matches child processes, Windows apps
+        and services.
       </p>
       <div className="form-row capture-picker-header">
         <select

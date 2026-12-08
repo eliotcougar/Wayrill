@@ -460,8 +460,7 @@ export function PoolApplicationBindingEditor({
       <summary>Applications on this PC ({applications.length})</summary>
       <p className="field-help">
         Local choices are remembered for this Pool. Packages, services and child matching require
-        TUN or WinDivert. An app without an identity or local choice leaves its application
-        condition inactive.
+        TUN. An app without an identity or local choice leaves its application condition inactive.
       </p>
       <ul className="pool-route-summary">
         {applications.map((app) => {

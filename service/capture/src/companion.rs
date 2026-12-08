@@ -165,7 +165,7 @@ mod tests {
     #[tokio::test]
     async fn packet_capture_operations_are_not_part_of_the_companion_protocol() {
         let mut companion = Companion::default();
-        for method in ["start", "reconfigure", "check", "firewall.clear"] {
+        for method in ["start", "reconfigure", "check"] {
             assert!(companion
                 .command(
                     Command {

@@ -43,9 +43,9 @@ describe('walkthrough routing corrections', () => {
         },
       ],
     };
-    expect(() => captureRuleVariants(rule)).toThrow('requires TUN or WinDivert');
+    expect(() => captureRuleVariants(rule)).toThrow('requires TUN');
     expect(() => captureRuleVariants({ ...rule, conditions: { port: '443' } })).toThrow(
-      'requires TUN or WinDivert',
+      'requires TUN',
     );
   });
 });

@@ -83,12 +83,12 @@ describe('ambiguous TUN ownership policy', () => {
     expect(c.summary.trafficRuleCount).toBe(rules.length);
     expect(c.summary.outboundCount).toBe((c.config.outbounds as unknown[]).length);
   });
-  it('does not broaden Proxy/WinDivert scopes and pads only TUN process patterns when necessary', () => {
+  it('does not broaden Proxy scope and pads only TUN process patterns when necessary', () => {
     const g = fixture(),
       n = g.nodes[1],
       table = readRuleTable(n.data.settings);
     // Four compatible conditions fill every one-digit identity. An ambiguity code
-    // then requires two digits, while WinDivert keeps its one-digit identities.
+    // then requires two digits.
     table.rules = Array.from({ length: 4 }, (_, i) => ({
       id: `app${i}`,
       name: `App ${i}`,
@@ -108,7 +108,7 @@ describe('ambiguous TUN ownership policy', () => {
     }));
     table.tunAmbiguity = { action: 'allow', output: '' };
     Object.assign(n.data.settings, tableSettings(table));
-    for (const kind of ['proxy-inbound', 'windivert-inbound'] as const) {
+    for (const kind of ['proxy-inbound'] as const) {
       const source = makeNode(kind, { x: 0, y: 300 }, kind);
       g.nodes.push(source);
       g.edges.push(edge(source.id, 'data', 'filter'), edge(source.id, 'dns', 'direct'));
@@ -116,18 +116,15 @@ describe('ambiguous TUN ownership policy', () => {
     const c = compileRuntimeGraph(g),
       inputs = c.capture!.inputs;
     expect(inputs.find((i) => i.source === 'tun')?.ambiguousMask).toBe('10');
-    expect(inputs.find((i) => !i.source)?.ambiguousMask).toBeUndefined();
     const rules = (c.config.routing as { rules: Record<string, unknown>[] }).rules;
     expect(rules[0].inboundTag).toEqual(['tun-inbound']);
     const normal = rules.filter((r) => r.user && r !== rules[0]);
+    expect(normal.every((r) => (r.inboundTag as string[]).includes('tun-inbound'))).toBe(true);
     const tun = normal.find((r) => (r.inboundTag as string[]).includes('tun-inbound'))!;
-    const divert = normal.find((r) => (r.inboundTag as string[]).includes('captured-traffic'))!;
     const match = (r: Record<string, unknown>, mask: string) =>
       new RegExp(String((r.user as string[])[0]).slice(7)).test(`wr-${mask}-${'a'.repeat(48)}`);
     expect(match(tun, '01')).toBe(true);
     expect(match(tun, '1')).toBe(false);
-    expect(match(divert, '1')).toBe(true);
-    expect(match(divert, '01')).toBe(false);
   });
   it('keeps downstream Block and requires an explicit downstream Allow', () => {
     const g = fixture();

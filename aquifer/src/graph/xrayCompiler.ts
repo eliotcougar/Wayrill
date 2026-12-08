@@ -392,12 +392,8 @@ export function compileXrayGraph(
       o.settings.inboundTag = inboundTagMap.get(o.settings.inboundTag);
   }
   const applicationWarnings: string[] = [];
-  const captureAvailable = inputNodes.some((n) =>
-    ['windivert-inbound', 'tun-inbound'].includes(n.data.kind),
-  );
-  const ordinaryAvailable = inputNodes.some(
-    (n) => !['windivert-inbound', 'tun-inbound'].includes(n.data.kind),
-  );
+  const captureAvailable = inputNodes.some((n) => n.data.kind === 'tun-inbound');
+  const ordinaryAvailable = inputNodes.some((n) => n.data.kind !== 'tun-inbound');
   const rules = paths.expand(
     filter,
     {},

@@ -346,9 +346,7 @@ export function nodeSettingGroups(definition: NodeDefinition, fields: SettingDef
         ? selected.filter((f) => !transportIdentity.has(f.key) && !f.required)
         : definition.kind === 'direct-outbound' && section.id === 'socket'
           ? selected.filter((f) => f.key !== 'domainStrategy')
-          : definition.kind === 'windivert-inbound'
-            ? selected.filter((f) => ['port', 'capturePriority'].includes(f.key))
-            : [];
+          : [];
     const basic = selected.filter((f) => !tuning.includes(f));
     if (basic.length) groups.push({ ...section, fields: basic });
     if (tuning.length)

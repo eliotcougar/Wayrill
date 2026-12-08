@@ -1,13 +1,11 @@
 import { Fragment, useEffect, useRef, useState } from 'react';
-import { invoke } from '@tauri-apps/api/core';
-import { X, RefreshCw, Play, Square } from 'lucide-react';
+import { X, RefreshCw } from 'lucide-react';
 import { EditorTabs, EditorTabPanels, useEditorTabs } from './EditorTabs';
 import useModalDialog from './useModalDialog';
 import WindowsCaptureSettings from './WindowsCaptureSettings';
 import AppProtectionSettings from './AppProtectionSettings';
 import WinHttpDiagnostics from './WinHttpDiagnostics';
 import WindowsProxyScope from './WindowsProxyScope';
-import Dialog from './Dialog';
 import {
   desktopServiceAvailable,
   errorText,
@@ -22,15 +20,12 @@ import {
   type CaptureChannel,
   type CaptureRequest,
   type CaptureSettingsRow,
-  type ExternalWinDivertDriver,
   type ProxyInput,
   type SystemCaptureSnapshot,
 } from '../systemCapture';
-import type { GraphState } from '../graph/types';
 import type { RuntimeCompilation } from '../graph/runtime';
-import { useLiveSnapshot } from '../useRuntime';
 
-type Tab = 'proxy' | 'environment' | 'winhttp' | 'windivert' | 'loopback' | 'protection';
+type Tab = 'proxy' | 'environment' | 'winhttp' | 'loopback' | 'protection';
 type Run = (method: string, params?: Record<string, unknown>) => Promise<void>;
 function ProxySection({
   channel,
@@ -352,15 +347,11 @@ function ProxySection({
   );
 }
 export default function SystemCaptureSettings({
-  graph,
   compiled,
-  onApply,
   onClose,
   onRuntimeRefresh,
 }: {
-  graph: GraphState;
   compiled: RuntimeCompilation | null;
-  onApply: (graph: GraphState) => void;
   onClose: () => void;
   onRuntimeRefresh: () => Promise<unknown>;
 }) {
@@ -374,10 +365,7 @@ export default function SystemCaptureSettings({
     [error, setError] = useState(''),
     [notice, setNotice] = useState<{ scope: string; text: string } | null>(null);
   const [envScope, setEnvScope] = useState<CaptureChannel>('envUser'),
-    [httpScope, setHttpScope] = useState<CaptureChannel>('winhttpLegacy'),
-    [captureInput, setCaptureInput] = useState('*'),
-    [confirmDriver, setConfirmDriver] = useState(false);
-  const [externalDriver, setExternalDriver] = useState<ExternalWinDivertDriver | null>(null);
+    [httpScope, setHttpScope] = useState<CaptureChannel>('winhttpLegacy');
   const desktop = desktopServiceAvailable(),
     busy = pending !== null || childBusy,
     closeBlocked = pending === 'change' || childBusy;
@@ -388,7 +376,6 @@ export default function SystemCaptureSettings({
       { key: 'proxy', label: 'Windows proxy' },
       { key: 'environment', label: 'Environment' },
       { key: 'winhttp', label: 'WinHTTP' },
-      { key: 'windivert', label: 'WinDivert' },
       { key: 'loopback', label: 'Loopback' },
       { key: 'protection', label: 'App protection' },
     ] as const,
@@ -417,7 +404,7 @@ export default function SystemCaptureSettings({
       if (mounted.current) setPending(null);
     }
   }
-  async function change(action: () => Promise<string>, checkWinDivert = false) {
+  async function change(action: () => Promise<string>) {
     if (working.current || childBusy) return;
     working.current = true;
     setPending('change');
@@ -427,10 +414,7 @@ export default function SystemCaptureSettings({
     try {
       const text = await action();
       confirmed = true;
-      const value = await serviceCall<SystemCaptureSnapshot>(
-        'system.capture.get',
-        checkWinDivert ? { checkWinDivert: true } : {},
-      );
+      const value = await serviceCall<SystemCaptureSnapshot>('system.capture.get');
       if (mounted.current) {
         setSnapshot(value);
         setNotice({
@@ -467,24 +451,10 @@ export default function SystemCaptureSettings({
           return 'Settings cleared.';
         case 'system.capture.restore':
           return 'Previous settings restored.';
-        case 'capture.stop':
-          return 'Capture stopped.';
         default:
           return 'Updated.';
       }
     });
-  function uninstallExternal(driver: ExternalWinDivertDriver) {
-    setExternalDriver(null);
-    void change(async () => {
-      const pending = await invoke<boolean>('uninstall_external_windivert', {
-        name: driver.name,
-        expectedVersion: driver.version,
-      });
-      return pending
-        ? `${driver.name} removal is pending. Windows may need a restart to finish.`
-        : `${driver.name} registration uninstalled.`;
-    }, true);
-  }
   const inputs = captureProxyInputs(compiled, snapshot?.inputs ?? []);
   const row = (channel: CaptureChannel) => snapshot?.rows.find((r) => r.channel === channel);
   const form = (channel: CaptureChannel) => (
@@ -498,15 +468,6 @@ export default function SystemCaptureSettings({
       busy={busy}
       run={run}
     />
-  );
-  const captureRunning = snapshot?.capture.state === 'running';
-  const live = useLiveSnapshot(null, tab === 'windivert');
-  const availability = live?.capture?.availability ?? snapshot?.capture.availability;
-  const available = availability?.state === 'available';
-  const captureNames = new Map(
-    graph.nodes
-      .filter((n) => n.data.kind === 'windivert-inbound')
-      .map((n) => [String(n.data.settings.tag), n.data.label]),
   );
   return (
     <dialog
@@ -615,212 +576,8 @@ export default function SystemCaptureSettings({
               <p className="field-help">Clear changes only the selected scope.</p>
               {form(httpScope)}
             </>
-          ) : key === 'windivert' ? (
-            <>
-              <div className="capture-current">
-                <strong>Packet capture: {snapshot?.capture.state ?? 'Not loaded'}</strong>
-                {snapshot?.capture.inputs.length ? (
-                  <p>
-                    {snapshot.capture.inputs.map((tag) => captureNames.get(tag) ?? tag).join(', ')}
-                  </p>
-                ) : null}
-                {availability?.message && (
-                  <p className="notice notice--error" role="alert">
-                    {availability.message}
-                  </p>
-                )}
-              </div>
-              <label className="editor-field">
-                <span>WinDivert source</span>
-                <select
-                  aria-label="WinDivert source"
-                  value={captureInput}
-                  disabled={busy || !desktop}
-                  onChange={(e) => setCaptureInput(e.target.value)}
-                >
-                  <option value="*">All applied WinDivert sources</option>
-                  {snapshot?.captureInputs.map((tag) => (
-                    <option key={tag} value={tag}>
-                      {captureNames.get(tag) ?? tag}
-                    </option>
-                  ))}
-                </select>
-              </label>
-              <div className="action-row runtime-actions">
-                <button
-                  className="primary-button"
-                  disabled={
-                    !desktop ||
-                    busy ||
-                    !snapshot?.running ||
-                    !snapshot.captureInputs.length ||
-                    !available
-                  }
-                  onClick={() =>
-                    void run('capture.start', {
-                      revision: snapshot!.revision,
-                      inputTags: captureInput === '*' ? snapshot!.captureInputs : [captureInput],
-                    })
-                  }
-                >
-                  <Play size={14} />
-                  {captureRunning ? 'Switch capture input' : 'Start capture'}
-                </button>
-                <button
-                  className="secondary-button"
-                  disabled={!desktop || busy || !captureRunning}
-                  onClick={() => void run('capture.stop')}
-                >
-                  <Square size={14} />
-                  Stop capture
-                </button>
-              </div>
-              <p className="field-help">
-                Uses the applied graph. Adapter changes below edit the draft; Apply activates them.
-              </p>
-              <details className="disclosure capture-help">
-                <summary>Monitored adapters</summary>
-                <WindowsCaptureSettings
-                  graph={graph}
-                  onApply={onApply}
-                  onClose={() => {}}
-                  adaptersOnly
-                  embedded
-                  onMutationChange={setChildBusy}
-                />
-              </details>
-              <section className="capture-driver">
-                <h3>WinDivert driver</h3>
-                <p>
-                  {!snapshot
-                    ? 'Not loaded'
-                    : snapshot.driver.registered
-                      ? `${snapshot.driver.state}${snapshot.driver.owned ? ' · this installation' : ' · external registration'}`
-                      : 'Not registered'}
-                </p>
-                <div className="action-row runtime-actions">
-                  <button
-                    className="secondary-button"
-                    disabled={
-                      !desktop ||
-                      busy ||
-                      snapshot?.driver.registered ||
-                      !available ||
-                      captureRunning
-                    }
-                    onClick={() =>
-                      void run('windivert.driver.install', {
-                        expectedVersion: snapshot!.driver.version,
-                      })
-                    }
-                  >
-                    Install driver
-                  </button>
-                  <button
-                    className="secondary-button"
-                    disabled={
-                      !desktop ||
-                      busy ||
-                      !snapshot?.driver.owned ||
-                      captureRunning ||
-                      !available ||
-                      !confirmDriver
-                    }
-                    onClick={() =>
-                      void run('windivert.driver.uninstall', {
-                        expectedVersion: snapshot!.driver.version,
-                      })
-                    }
-                  >
-                    Uninstall driver
-                  </button>
-                </div>
-                <label className="check-control">
-                  <input
-                    type="checkbox"
-                    checked={confirmDriver}
-                    disabled={busy}
-                    onChange={(e) => setConfirmDriver(e.target.checked)}
-                  />
-                  Other WinDivert applications are stopped
-                </label>
-                <p className="field-help">
-                  Uninstall removes Wayrill’s driver registration. The bundled files stay on disk.
-                </p>
-              </section>
-              {(snapshot?.driver.external || snapshot?.driver.externalError) && (
-                <section className="capture-driver" aria-label="External WinDivert drivers">
-                  <h3>External WinDivert drivers</h3>
-                  {snapshot.driver.externalError ? (
-                    <p className="notice notice--error">{snapshot.driver.externalError}</p>
-                  ) : snapshot.driver.external?.length ? (
-                    <div className="item-list">
-                      {snapshot.driver.external.map((driver) => (
-                        <div className="item-row" key={driver.name}>
-                          <div className="item-content">
-                            <strong>
-                              {driver.name} · {driver.state}
-                            </strong>
-                            <small title={driver.image}>{driver.image}</small>
-                          </div>
-                          <button
-                            className="secondary-button"
-                            aria-label={`Uninstall external driver ${driver.name}`}
-                            disabled={
-                              !desktop || busy || captureRunning || driver.state === 'transitioning'
-                            }
-                            onClick={() => setExternalDriver(driver)}
-                          >
-                            Uninstall…
-                          </button>
-                        </div>
-                      ))}
-                    </div>
-                  ) : (
-                    <p className="field-help">No external WinDivert drivers detected.</p>
-                  )}
-                </section>
-              )}
-              {externalDriver && (
-                <Dialog
-                  title={`Uninstall external driver ${externalDriver.name}?`}
-                  onClose={() => setExternalDriver(null)}
-                  footer={
-                    <>
-                      <button className="secondary-button" onClick={() => setExternalDriver(null)}>
-                        Cancel
-                      </button>
-                      <button
-                        className="secondary-button button--danger"
-                        onClick={() => uninstallExternal(externalDriver)}
-                      >
-                        Uninstall external driver
-                      </button>
-                    </>
-                  }
-                >
-                  <p className="field-help">{externalDriver.image}</p>
-                  <p>
-                    Other apps may rely on this driver. Removing its registration can interrupt
-                    their network filtering or connections. Close those apps before continuing.
-                  </p>
-                  <p>
-                    The driver file stays on disk, and another app may register it again. Windows
-                    may need a restart to finish removal. Administrator approval is required.
-                  </p>
-                </Dialog>
-              )}
-            </>
           ) : (
-            <WindowsCaptureSettings
-              graph={graph}
-              onApply={onApply}
-              onClose={() => {}}
-              embedded
-              loopbackOnly
-              initialTab="loopback"
-              onMutationChange={setChildBusy}
-            />
+            <WindowsCaptureSettings onMutationChange={setChildBusy} />
           )
         }
       </EditorTabPanels>

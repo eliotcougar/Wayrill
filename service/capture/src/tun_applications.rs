@@ -11,7 +11,7 @@ use crate::{
         clock,
     },
     packet::Flow,
-    policy::{Endpoint, Input, InterfaceOptions, Plan, Selector, SharedPolicy},
+    policy::{Selector, SharedPolicy},
     process::{ApplicationProof, Decision, Kind, ProcessKey},
     Error, Result,
 };
@@ -39,11 +39,6 @@ use windows_sys::Win32::Foundation::ERROR_BAD_LENGTH;
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct TunInput {
-    source: String,
-    tag: String,
-    selectors: Vec<Selector>,
-    ports: String,
-    networks: Vec<String>,
     predicates: Vec<Vec<Selector>>,
     masks: Vec<String>,
     #[serde(default)]
@@ -61,12 +56,8 @@ struct Binding {
 }
 impl TunInput {
     fn policy(self) -> Result<(Arc<SharedPolicy>, String)> {
-        if self.source != "tun"
-            || self.predicates.len() > 768
+        if self.predicates.len() > 768
             || self.predicates.iter().map(Vec::len).sum::<usize>() > 4096
-            || !self.selectors.is_empty()
-            || !self.ports.is_empty()
-            || self.networks != ["tcp", "udp"]
             || self
                 .nat_tag
                 .as_deref()
@@ -90,24 +81,8 @@ impl TunInput {
             }
         }
         let zero = "0".repeat(self.ambiguous_mask.as_ref().map_or(digits, String::len));
-        let rules = SharedPolicy::new(Plan {
-            inputs: vec![Input {
-                tag: self.tag,
-                selectors: Vec::new(),
-                ports: String::new(),
-                networks: self.networks,
-                endpoint: Endpoint {
-                    port: 0,
-                    username: String::new(),
-                    password: String::new(),
-                },
-                predicates: self.predicates,
-                masks: self.masks,
-            }],
-            interfaces: InterfaceOptions::default(),
-            bypass_local_traffic: false,
-        })?;
-        Ok((Arc::new(rules.with_application_log()), zero))
+        let rules = SharedPolicy::new(&self.predicates, &self.masks)?;
+        Ok((Arc::new(rules), zero))
     }
 }
 #[derive(Serialize)]
@@ -231,7 +206,6 @@ struct Identity {
 struct UdpOwner {
     pid: u32,
     started: i64,
-    endpoint: u64,
 }
 
 #[derive(Clone)]
@@ -264,7 +238,6 @@ fn identity_for(
         Some(UdpOwner {
             pid: key.pid,
             started: key.started,
-            endpoint: decision.endpoint,
         })
     } else {
         None
@@ -276,12 +249,8 @@ fn identity_for(
             application_proof: None,
             udp_owner,
         }),
-        Kind::Selected if decision.process.is_some() => decision.rule.map(|rule| Identity {
-            mask: format!(
-                "{:0>width$}",
-                rule.id.rsplit(':').next().unwrap_or(zero),
-                width = zero.len()
-            ),
+        Kind::Selected if decision.process.is_some() => decision.mask.map(|mask| Identity {
+            mask: format!("{mask:0>width$}", width = zero.len()),
             origin: None,
             application_proof: decision.application_proof,
             udp_owner,
@@ -367,7 +336,9 @@ impl State {
     }
 
     fn local_ownership(&self, snapshot: &AttributionSnapshot, flow: Flow) -> LocalOwnership {
-        let decision = snapshot.find(flow, 0);
+        let Some(decision) = snapshot.find(flow) else {
+            return LocalOwnership::Absent;
+        };
         if decision.kind == Kind::Ambiguous {
             return match &self.ambiguous_mask {
                 Some(mask) => LocalOwnership::Verified(Identity {
@@ -378,9 +349,6 @@ impl State {
                 }),
                 None => LocalOwnership::Ambiguous,
             };
-        }
-        if !snapshot.has_local_record(flow) {
-            return LocalOwnership::Absent;
         }
         if decision.service_pending {
             return LocalOwnership::Pending("service identity unresolved");
@@ -436,20 +404,14 @@ impl State {
                 .snapshot()?
                 .filter(|s| s.read_at > arrived && s.is_fresh(now, arrived))
             {
-                // Native UDP bindings and the validated TUN process policy
-                // are destination-independent for nonzero ports. This cache
-                // exists only while evaluating this freshly acquired snapshot.
+                // Reuse local ownership only within this freshly acquired
+                // snapshot. Forwarded flows still need an exact NAT lookup.
                 let mut local = HashMap::new();
-                let share = snapshot.can_share_tun_udp_owner();
                 for (index, flow) in flows.drain(..) {
-                    let ownership = if share {
-                        local
-                            .entry((flow.local, flow.local_port))
-                            .or_insert_with(|| self.local_ownership(&snapshot, flow))
-                            .clone()
-                    } else {
-                        self.local_ownership(&snapshot, flow)
-                    };
+                    let ownership = local
+                        .entry((flow.local, flow.local_port))
+                        .or_insert_with(|| self.local_ownership(&snapshot, flow))
+                        .clone();
                     let identity = match ownership {
                         LocalOwnership::Verified(identity) => Some(identity),
                         LocalOwnership::Absent => self.forwarded(flow, arrived, now)?,
@@ -689,7 +651,7 @@ impl TunApplications {
             let mut ready = Some(ready);
             let mut source = None;
             let run = || -> Result<()> {
-                source = Some(AttributionSource::new()?);
+                source = Some(AttributionSource::default());
                 let source = source.as_mut().unwrap();
                 source.start_tun(worker_state.changed.clone())?;
                 observe_inventory(
@@ -1219,14 +1181,8 @@ mod tests {
         let runtime = tokio::runtime::Handle::current();
         let worker = tokio::task::spawn_blocking(move || {
             let snapshot = || {
-                AttributionSnapshot::new(
-                    &[],
-                    &[],
-                    |_, _| unreachable!(),
-                    clock::milliseconds(),
-                    None,
-                )
-                .map(Some)
+                AttributionSnapshot::new(&[], &[], |_, _| unreachable!(), clock::milliseconds())
+                    .map(Some)
             };
             let mut retrying = Some(retrying);
             let mut reads = 0;
@@ -1305,41 +1261,8 @@ mod tests {
         }))
         .is_none());
         assert!(identity_for(decision.clone(), "0", |_| None).is_none());
-        let policy = SharedPolicy::new(Plan {
-            inputs: vec![Input {
-                tag: "tun".into(),
-                selectors: Vec::new(),
-                ports: String::new(),
-                networks: vec!["tcp".into(), "udp".into()],
-                endpoint: Endpoint {
-                    port: 0,
-                    username: String::new(),
-                    password: String::new(),
-                },
-                predicates: vec![vec![Selector {
-                    kind: "process".into(),
-                    value: "client.exe".into(),
-                    mode: "name".into(),
-                    children: false,
-                    enabled: true,
-                }]],
-                masks: vec!["0".into(), "1".into()],
-            }],
-            interfaces: InterfaceOptions::default(),
-            bypass_local_traffic: false,
-        })
-        .unwrap();
         decision.kind = Kind::Selected;
-        decision.rule = policy
-            .select(
-                &[crate::policy::Identity::new(
-                    "client.exe",
-                    Some("C:/client.exe"),
-                    Some(""),
-                )],
-                None,
-            )
-            .unwrap();
+        decision.mask = Some(Arc::from("1"));
         assert_eq!(
             identity_for(decision.clone(), "0", |_| Some(key))
                 .unwrap()
@@ -1353,8 +1276,7 @@ mod tests {
             ))
             .is_none()
         );
-        let mut accepted = Decision::new(Kind::Unselected);
-        accepted.accepted = true;
+        let accepted = Decision::new(Kind::Unselected);
         assert_eq!(
             identity_for(accepted, "0", |_| panic!(
                 "accepted/kernel traffic has no process key"
@@ -1395,11 +1317,10 @@ mod tests {
                     }))
                 },
                 clock::milliseconds() + 2000,
-                None,
             )
             .unwrap(),
         );
-        assert_eq!(snapshot.find(flow, 0).kind, Kind::Ambiguous);
+        assert_eq!(snapshot.find(flow).unwrap().kind, Kind::Ambiguous);
         let mut state = lifecycle_state();
         state.publish(Published::Observing(snapshot)).unwrap();
         assert!(state
@@ -1424,7 +1345,7 @@ mod tests {
     }
     #[test]
     fn ambiguity_identity_cannot_collide_or_exceed_the_private_core_width() {
-        let input = || serde_json::json!({"source":"tun","tag":"host","selectors":[],"ports":"","networks":["tcp","udp"],"predicates":[],"masks":["0"]});
+        let input = || serde_json::json!({"predicates":[],"masks":["0"]});
         for mask in ["", "0", "00", "G", "f;", &"1".repeat(193)] {
             let mut value = input();
             value["ambiguousMask"] = serde_json::json!(mask);
@@ -1504,18 +1425,16 @@ mod tests {
             module: None,
             state: 5,
         };
-        let empty = AttributionSnapshot::new(&[], &[], |_, _| unreachable!(), 100, None).unwrap();
+        let empty = AttributionSnapshot::new(&[], &[], |_, _| unreachable!(), 100).unwrap();
         let local = AttributionSnapshot::new(
             &[row],
             &[],
             |_, _| Ok(crate::process::Decision::new(Kind::Unresolved)),
             100,
-            None,
         )
         .unwrap();
-        assert!(!empty.has_local_record(flow));
-        assert!(local.has_local_record(flow));
-        assert_eq!(local.find(flow, 0).kind, Kind::Unresolved);
+        assert!(empty.find(flow).is_none());
+        assert_eq!(local.find(flow).unwrap().kind, Kind::Unresolved);
     }
     #[tokio::test]
     async fn failed_listener_is_unhealthy_even_with_a_cached_snapshot() {
@@ -1638,7 +1557,6 @@ mod tests {
                         Ok(decision)
                     },
                     read_at,
-                    None,
                 )
                 .unwrap(),
             )

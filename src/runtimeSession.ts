@@ -83,7 +83,7 @@ function commandNotice(method: string, snapshot: ServiceSnapshot | null): string
   if (!snapshot) return 'Command completed. Refresh to check the current runtime state.';
   if (method === 'config.refreshOutbounds') return 'Running outbounds updated.';
   if (method === 'config.applyAndStart')
-    return `Apply completed. Service reported revision ${snapshot.config.revision}; Xray: ${snapshot.core.state}${snapshot.capture ? `; WinDivert capture: ${snapshot.capture.state}` : ''}.`;
+    return `Apply completed. Service reported revision ${snapshot.config.revision}; Xray: ${snapshot.core.state}.`;
   if (method === 'core.start' || method === 'core.restart')
     return `${method === 'core.start' ? 'Start' : 'Restart'} completed. Service reported revision ${snapshot.config.revision}; Xray: ${snapshot.core.state}.`;
   if (method === 'core.stop') {
@@ -125,8 +125,6 @@ function editorStatus(snapshot: ServiceSnapshot | null) {
       traffic: undefined,
       observation: undefined,
       fakeDns: undefined,
-      winDivert: { ...snapshot.winDivert, packets: undefined, bytes: undefined },
-      capture: snapshot.capture && { ...snapshot.capture, packets: undefined, bytes: undefined },
     }
   );
 }

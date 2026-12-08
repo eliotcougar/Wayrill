@@ -112,8 +112,8 @@ records destinations and selected outbounds, without browser tab/request IDs.
 Companion correlates **exact destination hostnames** from this PC's traffic,
 including normalized IP literals. It shows up to three distinct routes from the
 last observed revision per domain, their port and TCP/UDP transport, and the
-matching rule/output trail. The main core may reveal a selected policy member;
-a capture worker can report only its graph output.
+matching rule/output trail. The main core may reveal a selected policy member.
+The TUN core reports its graph output.
 
 Internet-sharing clients are excluded, including shared IPv6 handled by the host
 TUN. Their decisions remain in the filters' traffic logs and do not replace this

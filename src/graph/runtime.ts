@@ -10,12 +10,7 @@ import { isGeneratedTag } from './tags';
 import { enabledInboundGraph, isDisabledInbound, isGraphInbound } from './inboundState';
 import { listenerProblem, listenerEndpointsConflict } from './listeners';
 import { resourceCompilationGraph, resourcePlans, type ResourceFilePlan } from './resources';
-import {
-  captureReachableFilters,
-  compileCaptureRouting,
-  defaultCaptureOptions,
-  type CapturePlan,
-} from './capture';
+import { captureReachableFilters, compileCaptureRouting, type CapturePlan } from './capture';
 import { routingPaths, RoutingPathError } from './routingPaths';
 import { LIMITS, CONFIG_LIMIT_LABEL, OUTBOUND_LIMIT_LABEL } from '../limits';
 import {
@@ -77,7 +72,6 @@ export function compileRuntimeGraph(source: GraphState): RuntimeCompilation {
 function sharingIntent(source: GraphState, compiled: RuntimeCompilation): RuntimeCompilation {
   if (source.nodes.some((n) => n.data.kind === 'ics-tun' && isDisabledInbound(n.data))) {
     compiled.capture = {
-      ...defaultCaptureOptions(),
       version: 2,
       inputs: [],
       ...compiled.capture,
@@ -227,7 +221,7 @@ function compileActiveRuntimeGraph(source: GraphState, generated: boolean): Runt
     try {
       if (input.data.kind === 'ics-tun')
         return sharedRuleVariants(row, sharedFilterSources(graph, node.id).host, warnings, node);
-      const captured = ['windivert-inbound', 'tun-inbound'].includes(input.data.kind);
+      const captured = input.data.kind === 'tun-inbound';
       const shared =
         !captured &&
         (captureFilters.has(node.id) || (!row.poolPlacement && poolTunFilters.has(node.id)));

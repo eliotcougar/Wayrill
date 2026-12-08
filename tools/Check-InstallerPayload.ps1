@@ -9,9 +9,6 @@ if (($taskDatFiles -join ',') -ne 'geoip.dat,geosite.dat') { throw 'Only the two
 $taskMappings=@($taskConfig.bundle.resources.PSObject.Properties)
 foreach($taskEntry in $taskManifest.files){
  $taskRelative=$taskEntry.path.Replace('\','/')
- # The signed shared driver is intentionally bundled by the NSIS hook with
- # SetOverwrite off, rather than Tauri's ordinary resource replacement.
- if($taskRelative -eq 'windivert/WinDivert64.sys'){continue}
  # Hash-named native browser DLLs also use SetOverwrite off in the NSIS hook:
  # an existing browser can keep the immutable image mapped during an upgrade.
  if($taskRelative -cmatch '^timezone/(x86/)?wayrill-timezone-[0-9a-f]{16}\.dll$'){continue}

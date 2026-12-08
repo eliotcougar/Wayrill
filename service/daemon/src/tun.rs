@@ -1495,15 +1495,15 @@ fn prepare_source(
         .as_str()
         .ok_or_else(|| invalid("TUN default outbound needs a tag."))?;
     destinations.insert(("outboundTag".to_string(), default.to_string()));
-    let mut application_input=capture.and_then(|p|p.inputs.iter().find(|i|i.source.as_deref()==Some("tun") && i.tag==tun_tag))
-        .map(|i|serde_json::to_value(i).unwrap()).unwrap_or_else(||json!({"source":"tun","tag":tun_tag,"selectors":[],"ports":"","networks":["tcp","udp"],"predicates":[],"masks":["0"]}));
-    // Native configs also need a NAT-aware identity provider without application rules.
-    if application_input["masks"]
-        .as_array()
-        .is_none_or(Vec::is_empty)
-    {
-        application_input["masks"] = json!(["0"]);
-    }
+    let tun_scope = capture.and_then(|p| p.inputs.iter().find(|scope| scope.tag == tun_tag));
+    let application_input = tun_scope.map_or_else(
+        // Native configs still need attribution without application rules.
+        || json!({"predicates":[],"masks":["0"]}),
+        |scope| {
+            json!({"predicates":scope.predicates,"masks":scope.masks,
+                       "ambiguousMask":scope.ambiguous_mask,"natTag":scope.nat_tag})
+        },
+    );
     let mut worker_rules = worker_rules_with_nat(
         config,
         tun_tag,
@@ -2123,13 +2123,6 @@ impl Manager {
             return Ok(json!(result));
         }
     }
-    pub fn core_pids(&self) -> impl Iterator<Item = u32> + '_ {
-        self.core
-            .as_ref()
-            .map(|c| c.pid)
-            .into_iter()
-            .chain(self.keeper.as_ref().and_then(|k| k.core_pid()))
-    }
     pub fn retain_adapter(
         &mut self,
         config: &Value,
@@ -2166,14 +2159,6 @@ impl Manager {
             .collect()
     }
     // Include retained, disabled slots as well as live disposable adapters.
-    // A graph edit or restart must never make our vNIC eligible for WinDivert.
-    pub fn excluded_capture_interfaces(&self) -> Result<Vec<String>> {
-        let mut ids = self.adapters.ids()?;
-        ids.extend(self.capture_interfaces());
-        ids.sort();
-        ids.dedup();
-        Ok(ids)
-    }
     pub fn status(&self) -> Value {
         json!({"state":if self.core.is_some() || self.keeper.is_some(){"running"}else{"stopped"},"pid":self.core.as_ref().map(|c|c.pid),"name":self.adapter.as_ref().map(|a|&a.name),"interfaceIndex":self.adapter.as_ref().map(|a|a.index),"uplink":self.uplink,"sharing":self.keeper.as_ref().map(|k|k.sharing_status()).unwrap_or_else(||self.sharing.status()),"adapterRecoveryError":self.adapter_recovery_error,"keeperPid":self.keeper.as_ref().map(|k|k.pid()),"sharedPid":self.keeper.as_ref().and_then(|k|k.core_pid()),"sharedName":self.keeper.as_ref().and_then(|k|k.adapter_name()),"attribution":self.applications.as_ref().map(attribution::Provider::status)})
     }
@@ -2691,17 +2676,6 @@ mod tests {
             );
         }
         assert!(shared_ipv6_host(Some(&json!({"settings":{"gateway":["fd90::1/64"],"autoSystemRoutingTable":["::/0"],"mtu":1420}}))).is_ok());
-    }
-    #[test]
-    fn accepts_instrumented_capture_relays_after_saved_plan_validation() {
-        let config = json!({"inbounds":[{"tag":"captured","protocol":"socks","listen":"127.0.0.1","port":22080,"settings":{"auth":"noauth","udp":true}}],"outbounds":[{"tag":"direct","protocol":"freedom"}]});
-        let plan: crate::capture::Plan = serde_json::from_value(json!({"version":2,"inputs":[{"tag":"captured","selectors":[],"ports":"","networks":["tcp","udp"],"predicates":[],"masks":["0"]}],"interfaces":{"monitorNewInterfaces":true,"interfaces":[]},"bypassLocalTraffic":true})).unwrap();
-        crate::capture::validate(Some(&plan), &config).unwrap();
-        let (runtime, _) = crate::capture::instrument(Some(&plan), &config).unwrap();
-        assert_eq!(runtime["inbounds"][0]["settings"]["auth"], "password");
-        assert!(prepare_with_applications(&runtime, Some(&plan), None)
-            .unwrap()
-            .is_none());
     }
     #[test]
     fn bootstrap_hosts_are_runtime_only_and_skip_non_tun_configs() {

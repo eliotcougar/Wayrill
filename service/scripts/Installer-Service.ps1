@@ -40,10 +40,6 @@ try {
 if ($Action -ne 'Install' -and (Read-WayrillInstallerRecovery)) { throw 'An interrupted Wayrill installation is awaiting recovery. Retry after recovery completes.' }
 switch($Action) {
  'Prepare' {
-  $taskManifest=Get-Content -LiteralPath (Join-Path $PSScriptRoot 'installer-manifest.json') -Raw -Encoding UTF8 | ConvertFrom-Json
-  $taskDriver=$taskManifest.files | Where-Object path -eq 'windivert\WinDivert64.sys'
-  $taskSys=Join-Path $taskTarget 'windivert\WinDivert64.sys'
-  if((Test-Path -LiteralPath $taskSys) -and (Get-FileHash -LiteralPath $taskSys -Algorithm SHA256).Hash -ne $taskDriver.sha256) { throw 'A different shared WinDivert driver needs explicit maintenance before this upgrade.' }
   if ($taskService -and $InstallerPid) { Start-WayrillInstallerRecovery $InstallerPid $taskOwner $taskService }
   Invoke-WayrillWithoutCompanion -Path (Join-Path $taskTarget 'wayrill-companion.exe') -OwnerSid $taskOwner -Action {
   Close-WayrillDesktop $taskOwner -SilentDesktop:$SilentDesktop

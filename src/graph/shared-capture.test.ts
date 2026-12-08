@@ -32,10 +32,10 @@ const applicationRule = (kind: 'children' | 'package' | 'service'): TableRule =>
     },
   ],
 });
-function fixture(capture: 'tun-inbound' | 'windivert-inbound', rule: TableRule): GraphState {
+function fixture(rule: TableRule): GraphState {
   const proxy = makeNode('proxy-inbound', { x: 0, y: 0 }, 'proxy');
   proxy.data.settings.mode = 'socks';
-  const source = makeNode(capture, { x: 0, y: 200 }, 'capture');
+  const source = makeNode('tun-inbound', { x: 0, y: 200 }, 'capture');
   const filter = makeNode('routing-filter', { x: 300, y: 0 }, 'filter');
   Object.assign(
     filter.data.settings,
@@ -61,8 +61,7 @@ function fixture(capture: 'tun-inbound' | 'windivert-inbound', rule: TableRule):
     edges: [
       edge('proxy', 'data', 'filter'),
       edge('proxy', 'dns', 'direct'),
-      edge('capture', capture === 'tun-inbound' ? 'traffic' : 'data', 'filter'),
-      ...(capture === 'windivert-inbound' ? [edge('capture', 'dns', 'direct')] : []),
+      edge('capture', 'traffic', 'filter'),
       edge('filter', 'match', 'direct'),
       edge('filter', 'fallback', 'block'),
     ],
@@ -71,9 +70,9 @@ function fixture(capture: 'tun-inbound' | 'windivert-inbound', rule: TableRule):
 const rulesOf = (graph: GraphState) =>
   (compileRuntimeGraph(graph).config.routing as { rules: Record<string, unknown>[] }).rules;
 
-describe.each(['tun-inbound', 'windivert-inbound'] as const)('shared %s and SOCKS', (capture) => {
+describe('shared TUN and SOCKS', () => {
   it('keeps OR domain matches without broadening an application-only alternative', () => {
-    const graph = fixture(capture, { ...applicationRule('children'), targetMatch: 'any' });
+    const graph = fixture({ ...applicationRule('children'), targetMatch: 'any' });
     const ordinary = rulesOf(graph).filter(
       (r) => JSON.stringify(r.inboundTag) === '["local-proxy"]',
     );

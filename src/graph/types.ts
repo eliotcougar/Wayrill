@@ -10,7 +10,6 @@ export type { SettingValue, SettingDefinition, SettingSection } from '@wayrill/c
 export type NodeKind =
   | ProtocolInboundKind
   | ProtocolOutboundKind
-  | 'windivert-inbound'
   | 'proxy-inbound'
   | 'inbound-placeholder'
   | 'xray-inbound'
@@ -79,7 +78,6 @@ export interface GraphState {
   nodes: RuleNode[];
   edges: RuleEdge[];
   viewport?: Viewport;
-  captureOptions?: import('./capture').CaptureOptions;
   defaults?: GlobalDefaults;
   xray?: XrayGraphMetadata;
 }

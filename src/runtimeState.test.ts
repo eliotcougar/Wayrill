@@ -11,27 +11,18 @@ it('compares effective JSON independently of service log normalization and objec
   };
   expect(matchesApplied(a, b)).toBe(true);
 });
-it('compares capture plans independently of key order, preserving input precedence', () => {
+it('compares TUN attribution plans independently of key order and detects identity changes', () => {
   const a = {
-    version: 1,
-    inputs: [
-      { tag: 'first', ports: '80' },
-      { tag: 'last', ports: '443' },
-    ],
+    version: 2,
+    inputs: [{ source: 'tun', tag: 'host', masks: ['0'] }],
   };
   expect(
     matchesCapture(a, {
-      inputs: [
-        { ports: '80', tag: 'first' },
-        { ports: '443', tag: 'last' },
-      ],
-      version: 1,
+      inputs: [{ masks: ['0'], tag: 'host', source: 'tun' }],
+      version: 2,
     }),
   ).toBe(true);
-  expect(matchesCapture(a, { ...a, inputs: [...a.inputs].reverse() })).toBe(false);
-  expect(matchesCapture(a, { ...a, inputs: [{ tag: 'first', ports: '81' }, a.inputs[1]] })).toBe(
-    false,
-  );
+  expect(matchesCapture(a, { ...a, inputs: [{ ...a.inputs[0], ambiguousMask: '1' }] })).toBe(false);
   expect(matchesCapture(undefined, null)).toBe(true);
 });
 it('detects credential and rule-order edits and distinguishes a missing applied configuration', () => {

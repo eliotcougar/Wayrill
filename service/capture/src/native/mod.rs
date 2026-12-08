@@ -3,20 +3,8 @@ pub mod adapters;
 pub mod application_catalog;
 mod application_metadata;
 pub mod attribution_source;
-#[cfg(feature = "windivert")]
-pub mod capture_availability;
 pub mod clock;
 mod com;
-#[cfg(feature = "windivert")]
-pub mod divert;
-#[cfg(feature = "windivert")]
-pub mod divert_monitor;
-#[cfg(feature = "windivert")]
-pub mod drivers;
-#[cfg(feature = "windivert")]
-pub mod firewall;
-#[cfg(feature = "windivert")]
-pub mod lease;
 pub mod loopback;
 pub mod nat_sessions;
 pub mod observation;
@@ -26,8 +14,6 @@ pub mod process_events;
 pub mod processes;
 pub mod service_catalog;
 pub mod sharing;
-#[cfg(feature = "windivert")]
-pub mod socket_events;
 
 use crate::{Error, Result};
 use std::os::windows::io::{FromRawHandle, OwnedHandle};

@@ -25,7 +25,7 @@ function graph(): GraphState {
     edges: [edge('tun', 'traffic', 'direct')],
   };
 }
-it('new TUN captures both address families without a proxy or WinDivert input', () => {
+it('new TUN captures both address families without a proxy input', () => {
   const g = graph();
   expect(getOutputPorts('tun-inbound')).toEqual(['traffic', 'dns']);
   expect(inboundPreview(g.nodes[0].data)).toMatchObject({

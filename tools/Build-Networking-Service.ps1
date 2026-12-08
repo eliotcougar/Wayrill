@@ -46,21 +46,9 @@ function Remove-PackageStage([string]$Path) {
     }
 }
 $OutputDirectory=$taskStage
-$taskDownload=Join-Path $taskCacheRoot 'downloads\service'
-$taskAssets=Join-Path $taskCacheRoot 'service-deps'
-New-Item -ItemType Directory -Path $taskDownload,$taskAssets,$OutputDirectory -Force | Out-Null
+New-Item -ItemType Directory -Path $OutputDirectory -Force | Out-Null
 try {
-$taskDependency=$taskDependencies.winDivert
-$taskZip=Join-Path $taskDownload ('winDivert-'+$taskDependency.version+'.zip')
-$taskDivertCache=Join-Path $taskAssets 'winDivert'
-if (-not (Test-Path -LiteralPath (Join-Path $taskDivertCache $taskDependency.archiveSha256.ToLowerInvariant())) -and
-    -not (Test-Path -LiteralPath $taskZip)) {
-    & $CurlPath --fail --location --silent --show-error $taskDependency.url --output $taskZip
-    if ($LASTEXITCODE -ne 0) { throw 'WinDivert download failed.' }
-}
-$taskDivertPackage=& (Join-Path $PSScriptRoot 'Get-PinnedDependency.ps1') -Archive $taskZip -ArchiveHash $taskDependency.archiveSha256 -CacheRoot $taskDivertCache
-New-Item -ItemType Directory -Path (Join-Path $OutputDirectory 'windivert') -Force | Out-Null
-& (Join-Path $PSScriptRoot 'Build-Capture.ps1') -SkipTests:$SkipTests -OutputDirectory (Join-Path $OutputDirectory 'capture')
+& (Join-Path $PSScriptRoot 'Build-Capture.ps1') -SkipTests:$SkipTests -OutputDirectory (Join-Path $OutputDirectory 'attribution')
 & (Join-Path $PSScriptRoot 'Build-Timezone.ps1') -OutputDirectory (Join-Path $OutputDirectory 'timezone') -CurlPath $CurlPath
 & (Join-Path $PSScriptRoot "Build-XrayCores.ps1") -SkipTests:$SkipTests -CurlPath $CurlPath -TunOutputDirectory (Join-Path $OutputDirectory "tun-core") -MainOutputDirectory (Join-Path $OutputDirectory "xray")
 & (Join-Path $PSScriptRoot 'Check-Native.ps1') -Component service -SkipTests:$SkipTests -CurlPath $CurlPath
@@ -91,8 +79,6 @@ foreach($taskAsset in $taskDependencies.routingData.files) {
     if(Test-Path -LiteralPath $taskOldCopy) { Remove-Item -LiteralPath $taskOldCopy -Force }
 }
 Get-ChildItem -LiteralPath $taskRoutingAssets -File | Where-Object Extension -ne '.dat' | Copy-Item -Destination $taskRoutingNotices -Force
-$taskDivert=Join-Path $taskDivertPackage.Root 'WinDivert-2.2.2-A'
-Copy-Item -LiteralPath (Join-Path $taskDivert 'x64\WinDivert.dll'),(Join-Path $taskDivert 'x64\WinDivert64.sys'),(Join-Path $taskDivert 'LICENSE'),(Join-Path $taskDivert 'include\windivert.h') -Destination (Join-Path $OutputDirectory 'windivert') -Force
 Copy-Item -LiteralPath (Join-Path $taskService 'scripts'),(Join-Path $taskService 'THIRD-PARTY-NOTICES.md'),(Join-Path $taskService 'dependencies.json') -Destination $OutputDirectory -Recurse -Force
 $taskNoticePath=Join-Path $OutputDirectory 'THIRD-PARTY-NOTICES.md'
 $taskNotice=[IO.File]::ReadAllText($taskNoticePath).Replace('](../docs/','](docs/')

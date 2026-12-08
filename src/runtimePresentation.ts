@@ -115,12 +115,6 @@ export function runtimePresentation(
           ? 'Restoration needs attention; review ownership below'
           : 'User proxy settings · apps may bypass this proxy',
   };
-  const capture = {
-    value: current ? (snapshot.capture?.state ?? 'Not active') : 'Unknown',
-    detail: !current
-      ? unavailable
-      : `${snapshot.capture?.state === 'running' ? snapshot.capture.inputs.length : 0} active inputs · ${profileCurrent ? `${runtime.savedCapture?.inputs.filter((i) => i.source !== 'tun').length ?? 0} applied inputs` : 'applied scope refreshing'}`,
-  };
   const footer = !desktop
     ? 'Draft only · browser session'
     : !current
@@ -135,9 +129,8 @@ export function runtimePresentation(
     core,
     applied,
     proxy,
-    capture,
     draftState,
     footer,
-    description: `${recoveryLabel ? `${recoveryLabel}. ` : ''}${footer}. Windows proxy: ${proxy.value}. WinDivert capture: ${capture.value}. ${capture.detail}. Core state does not establish traffic flow.`,
+    description: `${recoveryLabel ? `${recoveryLabel}. ` : ''}${footer}. Windows proxy: ${proxy.value}. Core state does not establish traffic flow.`,
   };
 }

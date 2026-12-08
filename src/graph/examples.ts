@@ -68,11 +68,12 @@ function addDns(graph: GraphState, source: string, port = 'dns') {
   );
 }
 
-function createCaptureStarter(kind: 'tun-inbound' | 'windivert-inbound'): GraphState {
+function createTunStarter(): GraphState {
+  const kind = 'tun-inbound';
   const input = makeNode(kind, { x: 32, y: 64 }, 'capture');
   const direct = makeNode('direct-outbound', { x: 640, y: 64 }, 'direct');
   const graph: GraphState = {
-    name: `${kind === 'tun-inbound' ? 'TUN' : 'WinDivert'} · Direct`,
+    name: 'TUN · Direct',
     mainOutboundId: direct.id,
     nodes: [input, direct],
     edges: [wire(input.id, kind === 'tun-inbound' ? 'traffic' : 'data', direct.id)],
@@ -299,14 +300,7 @@ export const bundledExamples: readonly BundledExample[] = [
     label: 'TUN → Direct',
     category: 'starter',
     message: 'TUN starter loaded. Start routing to capture this PC.',
-    create: () => createCaptureStarter('tun-inbound'),
-  },
-  {
-    id: 'windivert',
-    label: 'WinDivert → Direct',
-    category: 'starter',
-    message: 'WinDivert starter loaded. Monitored adapters are set in System traffic capture.',
-    create: () => createCaptureStarter('windivert-inbound'),
+    create: () => createTunStarter(),
   },
   {
     id: 'traffic',

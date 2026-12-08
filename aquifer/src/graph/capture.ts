@@ -2,12 +2,10 @@ import { copyRoutingTrace } from './routingTrace';
 import { jsonArray, parseJson } from './xrayJson';
 import { isDisabledInbound } from './inboundState';
 import type { GraphState } from './types';
-import { RoutingPathError } from './routingPaths';
 import { intersectNativeProcesses } from '@wayrill/core/nativePredicates';
 import { LIMITS } from '../limits';
 import { readRuleTable } from './rules';
 
-export type { ApplicationSelector as CaptureSelector } from './applications';
 import {
   parseApplicationSelectors,
   nativeProcessSelectors,
@@ -16,14 +14,7 @@ import {
   processMaskPattern,
   type ApplicationSelector as CaptureSelector,
 } from './applications';
-export interface CaptureOptions {
-  interfaces: {
-    monitorNewInterfaces: boolean;
-    interfaces: { id: string; name: string; monitored: boolean }[];
-  };
-  bypassLocalTraffic: boolean;
-}
-export interface CapturePlan extends CaptureOptions {
+export interface CapturePlan {
   version: 2;
   tunSharing?: {
     tag: string;
@@ -34,55 +25,12 @@ export interface CapturePlan extends CaptureOptions {
     ipv6: boolean;
   };
   inputs: {
-    source?: 'tun';
+    source: 'tun';
     tag: string;
-    selectors: CaptureSelector[];
-    ports: string;
-    networks: string[];
     predicates: CaptureSelector[][];
     masks: string[];
   }[];
 }
-export const defaultCaptureOptions = (): CaptureOptions => ({
-  interfaces: { monitorNewInterfaces: true, interfaces: [] },
-  bypassLocalTraffic: true,
-});
-export function parseCaptureOptions(value: unknown): CaptureOptions {
-  if (!value || typeof value !== 'object') throw new Error('Invalid capture options.');
-  const v = value as CaptureOptions;
-  if (
-    typeof v.bypassLocalTraffic !== 'boolean' ||
-    !v.interfaces ||
-    typeof v.interfaces.monitorNewInterfaces !== 'boolean' ||
-    !jsonArray(v.interfaces.interfaces) ||
-    v.interfaces.interfaces.length > 1024
-  )
-    throw new Error('Invalid capture interface options.');
-  const ids = new Set<string>();
-  for (const item of v.interfaces.interfaces) {
-    if (
-      !item ||
-      typeof item.id !== 'string' ||
-      !item.id.trim() ||
-      item.id.length > 128 ||
-      typeof item.name !== 'string' ||
-      item.name.length > 512 ||
-      typeof item.monitored !== 'boolean' ||
-      ids.has(item.id.toLowerCase())
-    )
-      throw new Error('Invalid or duplicate capture interface choice.');
-    ids.add(item.id.toLowerCase());
-  }
-  return structuredClone(v);
-}
-export function orderedCaptureInbounds(graph: GraphState) {
-  return graph.nodes
-    .filter((n) => n.data.kind === 'windivert-inbound' && !isDisabledInbound(n.data))
-    .sort(
-      (a, b) => Number(a.data.settings.capturePriority) - Number(b.data.settings.capturePriority),
-    );
-}
-
 /** Only enabled traffic paths grant a shared filter access to capture metadata. */
 export function captureReachableFilters(graph: GraphState): Set<string> {
   const byId = new Map(graph.nodes.map((node) => [node.id, node]));
@@ -93,9 +41,7 @@ export function captureReachableFilters(graph: GraphState): Set<string> {
     edges.set(edge.source, outgoing);
   }
   const pending = graph.nodes.filter(
-    (node) =>
-      ['tun-inbound', 'windivert-inbound'].includes(node.data.kind) &&
-      !isDisabledInbound(node.data),
+    (node) => node.data.kind === 'tun-inbound' && !isDisabledInbound(node.data),
   );
   const filters = new Set<string>();
   while (pending.length) {
@@ -119,17 +65,11 @@ export function captureReachableFilters(graph: GraphState): Set<string> {
   return filters;
 }
 export function compileCapturePlan(graph: GraphState): CapturePlan | undefined {
-  const nodes = orderedCaptureInbounds(graph);
   const tuns = graph.nodes.filter(
     (n) => n.data.kind === 'tun-inbound' && !isDisabledInbound(n.data),
   );
   const shared = graph.nodes.find((n) => n.data.kind === 'ics-tun' && !isDisabledInbound(n.data));
-  if (!nodes.length && !tuns.length && !shared) return undefined;
-  if (nodes.length > 16)
-    throw new RoutingPathError(
-      nodes[16].id,
-      'Use at most 16 WinDivert capture inputs per running graph.',
-    );
+  if (!tuns.length && !shared) return undefined;
   return {
     version: 2,
     ...(shared
@@ -148,13 +88,9 @@ export function compileCapturePlan(graph: GraphState): CapturePlan | undefined {
           },
         }
       : {}),
-    ...(graph.captureOptions ?? defaultCaptureOptions()),
-    inputs: [...nodes, ...tuns].map((n) => ({
-      ...(n.data.kind === 'tun-inbound' ? { source: 'tun' as const } : {}),
+    inputs: tuns.map((n) => ({
+      source: 'tun',
       tag: String(n.data.settings.tag),
-      selectors: [],
-      ports: '',
-      networks: ['tcp', 'udp'],
       predicates: [],
       masks: ['0'],
     })),
@@ -162,7 +98,7 @@ export function compileCapturePlan(graph: GraphState): CapturePlan | undefined {
 }
 
 /** Keep Xray's first-match rules intact; carry every matching Windows predicate
- * in SOCKS user metadata instead of choosing a route prematurely in capture. */
+ * in TUN identity metadata so Xray chooses the route. */
 export function compileCaptureRouting(
   graph: GraphState,
   config: Record<string, unknown>,
@@ -173,7 +109,7 @@ export function compileCaptureRouting(
   if (!plan) {
     if (rules.some((r) => r._wayrillApplications))
       throw new Error(
-        'Windows apps, services and child-process conditions require a connected TUN or WinDivert source.',
+        'Windows apps, services and child-process conditions require a connected TUN source.',
       );
     return undefined;
   }
@@ -259,8 +195,6 @@ export function compileCaptureRouting(
   }
   if (new TextEncoder().encode(JSON.stringify(plan)).length > 2 * 1024 * 1024)
     throw new Error('Windows capture plan exceeds 2 MiB.');
-  plan.inputs = plan.inputs.filter(
-    (input) => input.source !== 'tun' || input.predicates.length > 0,
-  );
+  plan.inputs = plan.inputs.filter((input) => input.predicates.length > 0);
   return plan.inputs.length || plan.tunSharing ? plan : undefined;
 }

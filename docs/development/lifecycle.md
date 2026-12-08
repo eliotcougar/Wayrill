@@ -68,7 +68,7 @@ booleans. The shared policy is in `lifecycle.rs`.
 | Windows/service shutdown, Running intent | Retain | Retire; suspend sharing for recovery | Release |
 | Unexpected service exit, Running intent | Retain | Retire; suspend sharing for recovery | Release |
 | Replace, preserve network | Retain | Retain network; replace runtime | Retain until commit |
-| Replace, reconfigure | Retain | Retain WinDivert handle; reconfigure TUN network | Retain until commit |
+| Replace, reconfigure | Retain | Reconfigure TUN network | Retain until commit |
 | Replace, resolve endpoints | Retain | Retire capture before native DNS; suspend sharing | Retain until commit |
 | Main-core fault | Retain | Retain healthy workers and network | Retain |
 | Capture, TUN or network fault | Retain | Retire dependent routing; suspend sharing for recovery | Retain healthy authority for recovery |
@@ -96,7 +96,7 @@ native DNS after retiring capture. Only rollback of the previous live runtime
 uses its resolved hosts. Explicit host rules remain part of the applied graph.
 
 This remains an application router rather than an atomic firewall boundary.
-Ending TUN or WinDivert capture can release applications to Windows networking.
+Ending TUN capture can release applications to Windows networking.
 Retained proxy assignments do not establish that all applications are contained.
 ICS has an independent persistent WFP forwarding boundary: packets arriving on
 the selected private adapter may be forwarded only to the owned sharing TUN.

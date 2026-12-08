@@ -79,12 +79,8 @@ $env:WAYRILL_CURL = 'C:\path\to\curl-mingw\curl.exe'
 pwsh -NoProfile -File tools/Build-Windows.ps1
 ```
 
-Some security policies quarantine capture-driver archives. Review any detection
-against the official release under your machine's policy, or use the isolated
-GitHub build workflow. The scripts do not change antivirus exclusions.
-
-The build downloads pinned Xray source, Go, Wintun and WinDivert inputs.
-It verifies those hashes, builds both custom cores and capture workers, runs
+The build downloads pinned Xray source, Go and Wintun inputs.
+It verifies those hashes, builds both custom cores and the attribution worker, runs
 ordinary checks, maintained core-extension regressions and executable-backed
 compatibility tests, then packages the service and
 desktop installer. No running Wayrill, credentials or VM is required. Building

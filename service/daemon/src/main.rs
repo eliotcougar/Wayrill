@@ -5,8 +5,6 @@ mod browser_timezone;
 mod capture;
 mod diagnostics;
 mod display_names;
-mod divert;
-mod driver;
 mod events;
 mod fakedns;
 mod geodata;
@@ -82,38 +80,6 @@ const MAX_KERNEL_REQUESTS: usize = MAX_PIPE_CLIENTS / 2;
 define_windows_service!(ffi_service_main, service_main);
 fn main() {
     let args: Vec<String> = std::env::args().collect();
-    if args.get(1).map(String::as_str) == Some(wayrill_protocol::windivert::REMOVE_EXTERNAL_FLAG) {
-        use wayrill_protocol::windivert::{REGISTRATION_CHANGED, REMOVAL_PENDING};
-        let result = match args.get(2..).unwrap_or_default() {
-            [name, expected] => std::env::current_exe()
-                .map_err(|error| ApiError::io("Locate the installed driver package", error))
-                .and_then(|exe| {
-                    let root = exe.parent().ok_or_else(|| {
-                        ApiError::new(
-                            "DRIVER_STATE",
-                            "Cannot locate the installed driver package.",
-                        )
-                    })?;
-                    driver::Driver::new(root.join("windivert")).uninstall_external(name, expected)
-                }),
-            _ => Err(ApiError::new(
-                "INVALID_PARAMS",
-                "A registration name and version are required.",
-            )),
-        };
-        let code = match result {
-            Ok(false) => 0,
-            Ok(true) => REMOVAL_PENDING,
-            Err(error) if error.code == "DRIVER_CONFLICT" || error.code == "DRIVER_REMOVING" => {
-                REGISTRATION_CHANGED
-            }
-            Err(error) => {
-                eprintln!("{}", error.message);
-                1
-            }
-        };
-        std::process::exit(code as i32);
-    }
     if args.len() == 2 && args[1] == "--subscription-worker" {
         use std::io::Read;
         let mut bytes = Vec::new();
@@ -949,9 +915,8 @@ async fn client(
                         let _: kernel::Empty = wayrill_protocol::params(request.params)?;
                         let root = state.attribution_root();
                         drop(state);
-                        let result = capture::Worker::spawn_attribution(&root)?
-                            .call("catalog", json!({"ownerSid":owner}))?;
-                        return lock_state(&k)?.decorate_catalog(result);
+                        return capture::Worker::spawn_attribution(&root)?
+                            .call("catalog", json!({"ownerSid":owner}));
                     }
                     if request.method == "subscriptions.timezoneChoices" {
                         let subscriptions = state.subscriptions.clone();

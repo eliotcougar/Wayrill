@@ -311,17 +311,6 @@ export default function useGraphEditor(
         node.data.settings.tag = uniqueOutboundTag(String(node.data.settings.tag), graph.nodes);
       if (isInboundKind(kind) || kind === 'xray-inbound')
         node.data.settings.tag = uniqueInboundTag(String(node.data.settings.tag), graph.nodes);
-      if (kind === 'windivert-inbound') {
-        const ports = new Set(
-          graph.nodes
-            .filter((n) => isInboundKind(n.data.kind))
-            .map((n) => Number(n.data.settings.port)),
-        );
-        let port = Number(node.data.settings.port);
-        while (ports.has(port) && port < 65535) port++;
-        if (ports.has(port)) throw new Error('Choose an available private relay port.');
-        node.data.settings.port = port;
-      }
       return {
         ...graph,
         ...(graph.xray && kind === 'xray-dns'

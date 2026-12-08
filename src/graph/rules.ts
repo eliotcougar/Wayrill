@@ -92,7 +92,7 @@ export const routingConditionFields = [
   {
     key: 'process',
     label: 'Process names',
-    hint: 'Executable names, absolute paths or folders. Child processes, Windows apps and services use TUN or WinDivert.',
+    hint: 'Executable names, absolute paths or folders. Child processes, Windows apps and services use TUN.',
     list: true,
   },
   { key: 'localIP', label: 'Local inbound IPs', hint: 'One IP or CIDR per line', list: true },
@@ -562,7 +562,7 @@ export function captureRuleVariants(
   if (scope === 'capture') return fieldVariants(rule, captureRuleFields(rule, true));
   if (scope === 'native' && hasCaptureOnlyApplications(rule))
     throw new Error(
-      `${rule.name}: package, service and child-process matching requires TUN or WinDivert capture connected to this filter.`,
+      `${rule.name}: package, service and child-process matching requires TUN capture connected to this filter.`,
     );
   return fieldVariants(rule, captureRuleFields(rule));
 }

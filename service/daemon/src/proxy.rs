@@ -580,7 +580,6 @@ impl ProxyManager {
     pub fn requested(
         request: &crate::system_settings::Request,
         config: &Value,
-        plan: Option<&crate::capture::Plan>,
     ) -> Result<ProxySettings> {
         crate::system_settings::validate(request)?;
         let manual = request.mode == "proxy";
@@ -593,7 +592,7 @@ impl ProxyManager {
             server: if manual {
                 format!(
                     "127.0.0.1:{}",
-                    crate::system_settings::port(config, plan, &request.input_tag, false)?
+                    crate::system_settings::port(config, &request.input_tag, false)?
                 )
             } else {
                 String::new()
@@ -620,15 +619,14 @@ impl ProxyManager {
         &mut self,
         requests: &[crate::system_settings::Request],
         config: &Value,
-        plan: Option<&crate::capture::Plan>,
     ) -> Result<()> {
         self.check_owned()?;
         for request in requests {
             if request.channel == crate::system_native::Channel::Wininet {
-                Self::requested(request, config, plan)?;
+                Self::requested(request, config)?;
             } else {
                 self.extras
-                    .preflight(std::slice::from_ref(request), config, plan)?;
+                    .preflight(std::slice::from_ref(request), config)?;
             }
         }
         Ok(())
@@ -637,10 +635,9 @@ impl ProxyManager {
         &mut self,
         request: crate::system_settings::Request,
         config: &Value,
-        plan: Option<&crate::capture::Plan>,
     ) -> Result<()> {
         if request.channel != crate::system_native::Channel::Wininet {
-            return self.extras.set(request, config, plan);
+            return self.extras.set(request, config);
         }
         self.recover_scope(true)?;
         let current = self.current()?;
@@ -657,7 +654,7 @@ impl ProxyManager {
                 "External Windows proxy changes were preserved. Restore or keep external settings first.",
             ));
         }
-        let mut next = Self::requested(&request, config, plan)?;
+        let mut next = Self::requested(&request, config)?;
         next.scope = current.scope;
         self.replace(current, next, previous, Some(request))
     }
@@ -816,7 +813,6 @@ impl ProxyManager {
         &mut self,
         requests: &[crate::system_settings::Request],
         config: &Value,
-        plan: Option<&crate::capture::Plan>,
     ) -> Result<()> {
         for request in requests {
             if request.channel == crate::system_native::Channel::Wininet {
@@ -833,11 +829,10 @@ impl ProxyManager {
                     continue;
                 };
                 request.expected_version = crate::system_settings::version(&current);
-                let result = self.set_capture(request, config, plan);
+                let result = self.set_capture(request, config);
                 crate::system_settings::routing_read(user, result, &mut self.user_deferred)?;
             } else {
-                self.extras
-                    .reapply(std::slice::from_ref(request), config, plan)?;
+                self.extras.reapply(std::slice::from_ref(request), config)?;
             }
         }
         Ok(())
@@ -846,11 +841,7 @@ impl ProxyManager {
     pub(crate) fn user_deferred(&self) -> bool {
         self.user_deferred || self.extras.user_deferred()
     }
-    pub(crate) fn reconcile_user(
-        &mut self,
-        config: &Value,
-        plan: Option<&crate::capture::Plan>,
-    ) -> Result<()> {
+    pub(crate) fn reconcile_user(&mut self, config: &Value) -> Result<()> {
         let own = (|| {
             if !self.user_deferred {
                 return Ok(());
@@ -867,12 +858,12 @@ impl ProxyManager {
             };
             if let Some(mut request) = lease.binding.clone() {
                 request.expected_version = crate::system_settings::version(&current);
-                self.set_capture(request, config, plan)?;
+                self.set_capture(request, config)?;
             }
             self.user_deferred = false;
             Ok(())
         })();
-        let extra = self.extras.reconcile_user(config, plan);
+        let extra = self.extras.reconcile_user(config);
         let mut cleanup = crate::lifecycle::Cleanup::default();
         cleanup.record("deferred Windows proxy", own);
         cleanup.record("deferred user settings", extra);
@@ -1108,11 +1099,11 @@ mod tests {
     fn wininet_bypass_is_canonical_for_manual_proxy_and_absent_for_pac() {
         let mut request:crate::system_settings::Request=serde_json::from_value(json!({"channel":"wininet","inputTag":"local-http","bypass":"localhost, 例子.test;*.пример.test"})).unwrap();
         let manual =
-            ProxyManager::requested(&request, &wayrill_protocol::direct_example(), None).unwrap();
+            ProxyManager::requested(&request, &wayrill_protocol::direct_example()).unwrap();
         assert_eq!(manual.bypass, "localhost;例子.test;*.пример.test");
         request.mode = "automatic".into();
         request.auto_detect = true;
-        assert!(ProxyManager::requested(&request, &json!({}), None)
+        assert!(ProxyManager::requested(&request, &json!({}))
             .unwrap()
             .bypass
             .is_empty());
@@ -1120,7 +1111,7 @@ mod tests {
     #[test]
     fn requested_pac_is_safe_for_the_native_windows_code_page() {
         let request=serde_json::from_value(json!({"channel":"wininet","mode":"automatic","pacUrl":"http://пример.example/代理-тест.pac","autoDetect":true})).unwrap();
-        let settings = ProxyManager::requested(&request, &json!({}), None).unwrap();
+        let settings = ProxyManager::requested(&request, &json!({})).unwrap();
         assert!(settings
             .auto_config_url
             .starts_with("http://пример.example/"));

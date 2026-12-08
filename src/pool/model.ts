@@ -312,7 +312,6 @@ export function readPortableGraph(
   if (
     graph.xray ||
     graph.poolId ||
-    graph.captureOptions ||
     graph.nodes.some((node) => isGraphInbound(node.data.kind)) ||
     (roles
       ? graph.nodes.some((node) => node.data.kind === placeholderKind) ||
@@ -844,7 +843,6 @@ export function preparePoolWorkspace(
           local?.poolId !== recipient && local?.defaults?.localPoolSettings
             ? { ...local.defaults, localPoolSettings: undefined }
             : (local?.defaults ?? device.defaults ?? factoryDefaults()),
-        captureOptions: device.captureOptions,
         mainOutboundId: shared.mainOutboundId,
         nodes,
         edges: [

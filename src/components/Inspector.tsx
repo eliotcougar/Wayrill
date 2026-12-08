@@ -87,7 +87,6 @@ function editorAction(data: RuleNodeData): string | null {
       : data.kind === 'xray-dns'
         ? 'Edit DNS handler…'
         : 'Edit DNS servers…';
-  if (data.kind === 'windivert-inbound') return 'Edit adapters…';
   if (data.kind === 'proxy-chain') return 'Edit proxy chain…';
   if (isPolicyKind(data.kind))
     return data.kind === 'policy-group' ? 'Edit policy group…' : 'Edit observatory…';
@@ -206,17 +205,13 @@ export default function Inspector({
             isFieldVisible(field, node.data.settings) &&
             field.key !== 'tag' &&
             !(autoFakeRecovery && field.key === 'sniffFakeDns') &&
-            (node.data.kind === 'windivert-inbound'
-              ? ['port', 'capturePriority'].includes(field.key) ||
-                !!field.section?.startsWith('sniffing') ||
-                field.section === 'dnsClassification'
-              : !isProtocolKind(node.data.kind) &&
-                !isNativeConfigEditor(node.data.kind) &&
-                !isPolicyKind(node.data.kind) &&
-                node.data.kind !== 'proxy-chain' &&
-                !isDnsEditor(node.data) &&
-                node.data.kind !== 'fakedns' &&
-                !isRuleTableKind(node.data.kind)),
+            !isProtocolKind(node.data.kind) &&
+            !isNativeConfigEditor(node.data.kind) &&
+            !isPolicyKind(node.data.kind) &&
+            node.data.kind !== 'proxy-chain' &&
+            !isDnsEditor(node.data) &&
+            node.data.kind !== 'fakedns' &&
+            !isRuleTableKind(node.data.kind),
         )
       : [];
   const renderField = (field: SettingDefinition) => {

@@ -35,13 +35,12 @@ fn start(version: u8) -> Vec<u8> {
     bytes
 }
 #[test]
-fn every_supported_start_version_preserves_filetime_qpc_unicode_and_sequences() {
+fn every_supported_start_version_preserves_filetime_unicode_and_sequences() {
     for version in 0..=4 {
         let bytes = start(version);
         let process = process_event::decode(
             1,
             version,
-            456,
             &bytes,
             |p| Some(p.into()),
             |p| Some(format!("family:{p}")),
@@ -50,7 +49,7 @@ fn every_supported_start_version_preserves_filetime_qpc_unicode_and_sequences() 
         assert_eq!(process.key.pid, 41);
         assert_eq!(process.key.started, 1000);
         assert_eq!(process.parent_pid, 10);
-        assert_eq!(process.started_at, 456);
+        assert!(process.saw_start_event);
         assert_eq!(process.name, "client.exe");
         assert_eq!(process.path.as_deref(), Some("C:\\Путь🌍\\client.exe"));
         assert_eq!(process.sequence, if version >= 3 { 123 } else { 0 });
@@ -68,7 +67,6 @@ fn every_supported_start_version_preserves_filetime_qpc_unicode_and_sequences() 
                 process_event::decode(
                     1,
                     version,
-                    456,
                     &bytes[..size],
                     |p| Some(p.into()),
                     |p| Some(p.into())
@@ -91,7 +89,6 @@ fn stop_records_are_sparse_and_preserve_native_generation() {
         let process = process_event::decode(
             2,
             version,
-            999,
             &bytes,
             |_| panic!("stop must not resolve paths"),
             |_| panic!("stop must not resolve packages"),
@@ -99,21 +96,20 @@ fn stop_records_are_sparse_and_preserve_native_generation() {
         .unwrap();
         assert_eq!(process.key.started, 1000);
         assert_eq!(process.exited, Some(2000));
-        assert_eq!(process.exited_at, Some(999));
         assert!(process.name.is_empty());
         assert!(process.path.is_none());
     }
 }
 #[test]
 fn unknown_schema_sid_truncation_and_pid_overflow_fail_closed() {
-    assert!(process_event::decode(1, 5, 0, &[], |_| None, |_| None)
+    assert!(process_event::decode(1, 5, &[], |_| None, |_| None)
         .unwrap_err()
         .0
         .contains("Unsupported"));
     let mut bytes = start(4);
     bytes[..4].copy_from_slice(&u32::MAX.to_le_bytes());
-    assert!(process_event::decode(1, 4, 0, &bytes, |_| None, |_| None).is_err());
+    assert!(process_event::decode(1, 4, &bytes, |_| None, |_| None).is_err());
     let mut bytes = start(4);
     bytes[49] = 255;
-    assert!(process_event::decode(1, 4, 0, &bytes, |_| None, |_| None).is_err());
+    assert!(process_event::decode(1, 4, &bytes, |_| None, |_| None).is_err());
 }

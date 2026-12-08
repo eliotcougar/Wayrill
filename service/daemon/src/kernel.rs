@@ -5,7 +5,6 @@ use crate::lifecycle::{
 mod activation;
 use crate::{
     capture::{self, Plan},
-    divert::DivertManager,
     events::Events,
     native::{validate_core, CoreIdentity, CoreProcess},
     proxy::ProxyManager,
@@ -107,19 +106,14 @@ struct ActivateInput {
 }
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct Checkpoint {
-    previous: Option<Profile>,
+struct Checkpoint<P = Profile> {
+    previous: Option<P>,
     next_revision: u64,
 }
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct Revision {
     revision: u64,
-}
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Port {
-    port: u16,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -171,10 +165,7 @@ pub struct Kernel {
     generation: u64,
     last_error: Option<ApiError>,
     pub proxy: ProxyManager,
-    divert: DivertManager,
-    capture: capture::Manager,
-    driver: crate::driver::Driver,
-    runtime_capture: Option<Value>,
+
     pub events: Arc<Events>,
     started: Instant,
     shutting_down: bool,
@@ -191,19 +182,36 @@ fn advance_revision(revision: u64) -> Result<u64> {
         )
     })
 }
-fn stored_profile(value: Value) -> Result<Profile> {
-    let mut profile: Profile = serde_json::from_value(value.clone())
-        .map_err(|e| ApiError::new("STATE_INTEGRITY", format!("Invalid protected profile: {e}")))?;
+fn stored_profile(mut value: Value) -> Result<Profile> {
     let stored_hash = if value["capture"].is_null() {
         config_hash(&value["config"])
     } else {
         config_hash(&json!({"config":value["config"],"capture":value["capture"]}))
     };
-    if stored_hash != profile.hash {
+    if value["hash"].as_str() != Some(&stored_hash) {
         return Err(ApiError::new(
             "STATE_INTEGRITY",
             "Protected profile hash mismatch.",
         ));
+    }
+    let retired = capture::retire_unsupported_inputs(&mut value);
+    if !retired.is_empty()
+        && value["config"]["inbounds"]
+            .as_array()
+            .is_some_and(Vec::is_empty)
+    {
+        return Err(ApiError::new(
+            "CAPTURE_RETIRED",
+            "The applied graph used a retired capture input. Add and connect a TUN adapter or proxy inbound before starting routing.",
+        ));
+    }
+    let mut profile: Profile = serde_json::from_value(value)
+        .map_err(|e| ApiError::new("STATE_INTEGRITY", format!("Invalid protected profile: {e}")))?;
+    if !retired.is_empty() {
+        profile
+            .display_names
+            .inbound
+            .retain(|tag, _| !retired.contains(tag));
     }
     profile.hash = profile_hash(&profile.config, profile.capture.as_ref());
     Ok(profile)
@@ -211,10 +219,8 @@ fn stored_profile(value: Value) -> Result<Profile> {
 // Keep the API available when only the saved runtime profile is damaged. The
 // original file remains untouched until the owner applies a new valid graph.
 // Exact bytes are preserved separately before permitting that replacement.
-fn load_profile(
-    path: &std::path::Path,
-    owner: &str,
-) -> Result<(Option<Profile>, u64, Option<ApiError>)> {
+type LoadedProfile = (Option<Profile>, u64, Option<ApiError>);
+fn load_profile(path: &std::path::Path, owner: &str) -> Result<LoadedProfile> {
     let bytes = match std::fs::read(path) {
         Ok(bytes) => bytes,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok((None, 0, None)),
@@ -247,47 +253,44 @@ fn load_profile(
         .and_then(stored_profile);
     match loaded {
         Ok(profile) => Ok((Some(profile), revision, None)),
-        Err(error) => {
-            let backup = path.with_file_name(format!(
-                "profile-recovery-{}.json",
-                crate::system_native::hex(&Sha256::digest(&bytes))
-            ));
-            // An existing backup is accepted only when it is byte-for-byte equal.
-            // A failed backup must not permit an unprotected replacement.
-            match std::fs::read(&backup) {
-                Ok(saved) if saved == bytes => {}
-                Ok(_) => {
-                    return Err(ApiError::new(
-                        "STATE_INTEGRITY",
-                        "The protected recovery copy differs from the saved profile.",
-                    ));
-                }
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                    storage::write_bytes(&backup, &bytes)?;
-                }
-                Err(error) => return Err(ApiError::io("Read profile recovery copy", error)),
-            }
-            Ok((
-                None,
-                revision,
-                Some(ApiError::new(
-                    "STATE_INTEGRITY",
-                    format!(
-                        "{} Routing is stopped. Open your saved graph, run Check and Validate, then Start to apply it and restore routing. The original profile was preserved at {}.",
-                        error.message,
-                        backup.display()
-                    ),
-                )),
-            ))
-        }
+        Err(error) => Ok((None, revision, Some(preserve_profile(path, &bytes, error)?))),
     }
 }
-fn stored_checkpoint(mut value: Value) -> Result<Checkpoint> {
-    if !value["previous"].is_null() {
-        value["previous"] = serde_json::to_value(stored_profile(value["previous"].take())?)
-            .map_err(|e| ApiError::io("Normalize protected checkpoint", e))?;
+fn preserve_profile(path: &std::path::Path, bytes: &[u8], error: ApiError) -> Result<ApiError> {
+    let backup = path.with_file_name(format!(
+        "profile-recovery-{}.json",
+        crate::system_native::hex(&Sha256::digest(bytes))
+    ));
+    // A replacement may proceed only after the old profile is recoverable.
+    match std::fs::read(&backup) {
+        Ok(saved) if saved == bytes => {}
+        Ok(_) => {
+            return Err(ApiError::new(
+                "STATE_INTEGRITY",
+                "The protected recovery copy differs from the saved profile.",
+            ));
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            storage::write_bytes(&backup, bytes)?;
+        }
+        Err(error) => return Err(ApiError::io("Read profile recovery copy", error)),
     }
-    serde_json::from_value(value).map_err(|e| ApiError::io("Read activation checkpoint", e))
+    let (code, guidance) = if error.code == "CAPTURE_RETIRED" {
+        ("CAPTURE_RETIRED", "Routing is stopped.")
+    } else {
+        (
+            "STATE_INTEGRITY",
+            "Routing is stopped. Open your saved graph, run Check and Validate, then Start to apply it and restore routing.",
+        )
+    };
+    Ok(ApiError::new(
+        code,
+        format!(
+            "{} {guidance} The original profile was preserved at {}.",
+            error.message,
+            backup.display()
+        ),
+    ))
 }
 #[cfg(test)]
 use crate::resource_rules::uses_resources;
@@ -305,52 +308,51 @@ fn require_recovered(profile_path: &std::path::Path) -> Result<()> {
 fn recover_checkpoint(
     profile_path: &std::path::Path,
     owner: &str,
-    profile: &mut Option<Profile>,
-    empty_revision: &mut u64,
-) -> Result<bool> {
+    current_revision: u64,
+) -> Result<Option<LoadedProfile>> {
     let checkpoint_path = profile_path.with_file_name("activation-rollback.json");
     let revision_path = profile_path.with_file_name("revision-floor.json");
-    let Some(checkpoint) = storage::read::<Value>(&checkpoint_path)?
-        .map(stored_checkpoint)
-        .transpose()?
-    else {
-        return Ok(false);
+    let Some(checkpoint) = storage::read::<Checkpoint<Value>>(&checkpoint_path)? else {
+        return Ok(None);
     };
-    if let Some(mut previous) = checkpoint.previous {
-        if previous.owner_sid != owner
-            || profile_hash(&previous.config, previous.capture.as_ref()) != previous.hash
-        {
+    let revision = advance_revision(current_revision.max(checkpoint.next_revision))?;
+    let (profile, recovery) = if let Some(mut saved) = checkpoint.previous {
+        if saved["ownerSid"].as_str() != Some(owner) {
             return Err(ApiError::new(
                 "STATE_INTEGRITY",
-                "Activation checkpoint does not match its owner or hash.",
+                "Activation checkpoint does not match its owner.",
             ));
         }
-        normalize_config(previous.config.clone())?;
-        previous.display_names.validate(&previous.config)?;
-        capture::validate(previous.capture.as_ref(), &previous.config)?;
-        previous.revision = advance_revision(
-            profile
-                .as_ref()
-                .map(|p| p.revision)
-                .unwrap_or(0)
-                .max(*empty_revision)
-                .max(checkpoint.next_revision),
-        )?;
-        storage::write(profile_path, &previous)?;
-        *profile = Some(previous);
+        match stored_profile(saved.clone()) {
+            Ok(mut previous) => {
+                normalize_config(previous.config.clone())?;
+                previous.display_names.validate(&previous.config)?;
+                capture::validate(previous.capture.as_ref(), &previous.config)?;
+                previous.revision = revision;
+                storage::write(profile_path, &previous)?;
+                (Some(previous), None)
+            }
+            Err(error) if error.code == "CAPTURE_RETIRED" => {
+                // Finish rollback without reviving an unsupported listener.
+                // Preserve the authenticated checkpoint profile and keep it on
+                // disk so the next service start reports the same recovery.
+                let original = serde_json::to_vec(&saved)
+                    .map_err(|e| ApiError::io("Preserve activation checkpoint", e))?;
+                let recovery = preserve_profile(profile_path, &original, error)?;
+                saved["revision"] = json!(revision);
+                storage::write(profile_path, &saved)?;
+                (None, Some(recovery))
+            }
+            Err(error) => return Err(error),
+        }
     } else {
-        *empty_revision = advance_revision(
-            (*empty_revision)
-                .max(profile.as_ref().map(|p| p.revision).unwrap_or(0))
-                .max(checkpoint.next_revision),
-        )?;
-        storage::write(&revision_path, empty_revision)?;
+        storage::write(&revision_path, &revision)?;
         storage::remove(profile_path)?;
-        *profile = None;
-    }
+        (None, None)
+    };
 
     storage::remove(&checkpoint_path)?;
-    Ok(true)
+    Ok(Some((profile, revision, recovery)))
 }
 fn profile_hash(config: &Value, capture: Option<&Plan>) -> String {
     if let Some(plan) = capture {
@@ -453,23 +455,15 @@ impl Kernel {
         self.subscription_source_graph()
     }
     pub(crate) fn attribution_root(&self) -> PathBuf {
-        self.capture.attribution_root()
+        self.exe
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .join("attribution")
     }
-    pub(crate) fn decorate_catalog(&self, mut result: Value) -> Result<Value> {
-        let excluded = self.tun.excluded_capture_interfaces()?;
-        if let Some(adapters) = result["interfaces"].as_array_mut() {
-            for adapter in adapters {
-                let owned = adapter["id"].as_str().is_some_and(|id| {
-                    excluded
-                        .iter()
-                        .any(|ours| ours.eq_ignore_ascii_case(id.trim_matches(['{', '}'])))
-                });
-                adapter["captureExcluded"] = json!(owned);
-            }
-        }
-        result["captureInterfaces"] = json!(self.capture.catalog_interfaces());
-        result["excludedCaptureInterfaces"] = json!(excluded);
-        Ok(result)
+    fn attribution_once(&self, method: &str, data: Value) -> Result<Value> {
+        capture::Worker::spawn_attribution(&self.attribution_root())?.call(method, data)
     }
     pub(crate) fn validate_pool_resources(&mut self, config: &Value) -> Result<()> {
         let projection = self.resources.project(config)?;
@@ -573,8 +567,8 @@ impl Kernel {
         let mut empty_revision = storage::read::<u64>(&revision_path)?
             .unwrap_or(0)
             .max(saved_revision);
-        if recover_checkpoint(&profile_path, &owner, &mut profile, &mut empty_revision)? {
-            profile_recovery = None;
+        if let Some(recovered) = recover_checkpoint(&profile_path, &owner, empty_revision)? {
+            (profile, empty_revision, profile_recovery) = recovered;
             events.publish(
                 "config.recovered",
                 json!({"revision":profile.as_ref().map(|p|p.revision),"coreStopped":true}),
@@ -674,13 +668,7 @@ impl Kernel {
             lifecycle: None,
             generation: 0,
             last_error: None,
-            divert: DivertManager::new(base.join("windivert")),
-            driver: crate::driver::Driver::new(base.join("windivert")),
-            runtime_capture: None,
-            capture: capture::Manager::new(
-                base.join("capture"),
-                data.join("capture-interfaces.json"),
-            )?,
+
             events,
             started: Instant::now(),
             shutting_down: false,
@@ -744,10 +732,10 @@ impl Kernel {
             .unwrap_or(Value::Null)
     }
     pub fn snapshot(&self) -> Value {
-        json!({"appProtection":self.protection.summary(),"serviceVersion":env!("CARGO_PKG_VERSION"),"apiVersion":1,"instanceId":self.events.instance_id,"ownerSid":self.owner,"uptimeSeconds":self.started.elapsed().as_secs(),"config":{"present":self.profile.is_some(),"revision":self.revision(),"sha256":self.profile.as_ref().map(|p|&p.hash),"recoveryError":self.profile_recovery},"startup":self.startup.snapshot(self.recovery.boot_waiting()),"lifecycle":self.lifecycle,"recovery":self.recovery.snapshot(),"core":{"userSid":self.core.as_ref().map(|c|&c.user_sid),"state":self.core_state,"failureSource":self.health_fault,"pid":self.core.as_ref().map(|c|c.pid),"generation":self.generation,"version":crate::native::XRAY_VERSION,"lastError":self.last_error},"winDivert":self.divert.status(),"capture":self.capture.status(),"tun":self.tun.status(),"fakeDns":self.fake_dns_status(),"network":self.network.snapshot(),"tunAdapters":self.tun.adapter_preferences().ok(),"systemProxy":self.proxy.status(),"systemCapture":self.proxy.extras.summary(),"userSettings":{"waitingForUser":self.proxy.user_deferred(),"lastError":self.user_settings_error.as_ref().filter(|_|self.proxy.user_deferred())},"traffic":self.statistics.snapshot(),"observation":self.observation.as_ref().filter(|(generation, time, _)| *generation == self.generation && self.core_state == CoreState::Running && time.elapsed() < Duration::from_secs(10)).map(|(_, _, value)| value),"resources":self.resource_status()})
+        json!({"appProtection":self.protection.summary(),"serviceVersion":env!("CARGO_PKG_VERSION"),"apiVersion":1,"instanceId":self.events.instance_id,"ownerSid":self.owner,"uptimeSeconds":self.started.elapsed().as_secs(),"config":{"present":self.profile.is_some(),"revision":self.revision(),"sha256":self.profile.as_ref().map(|p|&p.hash),"recoveryError":self.profile_recovery},"startup":self.startup.snapshot(self.recovery.boot_waiting()),"lifecycle":self.lifecycle,"recovery":self.recovery.snapshot(),"core":{"userSid":self.core.as_ref().map(|c|&c.user_sid),"state":self.core_state,"failureSource":self.health_fault,"pid":self.core.as_ref().map(|c|c.pid),"generation":self.generation,"version":crate::native::XRAY_VERSION,"lastError":self.last_error},"tun":self.tun.status(),"fakeDns":self.fake_dns_status(),"network":self.network.snapshot(),"tunAdapters":self.tun.adapter_preferences().ok(),"systemProxy":self.proxy.status(),"systemCapture":self.proxy.extras.summary(),"userSettings":{"waitingForUser":self.proxy.user_deferred(),"lastError":self.user_settings_error.as_ref().filter(|_|self.proxy.user_deferred())},"traffic":self.statistics.snapshot(),"observation":self.observation.as_ref().filter(|(generation, time, _)| *generation == self.generation && self.core_state == CoreState::Running && time.elapsed() < Duration::from_secs(10)).map(|(_, _, value)| value),"resources":self.resource_status()})
     }
     pub(crate) fn hello(&self) -> Value {
-        json!({"serviceVersion":env!("CARGO_PKG_VERSION"),"apiVersion":1,"instanceId":self.events.instance_id,"capabilities":["service.sync","subscriptions.service","subscriptions.replace","pool.managed","service.startup","resources.management","resources.browse","xray.lifecycle","routing.commandReceipts","xray.routingLive","routing.diagnostics","config.refreshOutbounds","windows.tun","windows.tun.adapters","windows.tun.applications","windows.tun.fakedns","windows.tun.nat","windows.tun.sharing","windows.ics.graph","xray.observatory","xray.statistics","xray.routingLog","routing.activity","companion.routes","xray.statistics.pages","xray.statistics.sorting","xray.statistics.reset","outbounds.testing","outbounds.interfaces","xray.nativeImport","xray.protocols","config.validate","config.apply","config.applyAndStart","config.displayNames","events.replay","windivert.sniffDiagnostic","windivert.routing","windivert.ruleProcesses","windows.catalog","windows.loopback","system.capture","system.capture.diagnostics","system.capture.scope","windivert.maintenance"],"notImplemented":["firewallRules","coreAutoUpdate","fullGraphCompilation"],"protocols":{"inbound":wayrill_protocol::INBOUND_PROTOCOLS,"outbound":wayrill_protocol::OUTBOUND_PROTOCOLS,"adapterRuntime":true},"maxFrameBytes":wayrill_protocol::MAX_FRAME,"maxConfigBytes":wayrill_protocol::MAX_CONFIG,"maxOutbounds":wayrill_protocol::MAX_OUTBOUNDS,"maxRoutingRules":wayrill_protocol::MAX_ROUTING_RULES})
+        json!({"serviceVersion":env!("CARGO_PKG_VERSION"),"apiVersion":1,"instanceId":self.events.instance_id,"capabilities":["service.sync","subscriptions.service","subscriptions.replace","pool.managed","service.startup","resources.management","resources.browse","xray.lifecycle","routing.commandReceipts","xray.routingLive","routing.diagnostics","config.refreshOutbounds","windows.tun","windows.tun.adapters","windows.tun.applications","windows.tun.fakedns","windows.tun.nat","windows.tun.sharing","windows.ics.graph","xray.observatory","xray.statistics","xray.routingLog","routing.activity","companion.routes","xray.statistics.pages","xray.statistics.sorting","xray.statistics.reset","outbounds.testing","outbounds.interfaces","xray.nativeImport","xray.protocols","config.validate","config.apply","config.applyAndStart","config.displayNames","events.replay","windows.catalog","windows.loopback","system.capture","system.capture.diagnostics","system.capture.scope"],"notImplemented":["firewallRules","coreAutoUpdate","fullGraphCompilation"],"protocols":{"inbound":wayrill_protocol::INBOUND_PROTOCOLS,"outbound":wayrill_protocol::OUTBOUND_PROTOCOLS,"adapterRuntime":true},"maxFrameBytes":wayrill_protocol::MAX_FRAME,"maxConfigBytes":wayrill_protocol::MAX_CONFIG,"maxOutbounds":wayrill_protocol::MAX_OUTBOUNDS,"maxRoutingRules":wayrill_protocol::MAX_ROUTING_RULES})
     }
     fn config_view(&self) -> Value {
         json!({"revision":self.revision(),"config":self.profile.as_ref().map(|p|&p.config),"capture":self.profile.as_ref().and_then(|p|p.capture.as_ref()),"displayNames":self.profile.as_ref().map(|p|&p.display_names)})
@@ -1300,9 +1288,7 @@ impl Kernel {
                 let p: ConfigInput = params(input)?;
                 let config = normalize_config(p.config)?;
                 capture::validate(p.capture.as_ref(), &config)?;
-                if let Some(plan) = &p.capture {
-                    self.capture.preflight(plan)?;
-                }
+
                 crate::tun::validate(&config)?;
                 let projection = self.resources.project(&config)?;
                 validate_core(&self.exe, self.identity(), &projection.config)?;
@@ -1338,9 +1324,7 @@ impl Kernel {
                 let config = normalize_config(p.config)?;
                 p.display_names.validate(&config)?;
                 capture::validate(p.capture.as_ref(), &config)?;
-                if let Some(plan) = &p.capture {
-                    self.capture.preflight(plan)?;
-                }
+
                 crate::tun::validate(&config)?;
                 let projection = self.resources.project(&config)?;
                 validate_core(&self.exe, self.identity(), &projection.config)?;
@@ -1486,15 +1470,14 @@ impl Kernel {
                     path: String,
                 }
                 let request: Description = params(input)?;
-                self.capture.once(
+                self.attribution_once(
                     "applications.describe",
                     json!({"ownerSid":self.owner,"path":request.path}),
                 )
             }
             "windows.loopback.get" => {
                 let _: Empty = params(input)?;
-                self.capture
-                    .once("loopback.get", json!({"ownerSid":self.owner}))
+                self.attribution_once("loopback.get", json!({"ownerSid":self.owner}))
             }
             "windows.loopback.set" => {
                 let p: capture::LoopbackChanges = params(input)?;
@@ -1511,48 +1494,18 @@ impl Kernel {
                     return Err(ApiError::new("INVALID_PARAMS", "Invalid loopback changes."));
                 }
                 self.pool_loopback.authorize_manual(&p.changes)?;
-                let result = self.capture.once("loopback.set",json!({"ownerSid":self.owner,"expectedVersion":p.expected_version,"changes":p.changes}))?;
+                let result = self.attribution_once("loopback.set",json!({"ownerSid":self.owner,"expectedVersion":p.expected_version,"changes":p.changes}))?;
                 self.events.publish(
                     "windows.loopbackChanged",
                     json!({"changed":p.changes.len()}),
                 );
                 Ok(result)
             }
-            "windivert.startDiagnostic" => {
-                if self.capture.status()["state"] == "running" {
-                    return Err(ApiError::new(
-                        "BUSY",
-                        "Stop the routing core before starting a packet diagnostic.",
-                    ));
-                }
-                let p: Port = params(input)?;
-                self.capture.check_available()?;
-                self.divert.start(p.port)?;
-                self.changed("windivert.changed");
-                Ok(self.snapshot())
-            }
-            "windivert.stop" => {
-                let _: Empty = params(input)?;
-                self.divert.stop()?;
-                self.changed("windivert.changed");
-                Ok(self.snapshot())
-            }
             "system.capture.get" => {
-                #[derive(Deserialize)]
-                #[serde(rename_all = "camelCase", deny_unknown_fields)]
-                struct CaptureStatus {
-                    #[serde(default)]
-                    check_win_divert: bool,
-                }
-                if params::<CaptureStatus>(input)?.check_win_divert {
-                    self.capture.refresh_availability(true);
-                }
+                let _: Empty = params(input)?;
                 let profile = self.profile.as_ref();
                 let config = profile.map(|p| &p.config).cloned().unwrap_or(json!({}));
-                let mut inputs = crate::system_settings::inputs(
-                    &config,
-                    profile.and_then(|p| p.capture.as_ref()),
-                );
+                let mut inputs = crate::system_settings::inputs(&config);
                 for input in &mut inputs {
                     let tag = input["tag"].as_str().unwrap_or("");
                     input["label"] = json!(profile
@@ -1561,7 +1514,7 @@ impl Kernel {
                         .unwrap_or_else(|| tag.into()));
                 }
                 Ok(
-                    json!({"rows":self.proxy.capture_status()?,"inputs":inputs,"revision":self.revision(),"running":self.core.is_some(),"capture":self.capture.status(),"tun":self.tun.status(),"fakeDns":self.fake_dns_status(),"network":self.network.snapshot(),"captureInputs":profile.and_then(|p|p.capture.as_ref()).map(|p|p.inputs.iter().map(|i|&i.tag).collect::<Vec<_>>()).unwrap_or_default(),"driver":self.driver.maintenance_status()?}),
+                    json!({"rows":self.proxy.capture_status()?,"inputs":inputs,"revision":self.revision(),"running":self.core.is_some(),"tun":self.tun.status(),"fakeDns":self.fake_dns_status(),"network":self.network.snapshot()}),
                 )
             }
             "system.capture.diagnose" => {
@@ -1590,8 +1543,7 @@ impl Kernel {
                 }
                 let profile = self.profile.as_ref();
                 let config = profile.map(|p| p.config.clone()).unwrap_or(json!({}));
-                let plan = profile.and_then(|p| p.capture.clone());
-                self.proxy.set_capture(request, &config, plan.as_ref())?;
+                self.proxy.set_capture(request, &config)?;
                 self.changed("system.captureChanged");
                 Ok(self.snapshot())
             }
@@ -1607,104 +1559,6 @@ impl Kernel {
                 self.proxy.restore_all()?;
                 self.changed("system.captureChanged");
                 Ok(self.snapshot())
-            }
-            "capture.start" => {
-                #[derive(Deserialize)]
-                #[serde(rename_all = "camelCase", deny_unknown_fields)]
-                struct Start {
-                    revision: u64,
-                    input_tags: Vec<String>,
-                }
-                let p: Start = params(input)?;
-                if p.revision != self.revision() {
-                    return Err(ApiError::new(
-                        "REVISION_CONFLICT",
-                        "Applied capture changed; refresh.",
-                    ));
-                }
-                if p.input_tags.is_empty() || p.input_tags.len() > 16 {
-                    return Err(ApiError::new(
-                        "INVALID_PARAMS",
-                        "Choose one or more applied WinDivert inputs.",
-                    ));
-                }
-                let core = self.core.as_ref().ok_or_else(|| {
-                    ApiError::new(
-                        "INVALID_STATE",
-                        "Apply & Start the graph before enabling capture.",
-                    )
-                })?;
-                let mut plan = self.runtime_capture.clone().ok_or_else(|| {
-                    ApiError::new(
-                        "INVALID_STATE",
-                        "The running configuration has no WinDivert input.",
-                    )
-                })?;
-                let inputs = plan["inputs"]
-                    .as_array_mut()
-                    .ok_or_else(|| ApiError::new("STATE_INTEGRITY", "No runtime capture plan."))?;
-                if p.input_tags
-                    .iter()
-                    .any(|tag| !inputs.iter().any(|i| i["tag"].as_str() == Some(tag)))
-                {
-                    return Err(ApiError::new(
-                        "INVALID_PARAMS",
-                        "Capture input must belong to the applied graph.",
-                    ));
-                }
-                inputs.retain(|i| {
-                    p.input_tags
-                        .iter()
-                        .any(|tag| i["tag"].as_str() == Some(tag))
-                });
-                if self.divert.status()["state"] == "running" {
-                    return Err(ApiError::new(
-                        "BUSY",
-                        "Stop the packet diagnostic before routing.",
-                    ));
-                }
-                self.capture.check_available()?;
-                let core_pids: Vec<_> = std::iter::once(core.pid)
-                    .chain(self.tun.core_pids())
-                    .collect();
-                self.capture.start(
-                    Some(plan),
-                    &core_pids,
-                    &self.tun.excluded_capture_interfaces()?,
-                )?;
-                self.changed("capture.changed");
-                Ok(self.snapshot())
-            }
-            "capture.stop" => {
-                let _: Empty = params(input)?;
-                self.capture.stop()?;
-                self.changed("capture.changed");
-                Ok(self.snapshot())
-            }
-            "windivert.driver.install" | "windivert.driver.uninstall" => {
-                #[derive(Deserialize)]
-                #[serde(rename_all = "camelCase", deny_unknown_fields)]
-                struct Maintenance {
-                    expected_version: String,
-                }
-                let p: Maintenance = params(input)?;
-                if self.capture.status()["state"] == "running"
-                    || self.divert.status()["state"] == "running"
-                {
-                    return Err(ApiError::new(
-                        "DRIVER_BUSY",
-                        "Stop Wayrill capture and its diagnostic before driver maintenance.",
-                    ));
-                }
-                self.capture.check_available()?; // Fresh foreign-handle/driver checks, never a driver open that installs.
-                let result = if method.ends_with("install") && !method.ends_with("uninstall") {
-                    self.driver.install(&p.expected_version)?
-                } else {
-                    self.driver.uninstall(&p.expected_version)?
-                };
-                self.capture.refresh_availability(true);
-                self.changed("windivert.driverChanged");
-                Ok(result)
             }
             _ => Err(ApiError::new(
                 "METHOD_NOT_FOUND",
@@ -1766,18 +1620,13 @@ impl Kernel {
                 let profile = self.profile.as_ref().ok_or_else(|| {
                     ApiError::new("NO_CONFIG", "The upgrade's applied profile is unavailable.")
                 })?;
-                self.proxy.preflight_requests(
-                    &settings,
-                    &profile.config,
-                    profile.capture.as_ref(),
-                )?;
+                self.proxy.preflight_requests(&settings, &profile.config)?;
                 let projection = self.resources.project(&profile.config)?;
                 validate_core(&self.exe, self.identity(), &projection.config)?;
                 self.start_core()?;
             }
             let profile = self.profile.as_ref();
             let config = profile.map(|p| p.config.clone()).unwrap_or(json!({}));
-            let plan = profile.and_then(|p| p.capture.clone());
             for request in settings {
                 if request.mode == "proxy" && self.core.is_none() {
                     return Err(ApiError::new(
@@ -1787,7 +1636,7 @@ impl Kernel {
                 }
                 // Preserve the exact post-stop versions. An external edit
                 // during installation must fail rather than be overwritten.
-                self.proxy.set_capture(request, &config, plan.as_ref())?;
+                self.proxy.set_capture(request, &config)?;
             }
             self.protection.ready()?;
             if run.is_some() {
@@ -1798,11 +1647,14 @@ impl Kernel {
             }
             Ok::<(), ApiError>(())
         })();
+        let mut retired_capture = false;
         if let Err(error) = &mut result {
             if let Err(recovery) = self.retire_core(Retirement::Fault(Fault::Core)) {
                 error
                     .message
                     .push_str(&format!(" Recovery remains pending: {}", recovery.message));
+            } else {
+                retired_capture = error.code == "CAPTURE_RETIRED";
             }
             self.recovery.fail(error.clone(), Instant::now());
             self.last_error = Some(error.clone());
@@ -1822,7 +1674,7 @@ impl Kernel {
             core: self.core_state,
             revision: self.revision(),
         };
-        let phase = if receipt.ok {
+        let phase = if receipt.ok || retired_capture {
             Progress::Completed { result: receipt }
         } else {
             self.upgrade_retry_at = Some(Instant::now() + Duration::from_secs(30));
@@ -1839,7 +1691,7 @@ impl Kernel {
         } else {
             match phase {
                 Progress::Completed { result } => {
-                    self.last_error = None;
+                    self.last_error = result.error.clone();
                     self.events.publish("upgrade.completed", json!(result));
                 }
                 Progress::Retrying { result, .. } => {
@@ -1968,21 +1820,15 @@ impl Kernel {
                     },
                     SharingExit::Suspend,
                 ))?;
-                if recover_checkpoint(
-                    &self.profile_path,
-                    &self.owner,
-                    &mut self.profile,
-                    &mut self.empty_revision,
-                )? {
-                    self.profile_recovery = None;
-                    self.changed("config.recovered");
-                }
+                self.recover_activation_checkpoint()?;
             }
             let profile = self.profile.clone().ok_or_else(|| {
-                ApiError::new(
-                    "NO_CONFIG",
-                    "No applied configuration is available for recovery.",
-                )
+                self.profile_recovery.clone().unwrap_or_else(|| {
+                    ApiError::new(
+                        "NO_CONFIG",
+                        "No applied configuration is available for recovery.",
+                    )
+                })
             })?;
             if profile
                 .capture
@@ -2036,8 +1882,7 @@ impl Kernel {
             .as_ref()
             .is_some_and(|core| matches!(core.exit_code(), Ok(None)));
         Ok(!relay_alive
-            && (self.capture.status()["state"] == "running"
-                || self.tun.status()["state"] == "running")
+            && self.tun.status()["state"] == "running"
             && crate::tun::needs_bootstrap(config)?)
     }
     fn healthy_runtime(&mut self, config: &Value, capture: Option<&Plan>) -> Result<bool> {
@@ -2055,10 +1900,6 @@ impl Kernel {
             .as_ref()
             .is_some_and(|pool| pool.check().is_err())
         {
-            return Ok(false);
-        }
-        self.capture.poll()?;
-        if self.runtime_capture.is_some() && self.capture.status()["state"] != "running" {
             return Ok(false);
         }
         if config["inbounds"]
@@ -2128,12 +1969,9 @@ impl Kernel {
         }
         p.display_names.validate(config)?;
         capture::validate(p.capture.as_ref(), config)?;
-        if let Some(plan) = &p.capture {
-            self.capture.preflight(plan)?;
-        }
+
         let capture_settings = self.proxy.requests()?;
-        self.proxy
-            .preflight_requests(&capture_settings, config, p.capture.as_ref())?;
+        self.proxy.preflight_requests(&capture_settings, config)?;
         let result =
             crate::activation::execute(&mut KernelActivation::new(self, p, capture_settings, kind));
         if let Err(error) = result {
@@ -2228,9 +2066,7 @@ impl Kernel {
             )
         })?;
         self.progress(crate::lifecycle::Stage::Prepare);
-        if let Some(plan) = &profile.capture {
-            self.capture.preflight(plan)?;
-        }
+
         if mode == RestartMode::PreserveNetwork {
             self.tun.rename(&profile.config, profile.capture.as_ref())?;
         }
@@ -2245,7 +2081,6 @@ impl Kernel {
         );
         self.tun
             .preflight(&network_config, profile.capture.as_ref())?;
-        self.divert.stop()?;
         // A main-core failure can retain healthy capture. Release our old TUN
         // before selecting the next uplink; otherwise its own split routes win.
         if mode != RestartMode::PreserveNetwork {
@@ -2257,8 +2092,7 @@ impl Kernel {
                 },
             )?;
         }
-        let (mut runtime_config, worker_plan) =
-            capture::instrument(profile.capture.as_ref(), &network_config)?;
+        let mut runtime_config = network_config;
         if let Some(hosts) = &bootstrap_hosts {
             if !runtime_config["dns"].is_object() {
                 runtime_config["dns"] = json!({});
@@ -2412,19 +2246,6 @@ impl Kernel {
                             )?;
                         }
                     }
-                    let core_pids: Vec<_> = std::iter::once(core.pid)
-                        .chain(self.tun.core_pids())
-                        .collect();
-                    if worker_plan.is_some() {
-                        self.progress(crate::lifecycle::Stage::StartCapture);
-                    } else if self.runtime_capture.is_some() {
-                        self.progress(crate::lifecycle::Stage::DrainCapture);
-                    }
-                    self.capture.start(
-                        worker_plan.clone(),
-                        &core_pids,
-                        &self.tun.excluded_capture_interfaces()?,
-                    )?;
                     self.tun.resume_sharing()?;
                     self.network.activated(uplinks);
                     return Ok(core);
@@ -2454,7 +2275,6 @@ impl Kernel {
                 self.core_resource_generation = self.resources.generation();
                 self.resource_issues = projection.report;
                 self.resource_issues_generation = self.resources.generation();
-                self.runtime_capture = worker_plan;
                 self.core = Some(core);
                 self.fake_dns = fake_dns;
                 self.core_state = CoreState::Running;
@@ -2501,13 +2321,13 @@ impl Kernel {
             sharing
         };
         self.retire_core(Retirement::Stop(sharing))?;
-        if recover_checkpoint(
-            &self.profile_path,
-            &self.owner,
-            &mut self.profile,
-            &mut self.empty_revision,
-        )? {
-            self.profile_recovery = None;
+        self.recover_activation_checkpoint()
+    }
+    fn recover_activation_checkpoint(&mut self) -> Result<()> {
+        if let Some(recovered) =
+            recover_checkpoint(&self.profile_path, &self.owner, self.revision())?
+        {
+            (self.profile, self.empty_revision, self.profile_recovery) = recovered;
             self.changed("config.recovered");
         }
         Ok(())
@@ -2532,14 +2352,6 @@ impl Kernel {
                 self.progress(crate::lifecycle::Stage::RetireTun);
             }
             self.tun.retire(intent.sharing())
-        } else {
-            Ok(())
-        };
-        let capture_result = if !intent.retain_capture() {
-            self.progress(crate::lifecycle::Stage::DrainCapture);
-            let result = self.capture.stop();
-            self.runtime_capture = None;
-            result
         } else {
             Ok(())
         };
@@ -2573,7 +2385,7 @@ impl Kernel {
         }
         let mut cleanup = Cleanup::default();
         cleanup.record("TUN retirement", tun_result);
-        cleanup.record("capture retirement", capture_result);
+
         cleanup.record("core retirement", core_result);
         cleanup.record("Windows settings restoration", proxy_result);
         if matches!(
@@ -2609,10 +2421,6 @@ impl Kernel {
         if let Some(error) = self.fake_dns.as_ref().and_then(|pool| pool.check().err()) {
             return Some((Fault::FakeDns, error));
         }
-        if let Err(mut error) = self.capture.poll() {
-            error.message.push_str(" WinDivert capture is no longer active; affected applications can use Windows networking directly. Owned proxy assignments were retained. Automatic routing recovery is pending; Stop cancels it.");
-            return Some((Fault::Capture, error));
-        }
         if let Err(error) = self.tun.poll() {
             return Some((Fault::Tun, error));
         }
@@ -2647,9 +2455,6 @@ impl Kernel {
             error
         };
         self.health_fault = Some(fault);
-        if fault == Fault::Capture {
-            self.capture.failed(&error);
-        }
         self.core_state = CoreState::Failed;
         self.recovery.fail(error.clone(), Instant::now());
         self.last_error = Some(error);
@@ -2672,9 +2477,6 @@ impl Kernel {
             let proxy_port = self.subscription_proxy_port().ok();
             self.resources.set_proxy_port(proxy_port);
             self.resources.tick();
-        }
-        if self.capture.refresh_availability(false) {
-            self.changed("capture.availability");
         }
         if let Some((fault, error)) = self.runtime_fault() {
             self.fail_runtime(fault, error);
@@ -2773,9 +2575,7 @@ impl Kernel {
         let Some(profile) = &self.profile else {
             return;
         };
-        let result = self
-            .proxy
-            .reconcile_user(&profile.config, profile.capture.as_ref());
+        let result = self.proxy.reconcile_user(&profile.config);
         if let Err(error) = &result {
             if self
                 .user_settings_error
@@ -3011,14 +2811,14 @@ impl Kernel {
         } else {
             self.stop_core()
         };
-        let divert = self.divert.stop();
+
         self.end_progress();
         self.events.publish("service.stopping", self.snapshot());
         let mut cleanup = Cleanup::default();
         cleanup.record("Windows boot policy", boot);
         cleanup.record("cancel routing recovery", intent);
         cleanup.record("routing shutdown", core);
-        cleanup.record("diagnostic shutdown", divert);
+
         cleanup.finish()
     }
 }
@@ -3190,13 +2990,12 @@ mod tests {
             "RECOVERY_REQUIRED"
         );
         assert_eq!(std::fs::read(&checkpoint).unwrap(), saved);
-        let mut current = previous.clone();
-        current.revision = 8;
-        current.config["outbounds"][0]["protocol"] = json!("blackhole");
-        let mut profile = Some(current);
-        let mut floor = 12;
-        assert!(recover_checkpoint(&path, "test-owner", &mut profile, &mut floor).unwrap());
+        let (profile, floor, error) = recover_checkpoint(&path, "test-owner", 12)
+            .unwrap()
+            .unwrap();
         let restored = profile.unwrap();
+        assert_eq!(floor, 13);
+        assert!(error.is_none());
         assert_eq!(restored.revision, 13);
         assert_eq!(restored.config, previous.config);
         assert_eq!(restored.hash, previous.hash);
@@ -3211,23 +3010,26 @@ mod tests {
         storage::write(&path, &previous).unwrap();
         storage::write(
             &root.join("activation-rollback.json"),
-            &Checkpoint {
+            &Checkpoint::<Profile> {
                 previous: None,
                 next_revision: 11,
             },
         )
         .unwrap();
-        let mut profile = Some(previous);
-        let mut floor = 15;
-        assert!(recover_checkpoint(&path, "test-owner", &mut profile, &mut floor).unwrap());
+        let (profile, floor, error) = recover_checkpoint(&path, "test-owner", 15)
+            .unwrap()
+            .unwrap();
         assert!(profile.is_none());
+        assert!(error.is_none());
         assert!(!path.exists());
         assert_eq!(floor, 16);
         assert_eq!(
             storage::read::<u64>(&root.join("revision-floor.json")).unwrap(),
             Some(16)
         );
-        assert!(!recover_checkpoint(&path, "test-owner", &mut profile, &mut floor).unwrap());
+        assert!(recover_checkpoint(&path, "test-owner", 16)
+            .unwrap()
+            .is_none());
         std::fs::remove_dir_all(root).unwrap();
     }
     #[test]
@@ -3243,11 +3045,10 @@ mod tests {
         broken["previous"]["config"]["outbounds"][0]["protocol"] = json!("blackhole");
         storage::write(&checkpoint, &broken).unwrap();
         let bytes = std::fs::read(&checkpoint).unwrap();
-        let mut profile = Some(previous);
-        let mut floor = 0;
         assert_eq!(
-            recover_checkpoint(&path, "test-owner", &mut profile, &mut floor)
-                .unwrap_err()
+            recover_checkpoint(&path, "test-owner", previous.revision)
+                .err()
+                .unwrap()
                 .code,
             "STATE_INTEGRITY"
         );
@@ -3259,6 +3060,56 @@ mod tests {
         let config = direct_example();
         let capture = json!({"version":1,"inputs":[],"interfaces":{"monitorNewInterfaces":true,"interfaces":[]},"bypassLocalTraffic":true,"tunSharing":{"tag":"shared","expectedVersion":"a".repeat(64),"publicId":"22944640-3598-4b5d-aa13-06ea38f26fb0","privateId":"830b3b6e-fa82-4103-8ff5-66f93d1dafa4","upstreamTags":["direct"]}});
         json!({"ownerSid":"test-owner","revision":7,"hash":config_hash(&json!({"config":config,"capture":capture})),"config":config,"capture":capture})
+    }
+    #[test]
+    fn saved_profile_retires_old_capture_without_exposing_its_relay_or_widening_rules() {
+        let scope = |tags: &[&str]| json!({"inboundTag":tags,"outboundTag":"direct"});
+        let trail = |rule: &str| json!([{"filterId":"filter","ruleId":null,"rule":rule,"outputId":"direct","output":"Direct"}]);
+        let config = json!({
+            "inbounds":[
+                {"tag":"old","protocol":"socks","listen":"127.0.0.1","port":22080,"settings":{"auth":"noauth","udp":true}},
+                {"tag":"proxy","protocol":"socks","listen":"127.0.0.1","port":10808},
+                {"tag":"tun","protocol":"tun"}
+            ],
+            "outbounds":[{"tag":"direct","protocol":"freedom"},{"tag":"loop","protocol":"loopback","settings":{"inboundTag":"old"}}],
+            "routing":{"rules":[{"inboundTag":"old","outboundTag":"direct"},
+                {"inboundTag":"old,proxy","outboundTag":"direct"},scope(&["tun"])]}
+        });
+        let capture = json!({"version":2,"interfaces":{"monitorNewInterfaces":true,"interfaces":[]},"bypassLocalTraffic":true,
+            "inputs":[{"tag":"old","selectors":[],"ports":"","networks":["tcp","udp"]},
+                {"tag":"tun","source":"tun","selectors":[],"ports":"","networks":["tcp","udp"]}]});
+        let saved = json!({"ownerSid":"test-owner","revision":7,"hash":config_hash(&json!({"config":config,"capture":capture})),
+            "config":config,"capture":capture,"displayNames":{"inbound":{"old":"Retired","tun":"Host TUN"},"routing":{"0":trail("Old only"),"1":trail("Proxy"),"2":trail("TUN")}}});
+        let profile = stored_profile(saved).unwrap();
+        assert_eq!(profile.config["inbounds"].as_array().unwrap().len(), 2);
+        assert_eq!(profile.config["inbounds"][0]["tag"], "proxy");
+        assert_eq!(profile.config["inbounds"][1]["tag"], "tun");
+        assert_eq!(
+            profile.config["routing"]["rules"],
+            json!([scope(&["proxy"]), scope(&["tun"])])
+        );
+        assert_eq!(
+            profile.config["outbounds"][1],
+            json!({"tag":"loop","protocol":"blackhole"})
+        );
+        assert_eq!(profile.capture.as_ref().unwrap().inputs[0].tag, "tun");
+        let normalized = serde_json::to_value(&profile).unwrap();
+        assert_eq!(
+            normalized["displayNames"]["routing"],
+            json!({"0":trail("Proxy"),"1":trail("TUN")})
+        );
+        assert_eq!(
+            normalized["displayNames"]["inbound"],
+            json!({"tun":"Host TUN"})
+        );
+        for obsolete in ["selectors", "ports", "networks"] {
+            assert!(normalized["capture"]["inputs"][0].get(obsolete).is_none());
+        }
+        assert_eq!(
+            crate::system_settings::inputs(&profile.config),
+            vec![json!({"tag":"proxy","port":10808,"http":true,"socks":true})]
+        );
+        assert!(stored_profile(normalized).is_ok());
     }
     #[test]
     fn authenticates_saved_representation_before_applying_new_capture_defaults() {
@@ -3315,26 +3166,51 @@ mod tests {
         );
     }
     #[test]
-    fn rollback_authenticates_the_original_profile_and_accepts_no_capture() {
-        let checkpoint = json!({"previous":old_shared_profile(),"nextRevision":8});
-        let normalized = stored_checkpoint(checkpoint.clone()).unwrap();
-        let previous = normalized.previous.unwrap();
-        assert_eq!(
-            previous.hash,
-            profile_hash(&previous.config, previous.capture.as_ref())
-        );
-        let mut changed = checkpoint;
-        changed["previous"]["capture"]["bypassLocalTraffic"] = json!(false);
-        assert_eq!(
-            stored_checkpoint(changed).err().unwrap().code,
-            "STATE_INTEGRITY"
-        );
+    fn older_profiles_without_capture_keep_the_same_digest() {
         let mut profile = old_shared_profile();
         profile.as_object_mut().unwrap().remove("capture");
         profile["hash"] = json!(config_hash(&profile["config"]));
         assert!(stored_profile(profile.clone()).is_ok());
         profile["capture"] = Value::Null;
         assert!(stored_profile(profile).is_ok());
+    }
+    #[test]
+    fn retired_only_capture_leaves_a_recoverable_stopped_profile_after_upgrade_or_rollback() {
+        let (root, _) = checkpoint_fixture();
+        let path = root.join("profile.json");
+        let checkpoint = root.join("activation-rollback.json");
+        let mut config = direct_example();
+        config["inbounds"]
+            .as_array_mut()
+            .unwrap()
+            .retain(|inbound| inbound["tag"] == "local-socks");
+        let capture = json!({"version":2,"inputs":[{"tag":"local-socks","selectors":[],"ports":"","networks":["tcp","udp"]}]});
+        let saved = json!({"ownerSid":"test-owner","revision":7,"hash":config_hash(&json!({"config":config,"capture":capture})),
+            "config":config,"capture":capture});
+        storage::write(&path, &saved).unwrap();
+        let original = std::fs::read(&path).unwrap();
+        let (profile, revision, error) = load_profile(&path, "test-owner").unwrap();
+        assert!(profile.is_none());
+        assert_eq!(revision, 7);
+        assert_eq!(error.unwrap().code, "CAPTURE_RETIRED");
+        assert_eq!(std::fs::read(&path).unwrap(), original);
+
+        storage::write(&checkpoint, &json!({"previous":saved,"nextRevision":12})).unwrap();
+        let (profile, revision, error) = recover_checkpoint(&path, "test-owner", 12)
+            .unwrap()
+            .unwrap();
+        assert!(profile.is_none());
+        assert_eq!(revision, 13);
+        assert_eq!(error.unwrap().code, "CAPTURE_RETIRED");
+        assert!(!checkpoint.exists());
+        let mut restored = storage::read::<Value>(&path).unwrap().unwrap();
+        restored["revision"] = json!(7);
+        assert_eq!(restored, saved);
+        assert_eq!(
+            load_profile(&path, "test-owner").unwrap().2.unwrap().code,
+            "CAPTURE_RETIRED"
+        );
+        std::fs::remove_dir_all(root).unwrap();
     }
     #[test]
     fn damaged_profile_is_preserved_and_cannot_be_executed() {

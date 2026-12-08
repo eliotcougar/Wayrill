@@ -125,7 +125,7 @@ If another VPN or Windows Internet Connection Sharing is present, read
 [Windows capture](capture.md) and [Internet sharing](sharing.md) before combining
 them with this setup.
 
-Start with one capture mechanism. Add Proxy, WinDivert or sharing paths when you
+Start with one capture mechanism. Add Proxy or sharing paths when you
 have a specific reason to use them together.
 
 ## Add routing rules and verify them

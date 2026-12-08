@@ -4,7 +4,7 @@ Vendored from [Tauri installer.nsi](https://github.com/tauri-apps/tauri/blob/587
 
 Wayrill changes the maintenance page to default to installation over existing files for upgrades and same-version reinstalls. The second option is Clean install, invoking the existing uninstaller first. Saved data is kept unless explicitly removed in the uninstaller. Passive/update runs preserve the existing installation. The upstream downgrade restriction is retained. Keep these changes focused when updating the template alongside the Tauri bundler.
 
-The final service section updates the page heading before registering/starting the coordinator and waiting for routing resumption. Failures still abort with the Unicode diagnostic log; the finish page is reached only after service health is verified. Installation does not probe or warn about a loaded shared WinDivert driver. Runtime activation retains its ownership checks.
+The final service section updates the page heading before registering/starting the coordinator and waiting for routing resumption. Failures still abort with the Unicode diagnostic log; the finish page is reached only after service health is verified. Upgrades remove unchanged obsolete package files and preserve a legacy driver file when a shared Windows registration may still use it.
 
 When WebView2 is missing, setup stages its installer under Program Files in a directory owned by Administrators and accessible only to Administrators and SYSTEM. The download mode fetches the bootstrapper over HTTPS using Windows PowerShell. Every mode rejects reparse points, checks the Microsoft Authenticode signature before launch, and removes the staging files afterward.
 

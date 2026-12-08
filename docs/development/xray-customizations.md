@@ -151,7 +151,6 @@ packet sink. A full Wintun ring drops that datagram and preserves the
 association. With inbound downlink statistics enabled, per-inbound
 `udp-drop>>>ring-full` and `udp-drop>>>ownership` counters count discarded
 datagrams. Adapter shutdown and other write errors still terminate the flow.
-WinDivert already routes each UDP datagram before choosing a relay.
 
 ### X17 — XUDP resumption and Direct UDP replies
 

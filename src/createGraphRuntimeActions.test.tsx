@@ -28,7 +28,7 @@ function fixture(): RuntimeController {
     uptimeSeconds: 1,
     config: { present: true, revision: 3, sha256: 'fictional' },
     core: { state: 'stopped', generation: 1, pid: null, version: 'test', lastError: null },
-    winDivert: { available: true, mode: 'sniffOnly', state: 'stopped', packets: 0, bytes: 0 },
+
     systemProxy: { managed: false, conflict: false, recoveryPending: false },
   };
   const session = new RuntimeSession(async <T,>() => ({}) as T);
@@ -165,45 +165,12 @@ it('keeps Stop available when an invalid graph is being edited', async () => {
   await act(() => button('Stop').click());
   expect(runtime.run).toHaveBeenLastCalledWith('core.stop', {});
 });
-it('blocks foreign capture, permits revalidation and never auto-starts after it clears', async () => {
-  const input = makeNode('windivert-inbound', { x: 0, y: 0 }, 'capture'),
-    direct = makeNode('direct-outbound', { x: 400, y: 0 }, 'direct');
-  const draft = {
-    name: 'Capture',
-    defaults: factoryDefaults(),
-    nodes: [input, direct],
-    edges: ['data', 'dns'].map((port) => ({
-      id: port,
-      source: input.id,
-      sourceHandle: port,
-      target: direct.id,
-      targetHandle: 'in',
-    })),
-  };
-  const runtime = fixture();
-  runtime.capabilities.push('windivert.ruleProcesses');
-  runtime.snapshot!.capture = {
-    state: 'stopped',
-    mode: 'routing',
-    inputs: [],
-    availability: { state: 'unknown', message: 'Ownership is unknown.' },
-  };
-  await act(() => root.render(<Harness runtime={runtime} draft={draft} />));
-  expect(primary().disabled).toBe(true);
-  expect(button('Validate').disabled).toBe(false);
-  runtime.snapshot!.capture.availability = { state: 'available', message: null };
-  await act(() => root.render(<Harness runtime={{ ...runtime }} draft={draft} />));
-  expect(primary().disabled).toBe(false);
-  expect(runtime.run).not.toHaveBeenCalled();
-});
 it('does not reuse an applied profile when only its capture scope differs', async () => {
   const runtime = fixture();
   runtime.snapshot!.core.state = 'running';
   runtime.savedCapture = {
     version: 2,
     inputs: [],
-    interfaces: { monitorNewInterfaces: false, interfaces: [] },
-    bypassLocalTraffic: true,
   };
   await act(() => root.render(<Harness runtime={runtime} />));
   expect(primary().textContent).toBe('Apply');

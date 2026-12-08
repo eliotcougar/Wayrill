@@ -8,7 +8,6 @@ import {
   overrideSetting,
   parseDefaults,
   resetNodeDefaults,
-  resolveGraph,
 } from './defaults';
 import { createTrafficExample } from './example';
 import { makeNode } from './catalog';
@@ -30,9 +29,6 @@ const preferred = (g: ReturnType<typeof graph>) => g.nodes.find((n) => n.id === 
 describe('global defaults and explicit overrides', () => {
   it('uses Windows UDP burst buffers in factory defaults and retains explicit overrides', () => {
     const fresh = graph();
-    const capture = makeNode('windivert-inbound', { x: 0, y: 0 }, 'capture');
-    const withCapture = resolveGraph({ ...fresh, nodes: [...fresh.nodes, capture] });
-    expect(inboundPreview(withCapture.nodes.at(-1)!.data)).not.toHaveProperty('streamSettings');
     const options = [4098, 4097].map((opt) => ({
       system: 'windows',
       network: 'udp',

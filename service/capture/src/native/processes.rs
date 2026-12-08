@@ -315,8 +315,7 @@ impl ProcessSnapshot {
                                 exited: None,
                                 sequence: sequence_number(&handle),
                                 parent_sequence: 0,
-                                started_at: 0,
-                                exited_at: None,
+                                saw_start_event: false,
                                 package,
                             };
                             result.push(info.clone());
@@ -368,8 +367,7 @@ mod tests {
                     exited: None,
                     sequence: 0,
                     parent_sequence: 0,
-                    started_at: 0,
-                    exited_at: None,
+                    saw_start_event: false,
                     package: None,
                 },
             },

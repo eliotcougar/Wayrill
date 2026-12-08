@@ -39,10 +39,6 @@ fn write_frame(output: &mut impl Write, frame: &Frame) -> Result<()> {
 fn error_reply(output: &mut impl Write, id: i64, error: &Error) -> Result<()> {
     let code = if error.0.starts_with("LOOPBACK_CONFLICT:") {
         "LOOPBACK_CONFLICT"
-    } else if error.0.contains("FIREWALL_CONFLICT:") {
-        "FIREWALL_CONFLICT"
-    } else if error.0.contains("WINDIVERT_CONFLICT:") {
-        "WINDIVERT_CONFLICT"
     } else {
         "CAPTURE_ERROR"
     };

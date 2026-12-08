@@ -1,6 +1,7 @@
 param([switch]$RemoveData)
 $ErrorActionPreference='Stop'
 . (Join-Path $PSScriptRoot 'Installer-Lifecycle.ps1')
+. (Join-Path $PSScriptRoot 'Package-Files.ps1')
 $taskIdentity=[Security.Principal.WindowsIdentity]::GetCurrent()
 if (-not ([Security.Principal.WindowsPrincipal]::new($taskIdentity)).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) { throw 'Run this uninstaller in an Administrator PowerShell window.' }
 $taskTarget=[IO.Path]::GetFullPath((Join-Path $env:ProgramFiles 'Wayrill\Service'))
@@ -49,8 +50,8 @@ if ($taskService) {
     & sc.exe delete WayrillService | Out-Null
     if ($LASTEXITCODE -ne 0) { throw 'SCM service deletion failed.' }
 }
-$taskSharedDriver=@(Get-CimInstance Win32_SystemDriver | Where-Object Name -Like 'WinDivert*').Count -gt 0
 if (Test-Path -LiteralPath $taskTarget) {
+    $taskSharedDriver=(Test-Path -LiteralPath (Join-Path $taskTarget 'windivert')) -and (Test-WayrillLegacyDriverRegistered)
     if ($taskSharedDriver) {
         # WinDivert registers a shared kernel service with an image path that can point
         # here. Retain its dependency files and registration for other applications.
@@ -58,5 +59,5 @@ if (Test-Path -LiteralPath $taskTarget) {
     } else { Remove-Item -LiteralPath $taskTarget -Recurse -Force }
 }
 if ($RemoveData -and (Test-Path -LiteralPath $taskData)) { Remove-Item -LiteralPath $taskData -Recurse -Force }
-'Wayrill service removed. Any shared WinDivert driver registration and dependency files were preserved.'
+'Wayrill service removed.'
 }

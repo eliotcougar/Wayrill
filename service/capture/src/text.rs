@@ -54,7 +54,7 @@ pub fn protected(name: &str) -> bool {
     [
         "wayrill",
         "wayrill-service",
-        "wayrill-capture",
+        "wayrill-attribution",
         "xray",
         "v2ray",
         "v2rayN",

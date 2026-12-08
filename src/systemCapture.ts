@@ -40,32 +40,11 @@ export interface CaptureSettingsRow {
   request?: CaptureRequest | null;
   error?: { message: string };
 }
-export interface DriverState {
-  registered: boolean;
-  state: string;
-  owned: boolean;
-  version: string;
-  external?: ExternalWinDivertDriver[];
-  externalError?: string;
-}
-export interface ExternalWinDivertDriver {
-  name: string;
-  image: string;
-  state: 'running' | 'stopped' | 'transitioning';
-  version: string;
-}
 export interface SystemCaptureSnapshot {
   rows: CaptureSettingsRow[];
   inputs: ProxyInput[];
   revision: number;
   running: boolean;
-  capture: {
-    state: string;
-    inputs: string[];
-    availability?: { state: string; message: string | null };
-  };
-  captureInputs: string[];
-  driver: DriverState;
 }
 /** Show edited endpoints, but only the exact applied tag/port can receive traffic. */
 export function captureProxyInputs(
@@ -73,7 +52,7 @@ export function captureProxyInputs(
   applied: ProxyInput[],
 ): ProxyInput[] {
   if (!compiled) return applied.map((i) => ({ ...i, applied: true }));
-  return httpProxyInputs(compiled.config, compiled.capture).map((i) => ({
+  return httpProxyInputs(compiled.config).map((i) => ({
     tag: String(i.tag),
     port: Number(i.port),
     label: compiled.displayNames?.inbound[String(i.tag)] ?? String(i.tag),

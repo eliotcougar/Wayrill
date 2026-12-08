@@ -9,7 +9,7 @@ that you have successfully started or applied.
 | Group | Purpose |
 | --- | --- |
 | Inbounds | Accept connections from an app or another client, such as a SOCKS/HTTP proxy listener. |
-| Local capture | Capture this PC's traffic with TUN or WinDivert, or the shared connection with ICS TUN. |
+| Local capture | Capture this PC's traffic with TUN or the shared connection with ICS TUN. |
 | Rules & filters | Classify traffic, handle DNS requests and select resolvers. An Observatory probes outbounds and supplies health and delay information. |
 | Outbounds | Send traffic Direct, Block it, or use a server, policy group or proxy chain. DNS server(s) and FakeDNS nodes also appear here. |
 

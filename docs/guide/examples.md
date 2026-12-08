@@ -13,7 +13,6 @@ it or make a [backup](backups.md) before using examples as a new workspace.
 | --- | --- | --- |
 | **Local proxy → Direct** | Opens a Mixed SOCKS/HTTP proxy at `127.0.0.1:10808`; Data and incoming DNS traffic go Direct. This is the new-workspace default. | Start it and point an app at the proxy. Replace Direct with your profile to try a remote exit. |
 | **TUN → Direct** | Captures host IPv4 and IPv6 traffic. DNS reaches a handler and Cloudflare DoH, whose queries also go Direct. Uplink selection is Automatic. | Check the uplink, then Check → Validate → Start. It needs the installed Windows service. |
-| **WinDivert → Direct** | Captures packets with a separate DNS path. | Review monitored adapters in System traffic capture, then start. Resolve any capture conflict first. |
 
 These starters use your existing Internet connection. A successful Direct route
 does not bypass restrictions imposed by that network. TUN is the practical next

@@ -7,6 +7,8 @@ $taskFixture=Join-Path $FixtureParent $taskFixtureId
 $taskRoot=Join-Path $taskFixture 'Service';$taskOutside=Join-Path $taskFixture 'outside'
 New-Item -ItemType Directory -Path $taskRoot,$taskOutside -Force | Out-Null
 $taskAssertions=0
+$script:taskDriverRegistered=$true
+function Test-WayrillLegacyDriverRegistered { $script:taskDriverRegistered }
 function Assert-Package([bool]$Condition,[string]$Reason) {
     if (-not $Condition) { throw $Reason }
     $script:taskAssertions++
@@ -37,12 +39,16 @@ try {
     $taskLock=[IO.File]::Open((Join-Path $taskRoot 'locked.dll'),[IO.FileMode]::Open,[IO.FileAccess]::Read,[IO.FileShare]::None)
     try {
         $taskResult=Remove-WayrillObsoletePackageFiles $taskRoot $taskPrior $taskCurrent -WarningAction SilentlyContinue
-        Assert-Package ($taskResult.removed -eq 1 -and $taskResult.preserved -eq 2) 'Unexpected cleanup counts.'
+        Assert-Package ($taskResult.removed -eq 1 -and $taskResult.preserved -eq 3) 'Unexpected cleanup counts.'
         Assert-Package (-not (Test-Path -LiteralPath (Join-Path $taskRoot 'docs\obsolete.md'))) 'Unchanged obsolete report survived.'
         foreach ($taskRelative in @('docs\modified.md','current.dll','windivert\WinDivert64.sys','xray\custom.dat','unknown.txt','locked.dll')) {
             Assert-Package (Test-Path -LiteralPath (Join-Path $taskRoot $taskRelative)) ('Removed protected file '+$taskRelative)
         }
     } finally {$taskLock.Dispose()}
+    $script:taskDriverRegistered=$false
+    Write-TestManifest $taskPrior @($taskDriver)
+    $taskResult=Remove-WayrillObsoletePackageFiles $taskRoot $taskPrior $taskCurrent
+    Assert-Package ($taskResult.removed -eq 1 -and -not (Test-Path -LiteralPath (Join-Path $taskRoot $taskDriver.path))) 'Unregistered obsolete driver must be removed.'
     $taskDeleted=Write-TestFile 'docs\obsolete.md' 'unchanged'
     foreach ($taskInvalid in @('..\outside.txt','C:\outside.txt','docs\..\outside.txt','docs\bad.','docs\bad:stream','docs\\empty.md')) {
         Write-TestManifest $taskPrior @($taskDeleted,[pscustomobject]@{path=$taskInvalid;sha256=('A'*64)})

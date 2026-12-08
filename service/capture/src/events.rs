@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-only
 use crate::{Error, Result};
-use std::{collections::VecDeque, sync::Mutex};
+use std::sync::Mutex;
 const CAPACITY: usize = 32768;
 const BYTE_CAPACITY: usize = 16 * 1024 * 1024;
 struct State<T> {
-    items: VecDeque<(T, usize)>,
+    items: Vec<T>,
     bytes: usize,
     failure: Option<Error>,
     overflowed: bool,
@@ -14,26 +14,28 @@ pub struct EventBatch<T> {
     pub items: Vec<T>,
     pub discontinuity: bool,
 }
-/// Loss is fatal unless the consumer explicitly reconciles native identity
-/// history. Health/flush callbacks run outside the ingress lock.
+/// Process-event loss requests a new native snapshot. Health and flush
+/// callbacks run outside the ingress lock.
 pub struct EventQueue<T> {
-    name: &'static str,
     state: Mutex<State<T>>,
 }
 
-impl<T> EventQueue<T> {
-    pub fn new(name: &'static str) -> Self {
+impl<T> Default for EventQueue<T> {
+    fn default() -> Self {
         Self {
-            name,
             state: Mutex::new(State {
-                items: VecDeque::new(),
+                items: Vec::new(),
                 bytes: 0,
                 failure: None,
                 overflowed: false,
             }),
         }
     }
-    pub fn add(&self, item: T) -> Result<()> {
+}
+
+impl<T> EventQueue<T> {
+    #[cfg(test)]
+    fn add(&self, item: T) -> Result<()> {
         self.add_sized(item, std::mem::size_of::<T>())
     }
     pub fn add_sized(&self, item: T, bytes: usize) -> Result<()> {
@@ -46,7 +48,7 @@ impl<T> EventQueue<T> {
                 state.overflowed = true;
             } else {
                 state.bytes += bytes;
-                state.items.push_back((item, bytes));
+                state.items.push(item);
             }
         }
         Ok(())
@@ -61,30 +63,16 @@ impl<T> EventQueue<T> {
         }
         Ok(())
     }
-    pub fn drain(&self, check_health: impl FnOnce() -> Result<()>) -> Result<Vec<T>> {
-        self.drain_inner(|| check_health().map(|()| false), false)
-            .map(|batch| batch.items)
-    }
     /// Only a consumer that rebuilds a complete native snapshot may acknowledge
     /// lost events. Malformed input/native failures remain terminal.
-    pub fn drain_reconciling(
-        &self,
-        check_health: impl FnOnce() -> Result<bool>,
-    ) -> Result<EventBatch<T>> {
-        self.drain_inner(check_health, true)
-    }
-    fn drain_inner(
-        &self,
-        check_health: impl FnOnce() -> Result<bool>,
-        reconcile: bool,
-    ) -> Result<EventBatch<T>> {
+    pub fn drain(&self, check_health: impl FnOnce() -> Result<bool>) -> Result<EventBatch<T>> {
         {
             let state = self
                 .state
                 .lock()
                 .map_err(|_| Error::invalid("Attribution event ingress poisoned."))?;
             if let Some(error) = &state.failure {
-                return Err(self.observation_error(error));
+                return Err(observation_error(error));
             }
         }
         let discontinuity = match check_health() {
@@ -99,27 +87,22 @@ impl<T> EventQueue<T> {
             .lock()
             .map_err(|_| Error::invalid("Attribution event ingress poisoned."))?;
         if let Some(error) = &state.failure {
-            return Err(self.observation_error(error));
+            return Err(observation_error(error));
         }
         let discontinuity = discontinuity || state.overflowed;
-        if discontinuity && !reconcile {
-            let error = Error::invalid("Application-routing event queue overflowed.");
-            state.failure = Some(error.clone());
-            return Err(self.observation_error(&error));
-        }
         state.overflowed = false;
         state.bytes = 0;
         Ok(EventBatch {
-            items: state.items.drain(..).map(|(item, _)| item).collect(),
+            items: std::mem::take(&mut state.items),
             discontinuity,
         })
     }
-    fn observation_error(&self, error: &Error) -> Error {
-        Error::invalid(format!(
-            "Application-routing {} observation failed: {error}",
-            self.name
-        ))
-    }
+}
+
+fn observation_error(error: &Error) -> Error {
+    Error::invalid(format!(
+        "Application-routing process observation failed: {error}"
+    ))
 }
 
 #[cfg(test)]
@@ -128,31 +111,25 @@ mod tests {
 
     #[test]
     fn loss_requires_reconciliation_and_is_acknowledged_once() {
-        let queue = EventQueue::new("process");
+        let queue = EventQueue::default();
         for value in 0..=CAPACITY {
             queue.add(value).unwrap();
         }
-        let batch = queue.drain_reconciling(|| Ok(false)).unwrap();
+        let batch = queue.drain(|| Ok(false)).unwrap();
         assert!(batch.discontinuity);
         assert_eq!(batch.items.len(), CAPACITY);
         queue.add(42).unwrap();
-        let batch = queue.drain_reconciling(|| Ok(false)).unwrap();
+        let batch = queue.drain(|| Ok(false)).unwrap();
         assert!(!batch.discontinuity);
         assert_eq!(batch.items, [42]);
     }
 
     #[test]
-    fn non_reconciling_consumers_and_malformed_events_still_fail_closed() {
-        let queue = EventQueue::new("socket");
-        for _ in 0..=CAPACITY {
-            queue.add(()).unwrap();
-        }
-        assert!(queue.drain(|| Ok(())).is_err());
-        assert!(queue.drain_reconciling(|| Ok(false)).is_err());
-        let queue = EventQueue::<()>::new("process");
+    fn malformed_process_events_still_fail_closed() {
+        let queue = EventQueue::<()>::default();
         queue.fail(Error::invalid("Malformed event")).unwrap();
         assert!(queue
-            .drain_reconciling(|| Ok(true))
+            .drain(|| Ok(true))
             .unwrap_err()
             .to_string()
             .contains("Malformed event"));
@@ -160,9 +137,9 @@ mod tests {
 
     #[test]
     fn health_callback_can_deliver_events_while_reporting_loss() {
-        let queue = EventQueue::new("process");
+        let queue = EventQueue::default();
         let batch = queue
-            .drain_reconciling(|| {
+            .drain(|| {
                 queue.add(7)?;
                 Ok(true)
             })
@@ -172,14 +149,14 @@ mod tests {
     }
     #[test]
     fn variable_size_events_are_bounded_by_bytes_before_the_count_limit() {
-        let queue = EventQueue::new("process");
+        let queue = EventQueue::default();
         queue.add_sized(1, BYTE_CAPACITY).unwrap();
         queue.add_sized(2, 1).unwrap();
-        let batch = queue.drain_reconciling(|| Ok(false)).unwrap();
+        let batch = queue.drain(|| Ok(false)).unwrap();
         assert!(batch.discontinuity);
         assert_eq!(batch.items, [1]);
         queue.add_sized(3, 1).unwrap();
-        let batch = queue.drain_reconciling(|| Ok(false)).unwrap();
+        let batch = queue.drain(|| Ok(false)).unwrap();
         assert!(!batch.discontinuity);
         assert_eq!(batch.items, [3]);
     }

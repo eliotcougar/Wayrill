@@ -464,7 +464,7 @@ mod tests {
         shared["tag"] = json!("shared");
         shared["settings"]["name"] = json!("Wayrill-ICS");
         config["inbounds"].as_array_mut().unwrap().push(shared);
-        let mut capture: crate::capture::Plan=serde_json::from_value(json!({"version":1,"inputs":[],"interfaces":{"monitorNewInterfaces":true,"interfaces":[]},"bypassLocalTraffic":true,"tunSharing":{"tag":"shared","expectedVersion":"a".repeat(64),"publicId":"22944640-3598-4b5d-aa13-06ea38f26fb0","privateId":"830b3b6e-fa82-4103-8ff5-66f93d1dafa4","upstreamTags":["direct"],"ipv6":false}})).unwrap();
+        let mut capture: crate::capture::Plan=serde_json::from_value(json!({"version":1,"inputs":[],"tunSharing":{"tag":"shared","expectedVersion":"a".repeat(64),"publicId":"22944640-3598-4b5d-aa13-06ea38f26fb0","privateId":"830b3b6e-fa82-4103-8ff5-66f93d1dafa4","upstreamTags":["direct"],"ipv6":false}})).unwrap();
         let key = network_key(&config, Some(&capture));
         capture.tun_sharing.as_mut().unwrap().upstream_tags = vec!["another-direct".into()];
         assert!(compatible(&key, &network_key(&config, Some(&capture))));

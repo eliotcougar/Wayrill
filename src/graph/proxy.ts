@@ -1,5 +1,4 @@
 import { jsonRecord, valueAt, jsonText, jsonArray } from './xrayJson';
-import type { CapturePlan } from './capture';
 
 function ambiguousKeys(value: unknown): boolean {
   if (!jsonRecord(value)) return false;
@@ -10,16 +9,9 @@ function ambiguousKeys(value: unknown): boolean {
 // WinINet and the subscription downloader send ordinary unauthenticated HTTP.
 // SOCKS/Mixed also accept HTTP, but an encrypted/authenticated transport cannot
 // be adopted as a system HTTP proxy merely because its protocol name matches.
-export function httpProxyInputs(
-  config: Record<string, unknown> | null,
-  capture?: CapturePlan | null,
-): Record<string, unknown>[] {
+export function httpProxyInputs(config: Record<string, unknown> | null): Record<string, unknown>[] {
   if (!jsonArray(config?.inbounds)) return [];
-  const privateTags = new Set(capture?.inputs.map((input) => input.tag));
   return config.inbounds.filter(jsonRecord).filter((input) => {
-    // Capture relays acquire private credentials at runtime; their saved
-    // noauth template must never be offered to ordinary proxy clients.
-    if (privateTags.has(String(input.tag))) return false;
     if (
       !['http', 'mixed', 'socks'].includes(String(input.protocol)) ||
       input.listen !== '127.0.0.1'

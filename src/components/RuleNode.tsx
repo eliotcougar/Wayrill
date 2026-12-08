@@ -57,7 +57,6 @@ function RuleNode({ id, data, selected, isConnectable }: NodeProps<RuleNodeType>
   const table =
     data.kind === 'ics-tun' ||
     data.kind === 'fakedns' ||
-    data.kind === 'windivert-inbound' ||
     isRuleTableKind(data.kind) ||
     isDnsEditor(data) ||
     isPolicyKind(data.kind) ||
@@ -133,25 +132,23 @@ function RuleNode({ id, data, selected, isConnectable }: NodeProps<RuleNodeType>
                   : isProtocolKind(data.kind) ||
                       ['xray-inbound', 'xray-outbound'].includes(data.kind)
                     ? 'protocol'
-                    : data.kind === 'windivert-inbound'
-                      ? 'adapters'
-                      : data.kind === 'proxy-chain'
-                        ? 'chain'
-                        : data.kind === 'policy-group'
-                          ? 'group'
-                          : data.kind === 'observatory'
-                            ? 'probes'
-                            : data.kind === 'fakedns'
-                              ? 'FakeDNS'
-                              : data.kind === 'dns-servers'
-                                ? 'servers'
-                                : data.kind === 'xray-options'
-                                  ? 'settings'
-                                  : data.kind === 'xray-dns-servers'
-                                    ? 'servers'
-                                    : ['dns-handler', 'xray-dns'].includes(data.kind)
-                                      ? 'DNS'
-                                      : 'rules'}
+                    : data.kind === 'proxy-chain'
+                      ? 'chain'
+                      : data.kind === 'policy-group'
+                        ? 'group'
+                        : data.kind === 'observatory'
+                          ? 'probes'
+                          : data.kind === 'fakedns'
+                            ? 'FakeDNS'
+                            : data.kind === 'dns-servers'
+                              ? 'servers'
+                              : data.kind === 'xray-options'
+                                ? 'settings'
+                                : data.kind === 'xray-dns-servers'
+                                  ? 'servers'
+                                  : ['dns-handler', 'xray-dns'].includes(data.kind)
+                                    ? 'DNS'
+                                    : 'rules'}
                 …
               </button>
             )}

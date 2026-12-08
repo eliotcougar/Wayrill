@@ -127,11 +127,9 @@ impl<'a> KernelActivation<'a> {
     fn finish_restore(&mut self) -> Result<()> {
         self.kernel.events.routing.revision(self.kernel.revision());
         if let Some(previous) = &self.kernel.profile {
-            self.kernel.proxy.reapply(
-                &self.capture_settings,
-                &previous.config,
-                previous.capture.as_ref(),
-            )?;
+            self.kernel
+                .proxy
+                .reapply(&self.capture_settings, &previous.config)?;
             self.kernel.changed("system.captureChanged");
         }
         if self.kernel.core_state == CoreState::Running || !self.kernel.recovery.wants_running() {
@@ -184,7 +182,7 @@ impl<'a> KernelActivation<'a> {
         if let Some(pool) = &self.kernel.fake_dns {
             pool.instrument(&mut config)?;
         }
-        let (runtime, _) = capture::instrument(self.capture.as_ref(), &config)?;
+        let runtime = config;
         let control = self.kernel.control.as_ref().unwrap();
         let Some(routes) =
             self.kernel
@@ -445,7 +443,7 @@ impl crate::activation::Activation for KernelActivation<'_> {
         self.kernel.progress(crate::lifecycle::Stage::ApplySettings);
         self.kernel
             .proxy
-            .reapply(&self.capture_settings, &self.config, self.capture.as_ref())?;
+            .reapply(&self.capture_settings, &self.config)?;
         self.kernel.changed("system.captureChanged");
         Ok(())
     }

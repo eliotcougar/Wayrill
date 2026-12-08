@@ -313,7 +313,7 @@ impl Supervisor {
         // retrying their guarded inspection never authorizes overwriting edits.
         if matches!(
             error.code.as_str(),
-            "ICS_DISABLED" | "OWNER_MISMATCH" | "STATE_INTEGRITY" | "NO_CONFIG"
+            "ICS_DISABLED" | "OWNER_MISMATCH" | "STATE_INTEGRITY" | "NO_CONFIG" | "CAPTURE_RETIRED"
         ) {
             self.state = State::Blocked(error);
         } else {

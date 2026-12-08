@@ -19,7 +19,7 @@ sharing boundaries and capture behavior.
 | --- | --- |
 | Route selected apps or destinations to different exits | [Traffic rules](guide/traffic-rules.md) |
 | Choose DNS resolvers, fallback or FakeDNS | [DNS and FakeDNS](guide/dns.md) |
-| Use TUN/WinDivert or assign Windows proxy settings | [Windows capture](guide/capture.md) |
+| Use TUN or assign Windows proxy settings | [Windows capture](guide/capture.md) |
 | Route a TV/router through Windows sharing | [Internet sharing](guide/sharing.md) |
 | Import subscriptions and build reusable groups/chains | [Stash and subscriptions](guide/stash.md) |
 | Publish and receive managed configurations | [Wayrill Pool](guide/pool.md) |

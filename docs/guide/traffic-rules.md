@@ -38,7 +38,7 @@ traffic and cannot recover every encrypted name or protocol.
 
 ## Match applications
 
-Host TUN and WinDivert can match executable names, exact paths, folders, child
+Host TUN can match executable names, exact paths, folders, child
 processes, Windows services and packaged apps. Use **Choose from this PC** to
 avoid typing a path or package identity by hand. Review the full path before
 selecting an executable; different installations can have the same filename.

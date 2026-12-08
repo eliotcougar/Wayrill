@@ -34,7 +34,7 @@ pub enum NetworkChange {
 pub enum Fault {
     Core,
     FakeDns,
-    Capture,
+
     Tun,
     Network,
 }
@@ -48,7 +48,7 @@ impl Fault {
     pub fn event(self) -> &'static str {
         match self {
             Self::Core | Self::FakeDns => "core.state",
-            Self::Capture => "capture.failed",
+
             Self::Tun => "tun.failed",
             Self::Network => "network.failed",
         }
@@ -86,15 +86,6 @@ impl Retirement {
     }
     pub fn restore_settings(self) -> bool {
         matches!(self, Self::Stop(_) | Self::Shutdown(ServiceExit::Stop))
-    }
-    pub fn retain_capture(self) -> bool {
-        matches!(
-            self,
-            Self::Replace(
-                NetworkChange::Reconfigure | NetworkChange::PreserveNetwork,
-                _
-            ) | Self::Fault(Fault::Core)
-        )
     }
     pub fn retain_network(self) -> bool {
         matches!(
@@ -166,7 +157,7 @@ pub enum Stage {
     StartSharing,
     UpdateRules,
     RenameAdapters,
-    DrainCapture,
+
     SaveCounters,
     RestoreSettings,
     StopCore,
@@ -175,7 +166,7 @@ pub enum Stage {
     StartCore,
     WaitCore,
     StartTun,
-    StartCapture,
+
     ApplySettings,
     Commit,
 }
@@ -216,7 +207,7 @@ impl Progress {
             (_, Preflight) => 0,
             (_, ProtectApps) => 22,
             (Stop, RetireTun | RetireSharing) => 10,
-            (Stop, DrainCapture) => 35,
+
             (Stop, SaveCounters) => 50,
             (Stop, RestoreSettings) => 65,
             (Stop, StopCore) => 85,
@@ -225,13 +216,13 @@ impl Progress {
             (_, Checkpoint) => 20,
             (_, RetireTun | RetireSharing) => 25,
             (_, UpdateRules | RenameAdapters) => 70,
-            (_, DrainCapture | SaveCounters | RestoreSettings | StopCore) => 30,
+            (_, SaveCounters | RestoreSettings | StopCore) => 30,
             (_, SaveProfile) => 35,
             (_, Prepare) => 40,
             (_, StartCore) => 50,
             (_, WaitCore) => 60,
             (_, StartTun | StartSharing) => 70,
-            (_, StartCapture) => 85,
+
             (_, ApplySettings) => 93,
             (_, Commit) => 98,
         };
@@ -276,68 +267,6 @@ mod tests {
             SharingExit::Disable
         );
         assert!(Retirement::Stop(SharingExit::Disable).restore_settings());
-    }
-    #[test]
-    fn retirement_policy_covers_every_intent_without_releasing_settings_on_faults() {
-        use NetworkChange::*;
-        for (intent, settings, capture, network, dns) in [
-            (
-                Retirement::Stop(SharingExit::Native),
-                true,
-                false,
-                false,
-                true,
-            ),
-            (
-                Retirement::Replace(Reconfigure, SharingExit::Suspend),
-                false,
-                true,
-                false,
-                false,
-            ),
-            (
-                Retirement::Replace(PreserveNetwork, SharingExit::Suspend),
-                false,
-                true,
-                true,
-                false,
-            ),
-            (
-                Retirement::Replace(Rebootstrap, SharingExit::Suspend),
-                false,
-                false,
-                false,
-                false,
-            ),
-            (Retirement::Fault(Fault::Core), false, true, true, false),
-            (
-                Retirement::Fault(Fault::Capture),
-                false,
-                false,
-                false,
-                false,
-            ),
-            (Retirement::Fault(Fault::Tun), false, false, false, false),
-            (
-                Retirement::Fault(Fault::Network),
-                false,
-                false,
-                false,
-                false,
-            ),
-            (Retirement::Fault(Fault::FakeDns), false, false, false, true),
-        ] {
-            assert_eq!(
-                (
-                    intent.restore_settings(),
-                    intent.retain_capture(),
-                    intent.retain_network(),
-                    intent.release_fake_dns()
-                ),
-                (settings, capture, network, dns),
-                "{intent:?}"
-            );
-        }
     }
     #[test]
     fn cleanup_keeps_every_recorded_failure_in_order() {
@@ -447,9 +376,7 @@ mod tests {
         ] {
             let intent = Retirement::Shutdown(reason);
             assert_eq!(intent.restore_settings(), reason == ServiceExit::Stop);
-            assert!(
-                !intent.retain_capture() && !intent.retain_network() && intent.release_fake_dns()
-            );
+            assert!(!intent.retain_network() && intent.release_fake_dns());
             assert_eq!(intent.sharing(), SharingExit::Suspend);
         }
     }

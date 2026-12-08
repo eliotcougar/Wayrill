@@ -99,29 +99,6 @@ export type ServiceSnapshot = {
       private: string | null;
     };
   };
-  winDivert: {
-    available: boolean;
-    mode: string;
-    state: string;
-    packets: number;
-    bytes: number;
-    port?: number;
-    lastError?: number;
-  };
-  capture?: {
-    state: string;
-    mode: string;
-    inputs: string[];
-    lastError?: string | null;
-    packets?: number;
-    bytes?: number;
-    firewallManaged?: boolean;
-    firewallRecoveryError?: string | null;
-    availability?: {
-      state: 'available' | 'blocked' | 'unknown';
-      message: string | null;
-    };
-  };
   systemProxy: {
     managed: boolean;
     conflict: boolean;

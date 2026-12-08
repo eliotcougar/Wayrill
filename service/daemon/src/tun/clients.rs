@@ -323,7 +323,7 @@ impl Lease {
 }
 
 /// Short, unsolicited RFC 4861/4862 RAs. No packet receiver or client parser,
-/// DHCP replacement, WinDivert handle, native IPv6 prefix delegation or NAT66.
+/// DHCP replacement, native IPv6 prefix delegation or NAT66.
 pub(super) struct Advertiser {
     socket: UdpSocket,
     target: SocketAddrV6,

@@ -9,7 +9,7 @@
 | Browser Companion and native host | Current-tab request domains, read-only route correlation and bounded requests to open the desktop rule editor |
 | Rust networking service | Applied state, activation/recovery, core/helper lifetimes, subscriptions/resources and owned system settings |
 | Restricted subscription engine helper | Fixed bundled parser/compiler code in QuickJS; no arbitrary OS/network imports |
-| Capture/attribution workers | Contained native packet/process/NAT/catalogue/sharing operations; separate GPL leaf workspace |
+| Attribution worker | Contained native process and NAT observation, catalogue, Loopback and sharing operations; separate GPL leaf workspace |
 | Custom Xray processes | Routing, DNS, observations/statistics and isolated TUN execution with shared mapping integration |
 
 Draft, Stash, applied revision and runtime are separate state. Saving a draft is

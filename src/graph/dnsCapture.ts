@@ -13,11 +13,7 @@ import type { Diagnostic, GraphState } from './types';
 /** True only for Windows DNS destinations that actually enter this handler. */
 export function capturesSystemDns(graph: GraphState, handlerId: string): boolean {
   for (const node of graph.nodes) {
-    if (
-      node.data.enabled === false ||
-      !['tun-inbound', 'windivert-inbound'].includes(node.data.kind)
-    )
-      continue;
+    if (node.data.enabled === false || node.data.kind !== 'tun-inbound') continue;
     if (node.data.kind === 'tun-inbound') {
       let settings: Record<string, unknown>;
       try {

@@ -1,6 +1,6 @@
 //! Owner-authorized, reversible proxy settings for Windows' separate consumers.
 use crate::{
-    capture, storage,
+    storage,
     system_native::{self, Advanced, Channel, NativeValue, ENV_NAMES},
 };
 use serde::{Deserialize, Serialize};
@@ -175,12 +175,12 @@ pub fn version<T: Serialize>(value: &T) -> String {
 fn invalid(message: &str) -> ApiError {
     ApiError::new("INVALID_PARAMS", message)
 }
-pub fn inputs(config: &Value, plan: Option<&capture::Plan>) -> Vec<Value> {
+pub fn inputs(config: &Value) -> Vec<Value> {
     config["inbounds"]
         .as_array()
         .into_iter()
         .flatten()
-        .filter(|input| capture::public_proxy_input(input, plan))
+        .filter(|input| wayrill_protocol::http_proxy_input(input))
         .map(|input| {
             json!({
                 "tag": input["tag"],
@@ -191,19 +191,19 @@ pub fn inputs(config: &Value, plan: Option<&capture::Plan>) -> Vec<Value> {
         })
         .collect()
 }
-pub fn port(config: &Value, plan: Option<&capture::Plan>, tag: &str, socks: bool) -> Result<u16> {
+pub fn port(config: &Value, tag: &str, socks: bool) -> Result<u16> {
     config["inbounds"]
         .as_array()
         .into_iter()
         .flatten()
         .find(|input| input["tag"].as_str() == Some(tag))
         .filter(|input| {
-            capture::public_proxy_input(input, plan)
+            wayrill_protocol::http_proxy_input(input)
                 && (!socks || matches!(input["protocol"].as_str(), Some("socks" | "mixed")))
         })
         .and_then(|input| input["port"].as_u64())
         .map(|port| port as u16)
-        .ok_or_else(|| invalid("Choose a plain, unauthenticated running loopback proxy input, separate from a WinDivert relay."))
+        .ok_or_else(|| invalid("Choose a plain, unauthenticated running loopback proxy input."))
 }
 // Windows proxy bypass lists use semicolons; NO_PROXY retains its own grammar.
 pub fn windows_bypass(value: &str) -> Result<String> {
@@ -321,19 +321,14 @@ pub fn validate(request: &Request) -> Result<()> {
     }
     Ok(())
 }
-pub fn build(
-    request: &Request,
-    current: &NativeValue,
-    config: &Value,
-    plan: Option<&capture::Plan>,
-) -> Result<NativeValue> {
+pub fn build(request: &Request, current: &NativeValue, config: &Value) -> Result<NativeValue> {
     validate(request)?;
     match current {
         NativeValue::Environment { .. } => {
             let main = if request.http || request.https || request.ftp {
                 Some(format!(
                     "http://127.0.0.1:{}",
-                    port(config, plan, &request.input_tag, false)?
+                    port(config, &request.input_tag, false)?
                 ))
             } else {
                 None
@@ -344,7 +339,6 @@ pub fn build(
                     request.all_protocol,
                     port(
                         config,
-                        plan,
                         &request.all_input_tag,
                         request.all_protocol != "http"
                     )?
@@ -371,10 +365,7 @@ pub fn build(
         NativeValue::Advanced { settings: current } => Ok(NativeValue::Advanced {
             settings: Advanced {
                 proxy: if request.mode == "proxy" {
-                    format!(
-                        "127.0.0.1:{}",
-                        port(config, plan, &request.input_tag, false)?
-                    )
+                    format!("127.0.0.1:{}", port(config, &request.input_tag, false)?)
                 } else {
                     String::new()
                 },
@@ -397,10 +388,7 @@ pub fn build(
             }
             Ok(NativeValue::Winhttp {
                 access: 3,
-                proxy: format!(
-                    "127.0.0.1:{}",
-                    port(config, plan, &request.input_tag, false)?
-                ),
+                proxy: format!("127.0.0.1:{}", port(config, &request.input_tag, false)?),
                 bypass: windows_bypass(&request.bypass)?,
             })
         }
@@ -563,12 +551,7 @@ impl Manager {
         self.deferred.extend(deferred);
         result
     }
-    pub fn preflight(
-        &mut self,
-        requests: &[Request],
-        config: &Value,
-        plan: Option<&capture::Plan>,
-    ) -> Result<()> {
+    pub fn preflight(&mut self, requests: &[Request], config: &Value) -> Result<()> {
         let baseline = self.leases()?;
         for request in requests {
             let current = self.current(request.channel);
@@ -584,7 +567,7 @@ impl Manager {
                 .as_ref()
                 .or_else(|| baseline.get(&request.channel).map(|l| &l.applied))
             {
-                build(request, current, config, plan)?;
+                build(request, current, config)?;
             }
         }
         Ok(())
@@ -669,14 +652,9 @@ impl Manager {
             }
         }
     }
-    pub fn set(
-        &mut self,
-        request: Request,
-        config: &Value,
-        plan: Option<&capture::Plan>,
-    ) -> Result<()> {
+    pub fn set(&mut self, request: Request, config: &Value) -> Result<()> {
         let current = self.current(request.channel)?;
-        let next = build(&request, &current, config, plan)?;
+        let next = build(&request, &current, config)?;
         self.replace(
             request.channel,
             &request.expected_version,
@@ -783,12 +761,7 @@ impl Manager {
         }
         cleanup.finish()
     }
-    pub fn reapply(
-        &mut self,
-        requests: &[Request],
-        config: &Value,
-        plan: Option<&capture::Plan>,
-    ) -> Result<()> {
+    pub fn reapply(&mut self, requests: &[Request], config: &Value) -> Result<()> {
         let leases = self.leases()?;
         for request in requests {
             let channel = request.channel;
@@ -799,7 +772,7 @@ impl Manager {
             };
             let mut request = request.clone();
             request.expected_version = version(&current);
-            let result = self.set(request, config, plan);
+            let result = self.set(request, config);
             if read_binding(channel, leased, result, &mut self.deferred)?.is_some() {
                 self.deferred.remove(&channel);
             }
@@ -810,13 +783,9 @@ impl Manager {
         !self.deferred.is_empty()
     }
 
-    pub(crate) fn reconcile_user(
-        &mut self,
-        config: &Value,
-        plan: Option<&capture::Plan>,
-    ) -> Result<()> {
+    pub(crate) fn reconcile_user(&mut self, config: &Value) -> Result<()> {
         self.reconcile_deferred(Self::current, |manager, request| {
-            manager.set(request, config, plan)
+            manager.set(request, config)
         })
     }
 
@@ -946,21 +915,17 @@ mod tests {
         assert!(manager.user_deferred());
         let config = json!({"inbounds":[{"tag":"local-http","protocol":"http","listen":"127.0.0.1","port":20808},{"tag":"local-socks","protocol":"socks","listen":"127.0.0.1","port":20809,"settings":{}}]});
         manager
-            .preflight(std::slice::from_ref(&request), &config, None)
+            .preflight(std::slice::from_ref(&request), &config)
             .unwrap();
         manager
-            .reapply(std::slice::from_ref(&request), &config, None)
+            .reapply(std::slice::from_ref(&request), &config)
             .unwrap();
-        manager.reconcile_user(&config, None).unwrap();
+        manager.reconcile_user(&config).unwrap();
         assert!(manager.user_deferred());
         assert_eq!(std::fs::read(&manager.journal).unwrap(), original);
         assert!(
             manager
-                .preflight(
-                    std::slice::from_ref(&request),
-                    &json!({"inbounds":[]}),
-                    None
-                )
+                .preflight(std::slice::from_ref(&request), &json!({"inbounds":[]}))
                 .is_err(),
             "Deferred reads must still validate the graph binding"
         );
@@ -1216,7 +1181,6 @@ mod tests {
                 values: BTreeMap::new(),
             },
             &wayrill_protocol::direct_example(),
-            None,
         )
         .unwrap();
         if let NativeValue::Environment { values } = environment {
@@ -1248,7 +1212,7 @@ mod tests {
         request.channel = Channel::WinhttpUser;
         request.mode = "automatic".into();
         request.pac_url = raw.into();
-        let next = build(&request, &current, &json!({}), None).unwrap();
+        let next = build(&request, &current, &json!({})).unwrap();
         if let NativeValue::Advanced { settings } = &next {
             assert_eq!(settings.pac, encoded);
         } else {
@@ -1264,7 +1228,6 @@ mod tests {
                 values: BTreeMap::new(),
             },
             &wayrill_protocol::direct_example(),
-            None,
         )
         .unwrap();
         let NativeValue::Environment { values } = value else {
@@ -1290,10 +1253,9 @@ mod tests {
                 values: BTreeMap::new()
             },
             &config,
-            None
         )
         .is_err());
-        assert!(port(&config, None, "local-http", true).is_err());
+        assert!(port(&config, "local-http", true).is_err());
     }
     #[test]
     fn a_shared_port_does_not_make_an_incompatible_tag_a_proxy() {
@@ -1310,15 +1272,15 @@ mod tests {
             let config = wayrill_protocol::normalize_config(config).unwrap();
             assert!(wayrill_protocol::http_proxy_port(&config, 2080));
             assert_eq!(
-                inputs(&config, None)
+                inputs(&config)
                     .iter()
                     .map(|input| input["tag"].as_str().unwrap())
                     .collect::<Vec<_>>(),
                 vec!["local-socks"]
             );
-            assert_eq!(port(&config, None, "local-socks", true).unwrap(), 2080);
+            assert_eq!(port(&config, "local-socks", true).unwrap(), 2080);
             assert_eq!(
-                port(&config, None, "local-http", false).unwrap_err().code,
+                port(&config, "local-http", false).unwrap_err().code,
                 "INVALID_PARAMS"
             );
             assert!(build(
@@ -1327,7 +1289,6 @@ mod tests {
                     values: BTreeMap::new()
                 },
                 &config,
-                None
             )
             .is_err());
         }
@@ -1355,7 +1316,7 @@ mod tests {
             bypass: String::new(),
         };
         assert_eq!(
-            build(&r, &v, &wayrill_protocol::direct_example(), None)
+            build(&r, &v, &wayrill_protocol::direct_example())
                 .unwrap_err()
                 .code,
             "ADVPROXY_UNAVAILABLE"
@@ -1366,7 +1327,7 @@ mod tests {
         let before = NativeValue::Environment {
             values: ENV_NAMES.into_iter().map(|n| (n.into(), None)).collect(),
         };
-        let applied = build(&req(), &before, &wayrill_protocol::direct_example(), None).unwrap();
+        let applied = build(&req(), &before, &wayrill_protocol::direct_example()).unwrap();
         let mut external = applied.clone();
         let NativeValue::Environment { values } = &mut external else {
             panic!()
@@ -1396,7 +1357,6 @@ mod tests {
                 values: BTreeMap::new()
             },
             &wayrill_protocol::direct_example(),
-            None
         )
         .is_err());
     }
@@ -1414,7 +1374,7 @@ mod tests {
         let before = advanced_baseline();
         let mut request = req();
         request.channel = Channel::WinhttpMachine;
-        let applied = build(&request, &before, &wayrill_protocol::direct_example(), None).unwrap();
+        let applied = build(&request, &before, &wayrill_protocol::direct_example()).unwrap();
         let NativeValue::Advanced { settings } = &applied else {
             panic!()
         };
@@ -1440,7 +1400,7 @@ mod tests {
         let before = advanced_baseline();
         let mut request = req();
         request.channel = Channel::WinhttpMachine;
-        let applied = build(&request, &before, &wayrill_protocol::direct_example(), None).unwrap();
+        let applied = build(&request, &before, &wayrill_protocol::direct_example()).unwrap();
         for field in ["policy", "discovery"] {
             let mut external = applied.clone();
             let NativeValue::Advanced { settings } = &mut external else {
@@ -1466,7 +1426,7 @@ mod tests {
         };
         let mut request = req();
         request.channel = Channel::WinhttpMachine;
-        let applied = build(&request, &before, &wayrill_protocol::direct_example(), None).unwrap();
+        let applied = build(&request, &before, &wayrill_protocol::direct_example()).unwrap();
         assert_eq!(
             recovery(&applied, &before, &applied),
             (before.clone(), false)
@@ -1485,8 +1445,7 @@ mod tests {
         assert_eq!(cleared, before);
         request.mode = "automatic".into();
         request.auto_detect = true;
-        let automatic =
-            build(&request, &before, &wayrill_protocol::direct_example(), None).unwrap();
+        let automatic = build(&request, &before, &wayrill_protocol::direct_example()).unwrap();
         let observed = NativeValue::Advanced { settings: system_native::parse_advanced(r#"{"ProxyIsEnabled":false,"Proxy":"proxy.example:8080","ProxyBypass":"<local>","AutoConfigIsEnabled":false,"AutoconfigUrl":"https://example.org/cached.pac","AutoDetect":true,"PerUserProxySettings":false}"#).unwrap() };
         assert_eq!(automatic, observed);
         assert_eq!(
@@ -1592,13 +1551,7 @@ mod tests {
         let mut request = req();
         request.channel = Channel::WinhttpLegacy;
         let current = legacy_lease().applied;
-        let applied = build(
-            &request,
-            &current,
-            &wayrill_protocol::direct_example(),
-            None,
-        )
-        .unwrap();
+        let applied = build(&request, &current, &wayrill_protocol::direct_example()).unwrap();
         assert_eq!(
             applied,
             NativeValue::Winhttp {
