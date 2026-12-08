@@ -12,7 +12,7 @@ selected apps through a proxy, and give DNS its own rules. Wayrill runs the grap
 as a Windows service. The bundled **Wayrill Aquifer** uses the same editing
 approach to manage Xray on a Linux server over SSH.
 
-[**Download the 0.39.0 Windows beta**](https://github.com/eliotcougar/Wayrill/releases/tag/v0.39.0) ·
+[**Download the 0.41.0 Windows beta**](https://github.com/eliotcougar/Wayrill/releases/tag/v0.41.0) ·
 [Getting started](docs/guide/getting-started.md) ·
 [Documentation](docs/README.md) ·
 [Report a problem](https://github.com/eliotcougar/Wayrill/issues)
@@ -23,6 +23,17 @@ Windows 10/11 · x64 · Public beta
 [![CodeQL](https://github.com/eliotcougar/Wayrill/actions/workflows/codeql.yml/badge.svg?branch=main)](https://github.com/eliotcougar/Wayrill/actions/workflows/codeql.yml)
 
 ![Wayrill showing connected traffic filters, DNS resolvers, policy groups and outbounds](docs/images/wayrill.png)
+
+## New in 0.41.0
+
+**Help → Check for updates** can download and verify an installer, then start
+silent setup. Setup restores Wayrill's previous window or tray state. The update
+dialog and Settings share a preference for downloading through Wayrill or directly.
+
+Wayrill now uses TUN and ICS TUN for Windows packet capture. When you open an
+older graph, Wayrill skips WinDivert nodes and their connections. If WinDivert
+was your only inbound, connect a TUN adapter or proxy inbound before starting
+routing. [Upgrade notes](https://github.com/eliotcougar/Wayrill/releases/tag/v0.41.0).
 
 ## Why a graph?
 
