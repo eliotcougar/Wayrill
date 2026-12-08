@@ -22,7 +22,7 @@ use std::{
     net::{IpAddr, Ipv4Addr},
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
-        Arc, RwLock,
+        Arc, Mutex, RwLock,
     },
     time::Duration,
 };
@@ -50,6 +50,14 @@ pub struct TunInput {
     nat_tag: Option<String>,
     #[serde(default)]
     ambiguous_mask: Option<String>,
+    #[serde(default)]
+    binding: Option<Binding>,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Binding {
+    port: u16,
+    secret: String,
 }
 impl TunInput {
     fn policy(self) -> Result<(Arc<SharedPolicy>, String)> {
@@ -141,7 +149,42 @@ impl Rejections {
         }
     }
 }
+
+const INVENTORY_STALL_MS: u64 = 10_000;
+const ACTIVE_INVENTORY_MS: u64 = 3_000;
+
+#[derive(Default)]
+struct InventoryProgress {
+    completed: AtomicU64,
+    requested: AtomicU64,
+    usable: AtomicU64,
+    stalled_demand: Mutex<Option<u64>>,
+}
+impl InventoryProgress {
+    fn check(&self, now: u64) -> Result<()> {
+        let completed = self.completed.load(Ordering::Acquire);
+        let requested = self.requested.load(Ordering::Acquire);
+        let usable = self.usable.load(Ordering::Acquire);
+        let mut since = self.stalled_demand.lock().unwrap();
+        let recent_demand = requested != 0 && now.saturating_sub(requested) <= ACTIVE_INVENTORY_MS;
+        if !recent_demand || now.saturating_sub(usable) <= ACTIVE_INVENTORY_MS {
+            *since = None;
+        } else if now.saturating_sub(*since.get_or_insert(now)) >= INVENTORY_STALL_MS {
+            return Err(Error::invalid(
+                "TUN attribution has not published usable ownership data for active traffic.",
+            ));
+        }
+        if completed != 0 && now.saturating_sub(completed) >= INVENTORY_STALL_MS {
+            return Err(Error::invalid(
+                "TUN attribution inventory stopped making progress.",
+            ));
+        }
+        Ok(())
+    }
+}
+
 struct State {
+    inventory: InventoryProgress,
     rejections: Rejections,
     ambiguous_mask: Option<String>,
     published: RwLock<Published>,
@@ -312,6 +355,9 @@ impl State {
     }
 
     fn request_ownership(&self, udp: bool) {
+        self.inventory
+            .requested
+            .fetch_max(clock::milliseconds(), Ordering::Release);
         self.ownership_requested.store(true, Ordering::Release);
         if udp {
             self.udp_changed.notify_one();
@@ -519,9 +565,18 @@ fn observe_inventory(
         } else {
             InventoryRead::Maintenance
         };
-        match sample(read) {
+        let sample = sample(read);
+        let completed = clock::milliseconds();
+        state
+            .inventory
+            .completed
+            .store(completed, Ordering::Release);
+        match sample {
             Ok(Some(snapshot)) => {
                 read_at = snapshot.read_at;
+                if snapshot.is_fresh(completed, 0) {
+                    state.inventory.usable.store(completed, Ordering::Release);
+                }
                 state.publish(Published::Observing(Arc::new(snapshot)))?;
                 if retries != 0 {
                     eprintln!("TUN attribution inventory recovered.");
@@ -574,15 +629,31 @@ pub struct TunApplications {
     nat_cancellation: native::nat_sessions::Cancellation,
 }
 impl TunApplications {
-    pub async fn start(input: TunInput) -> Result<Self> {
+    pub async fn start(mut input: TunInput) -> Result<Self> {
+        let binding = input.binding.take();
         let nat_tag = input.nat_tag.clone();
         let ambiguous_mask = input.ambiguous_mask.clone();
         let (rules, zero) = input.policy()?;
         let mut secret = [0; 32];
-        getrandom::fill(&mut secret).map_err(|error| {
-            Error::invalid(format!("TUN attribution random source failed: {error}"))
-        })?;
-        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+        let port = if let Some(binding) = binding {
+            if binding.port == 0
+                || binding.secret.len() != 64
+                || !binding.secret.bytes().all(|byte| byte.is_ascii_hexdigit())
+            {
+                return Err(Error::invalid("Invalid retained TUN attribution binding."));
+            }
+            for (index, byte) in secret.iter_mut().enumerate() {
+                *byte = u8::from_str_radix(&binding.secret[2 * index..2 * index + 2], 16)
+                    .map_err(|_| Error::invalid("Invalid retained TUN attribution identity."))?;
+            }
+            binding.port
+        } else {
+            getrandom::fill(&mut secret).map_err(|error| {
+                Error::invalid(format!("TUN attribution random source failed: {error}"))
+            })?;
+            0
+        };
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, port)).await?;
         let endpoint = BridgeEndpoint {
             port: listener.local_addr()?.port(),
             secret: secret.iter().map(|b| format!("{b:02x}")).collect(),
@@ -590,6 +661,7 @@ impl TunApplications {
             nat_tag,
         };
         let state = Arc::new(State {
+            inventory: InventoryProgress::default(),
             rejections: Rejections::default(),
             ambiguous_mask,
             published: RwLock::new(Published::default()),
@@ -609,6 +681,11 @@ impl TunApplications {
         // One dedicated native refresh task keeps Windows process/table reads
         // away from async clients. Event bursts are coalesced to at most 10 Hz.
         let refresh = tokio::task::spawn_blocking(move || {
+            // The native inventory thread has its own health clock and diagnostics identity.
+            use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadDescription};
+            let thread_name: Vec<_> = "Wayrill TUN inventory".encode_utf16().chain([0]).collect();
+            // SAFETY: current-thread pseudo-handle and a live NUL-terminated string.
+            unsafe { SetThreadDescription(GetCurrentThread(), thread_name.as_ptr()) };
             let mut ready = Some(ready);
             let mut source = None;
             let run = || -> Result<()> {
@@ -728,7 +805,7 @@ impl TunApplications {
                 "TUN attribution background task ended unexpectedly.",
             ));
         }
-        Ok(())
+        self.state.inventory.check(clock::milliseconds())
     }
     pub async fn close(&mut self) -> Result<()> {
         let _ = self.stop.send(true);
@@ -1112,6 +1189,25 @@ async fn accept_loop(
 mod tests {
     use super::*;
 
+    #[test]
+    fn watchdog_distinguishes_idle_inventory_from_failure_under_demand() {
+        let inventory = InventoryProgress::default();
+        inventory.completed.store(20_000, Ordering::Release);
+        assert!(inventory.check(20_000).is_ok());
+        assert!(inventory.check(30_000).is_err());
+
+        for now in [31_000, 35_000, 39_000] {
+            inventory.completed.store(now, Ordering::Release);
+            inventory.requested.store(now, Ordering::Release);
+            assert!(inventory.check(now).is_ok());
+        }
+        inventory.completed.store(41_000, Ordering::Release);
+        inventory.requested.store(41_000, Ordering::Release);
+        assert!(inventory.check(41_000).is_err());
+        inventory.usable.store(41_000, Ordering::Release);
+        assert!(inventory.check(41_000).is_ok());
+    }
+
     #[tokio::test]
     async fn a_failed_idle_read_withdraws_ownership_until_a_full_retry_succeeds() {
         let state = lifecycle_state();
@@ -1425,6 +1521,7 @@ mod tests {
     async fn failed_listener_is_unhealthy_even_with_a_cached_snapshot() {
         let (stop, stopping) = watch::channel(false);
         let state = Arc::new(State {
+            inventory: InventoryProgress::default(),
             rejections: Rejections::default(),
             ambiguous_mask: None,
             published: RwLock::new(Published::default()),
@@ -1495,6 +1592,7 @@ mod tests {
     }
     fn lifecycle_state() -> Arc<State> {
         Arc::new(State {
+            inventory: InventoryProgress::default(),
             rejections: Rejections::default(),
             ambiguous_mask: None,
             published: RwLock::new(Published::default()),

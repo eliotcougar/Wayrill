@@ -167,6 +167,7 @@ import useManagedPoolGraph from './pool/useManagedPoolGraph';
 
 import CompanionSettings from './components/CompanionSettings';
 import TimezoneSettings from './components/TimezoneSettings';
+import PrivateForwardingSettings from './components/PrivateForwardingSettings';
 import CompanionRuleDialog from './components/CompanionRuleDialog';
 import useCompanionRuleRequest from './useCompanionRuleRequest';
 import { addCompanionDomain } from './companionRules';
@@ -221,6 +222,7 @@ function GraphEditor({ layer, simulation }: AppProps) {
   const [appearanceOpen, setAppearanceOpen] = useState(false);
   const [companionOpen, setCompanionOpen] = useState(false);
   const [timezoneOpen, setTimezoneOpen] = useState(false);
+  const [privateForwardingOpen, setPrivateForwardingOpen] = useState(false);
   const [poolOpen, setPoolOpen] = useState<'connect' | 'graph' | 'stash' | null>(null);
 
   const [backupOpen, setBackupOpen] = useState<BackupRequestState | null>(null);
@@ -1308,6 +1310,14 @@ function GraphEditor({ layer, simulation }: AppProps) {
             setTimezoneOpen(true);
           },
         },
+        {
+          label: 'Private port forwarding…',
+          disabled: !desktopServiceAvailable(),
+          action: () => {
+            setSpaceHeld(false);
+            setPrivateForwardingOpen(true);
+          },
+        },
       ],
     },
     {
@@ -1449,6 +1459,11 @@ function GraphEditor({ layer, simulation }: AppProps) {
                         <CompanionSettings onClose={() => setCompanionOpen(false)} />
                       )}
                       {timezoneOpen && <TimezoneSettings onClose={() => setTimezoneOpen(false)} />}
+                      {privateForwardingOpen && (
+                        <PrivateForwardingSettings
+                          onClose={() => setPrivateForwardingOpen(false)}
+                        />
+                      )}
                       {poolOpen === 'connect' && (
                         <PoolConnection
                           live={{

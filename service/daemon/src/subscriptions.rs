@@ -1653,7 +1653,7 @@ mod tests {
                 copy.finish(7, None);
             });
             waiting.recv_timeout(Duration::from_secs(2)).unwrap();
-            let (sequence, _, _, receiver) = manager.events.subscribe(0, None);
+            let (_, sequence, _, _, receiver) = manager.events.subscribe(0, None);
             assert_eq!(sequence, 0);
             assert!(view["statuses"].as_object().unwrap().is_empty());
             (thread, receiver)
@@ -1684,7 +1684,7 @@ mod tests {
     #[test]
     fn observers_receive_started_and_terminal_job_states_without_polling() {
         let manager = manager();
-        let (_, _, _, mut receiver) = manager.events.subscribe(0, None);
+        let (_, _, _, _, mut receiver) = manager.events.subscribe(0, None);
         manager.begin(
             9,
             Some("provider".into()),

@@ -396,6 +396,17 @@ function RuntimePanelView({
                           {snapshot.network?.lastError && (
                             <small>{snapshot.network.lastError.message}</small>
                           )}
+                          {snapshot.tun.attribution?.state === 'recovering' && (
+                            <small>
+                              Recovering application attribution. Unverified connections are
+                              blocked.
+                            </small>
+                          )}
+                          {snapshot.tun.attribution?.state === 'failed' && (
+                            <small>
+                              Application attribution stopped. Unverified connections are blocked.
+                            </small>
+                          )}
                           {snapshot.tun.name && (
                             <small>
                               {snapshot.tun.name} · {snapshot.tun.uplink}

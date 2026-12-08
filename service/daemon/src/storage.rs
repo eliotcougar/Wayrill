@@ -4,8 +4,64 @@ use std::{
     fs::{self, OpenOptions},
     io::Write,
     path::Path,
+    ptr,
 };
 use wayrill_protocol::{ApiError, Result};
+use windows_sys::Win32::{Foundation::LocalFree, Security::Cryptography::*};
+
+/// Protect or unlock a document with DPAPI for the identity running the daemon.
+pub fn dpapi(bytes: &[u8], encrypt: bool) -> Result<Vec<u8>> {
+    let input = CRYPT_INTEGER_BLOB {
+        cbData: bytes
+            .len()
+            .try_into()
+            .map_err(|_| ApiError::new("PROTECTED_STORAGE", "Protected storage is oversized."))?,
+        pbData: bytes.as_ptr() as *mut u8,
+    };
+    let mut output = CRYPT_INTEGER_BLOB {
+        cbData: 0,
+        pbData: ptr::null_mut(),
+    };
+    // SAFETY: DPAPI borrows the synchronous input and returns a LocalFree allocation.
+    let ok = unsafe {
+        if encrypt {
+            CryptProtectData(
+                &input,
+                ptr::null(),
+                ptr::null(),
+                ptr::null(),
+                ptr::null(),
+                CRYPTPROTECT_UI_FORBIDDEN,
+                &mut output,
+            )
+        } else {
+            CryptUnprotectData(
+                &input,
+                ptr::null_mut(),
+                ptr::null(),
+                ptr::null(),
+                ptr::null(),
+                CRYPTPROTECT_UI_FORBIDDEN,
+                &mut output,
+            )
+        }
+    };
+    if ok == 0 {
+        return Err(ApiError::new(
+            "PROTECTED_STORAGE",
+            "Windows could not access protected storage. The existing file was preserved.",
+        ));
+    }
+    let copied = if output.cbData == 0 {
+        Vec::new()
+    } else {
+        unsafe { std::slice::from_raw_parts(output.pbData, output.cbData as usize).to_vec() }
+    };
+    unsafe {
+        LocalFree(output.pbData.cast());
+    }
+    Ok(copied)
+}
 pub fn read<T: DeserializeOwned>(path: &Path) -> Result<Option<T>> {
     match fs::read(path) {
         Ok(data) => serde_json::from_slice(&data)

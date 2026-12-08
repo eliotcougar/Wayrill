@@ -44,6 +44,8 @@ import { configuredOutbounds, applyChain } from './remoteStashModel';
 import { withoutApiPlumbing, apiPlumbing, type ApiListener } from './apiPlumbing';
 import { get } from './nativeProperties';
 import { compileRemote } from './remoteExport';
+import PrivateForwardingDialog from './PrivateForwardingDialog';
+import { addPrivateForwards, type PrivateForwarding } from './privateForwarding';
 import {
   emptyLayout,
   restoreRemoteDocument,
@@ -119,6 +121,8 @@ export default function App({
   const [status, setStatus] = useState<ServerStatus | null>(null);
   const [statusOpen, setStatusOpen] = useState(false);
   const [deploymentOpen, setDeploymentOpen] = useState(false);
+  const [forwarding, setForwarding] = useState<PrivateForwarding>();
+  const [forwardingOpen, setForwardingOpen] = useState(false);
   const [sourceSession, setSourceSession] = useState('');
   const [statusError, setStatusError] = useState('');
   const [snapshot, setSnapshot] = useState<ConfigSnapshot | null>(null),
@@ -191,11 +195,11 @@ export default function App({
   const compilation = useMemo(() => {
     if (!view || !users) return null;
     try {
-      return compileRemote(view, users);
+      return compileRemote(view, users, forwarding);
     } catch (reason) {
       return { config: view.original, errors: [errorMessage(reason)], changed: false };
     }
-  }, [view, users]);
+  }, [view, users, forwarding]);
   const displayedView = useMemo(() => {
     const base = view && users && compilation ? withUserNodes(view, users, compilation) : view;
     if (!base) return null;
@@ -203,8 +207,11 @@ export default function App({
     return snapshot?.nginx && sourceHost ? withNginx(visible, snapshot.nginx, sourceHost) : visible;
   }, [view, users, compilation, snapshot?.nginx, sourceHost]);
   const documentText = useMemo(
-    () => (view && users ? saveRemoteDocument(view, users, { ...layout, shown: shownNodes }) : ''),
-    [view, users, layout, shownNodes],
+    () =>
+      view && users
+        ? saveRemoteDocument(view, users, { ...layout, shown: shownNodes }, forwarding)
+        : '',
+    [view, users, layout, shownNodes, forwarding],
   );
   const documentDirty = !!documentBaseline && documentText !== documentBaseline;
   const usersDirty = !!users && stable(users) !== usersBaseline;
@@ -315,18 +322,22 @@ export default function App({
     setReveal(false);
     setNoticesOpen(false);
     setPoolCacheError('');
+    setForwarding(undefined);
+    setForwardingOpen(false);
     setFilesOpen(false);
     setGeneration((current) => current + 1);
     try {
       let nextView = remoteView(result.text);
       let workspace = createUserWorkspace(nextView.original, library);
       let nextLayout = emptyLayout();
+      let nextForwarding: PrivateForwarding | undefined;
       if (typeof result.companion?.text === 'string') {
         try {
           const restored = restoreRemoteDocument(result.text, result.companion.text);
           nextView = restored.view;
           workspace = restored.users;
           nextLayout = restored.layout;
+          nextForwarding = restored.forwarding;
           setDocumentSynced(true);
         } catch (reason) {
           setNoticesOpen(true);
@@ -343,7 +354,8 @@ export default function App({
       }
       setLayout(nextLayout);
       setShownNodes(nextLayout.shown);
-      setDocumentBaseline(saveRemoteDocument(nextView, workspace, nextLayout));
+      setDocumentBaseline(saveRemoteDocument(nextView, workspace, nextLayout, nextForwarding));
+      setForwarding(nextForwarding);
       setView(nextView);
       setUsers(workspace);
       setUsersBaseline(stable(workspace));
@@ -485,6 +497,8 @@ export default function App({
     setSnapshot(null);
     setSourceSession('');
     setDeploymentOpen(false);
+    setForwarding(undefined);
+    setForwardingOpen(false);
     setView(null);
     setLayout(emptyLayout());
     setDocumentBaseline('');
@@ -681,7 +695,12 @@ export default function App({
   };
   const resetUsers = () => {
     if (view && mayReplaceDraft()) {
-      const workspace = createUserWorkspace(view.original, library);
+      const credentials = new Set(
+        [...(forwarding?.publishers ?? []), ...(forwarding?.viewers ?? [])].map(
+          (item) => item.credential,
+        ),
+      );
+      const workspace = createUserWorkspace(view.original, library, credentials);
       setUsers(workspace);
       setUsersBaseline(stable(workspace));
     }
@@ -692,6 +711,7 @@ export default function App({
     const workspace = createUserWorkspace(next.original, library);
     if (sourceSession && snapshot) {
       setView(next);
+      setForwarding(undefined);
       setUsers(workspace);
       setUsersBaseline(stable(workspace));
       setLayout(emptyLayout());
@@ -935,6 +955,11 @@ export default function App({
         },
         { label: 'Read file', disabled: !canRead || !path.trim(), action: () => void openPath() },
         { label: 'Server status…', disabled: !canRead, action: openStatus },
+        {
+          label: 'Private port forwarding…',
+          disabled: !view || !snapshot || !sourceHost || blocked,
+          action: () => setForwardingOpen(true),
+        },
         {
           label: 'Validate & apply configuration…',
           disabled: !canPrepareDeployment,
@@ -1597,6 +1622,20 @@ export default function App({
               },
             },
           ]}
+        />
+      )}
+      {forwardingOpen && view && users && compilation && snapshot && sourceHost && (
+        <PrivateForwardingDialog
+          config={compilation.config}
+          snapshot={snapshot}
+          address={sourceHost}
+          initial={forwarding}
+          onSave={(plan) => {
+            if (plan) addPrivateForwards(compileRemote(view, users).config, plan);
+            setForwarding(plan);
+            setForwardingOpen(false);
+          }}
+          onClose={() => setForwardingOpen(false)}
         />
       )}
       {deploymentOpen && snapshot && compilation && activeSession && sourceSession === session && (

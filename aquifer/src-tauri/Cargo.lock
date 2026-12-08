@@ -3982,7 +3982,7 @@ dependencies = [
 
 [[package]]
 name = "wayrill-aquifer"
-version = "0.2.12"
+version = "0.2.13"
 dependencies = [
  "base64 0.22.1",
  "flate2",

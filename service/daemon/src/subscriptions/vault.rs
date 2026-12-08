@@ -1,9 +1,8 @@
 //! SYSTEM-user DPAPI plus the installer's protected ProgramData ACL. The file
 //! remains decryptable before owner sign-in, without storing account passwords.
 use super::Library;
-use std::{fs, path::Path, ptr};
+use std::{fs, path::Path};
 use wayrill_protocol::{ApiError, Result};
-use windows_sys::Win32::{Foundation::LocalFree, Security::Cryptography::*};
 fn crypt(bytes: &[u8], encrypt: bool) -> Result<Vec<u8>> {
     if bytes.len() > 256 * 1024 * 1024 {
         return Err(ApiError::new(
@@ -11,54 +10,12 @@ fn crypt(bytes: &[u8], encrypt: bool) -> Result<Vec<u8>> {
             "Subscription storage is oversized.",
         ));
     }
-    let input = CRYPT_INTEGER_BLOB {
-        cbData: bytes.len() as u32,
-        pbData: bytes.as_ptr() as *mut u8,
-    };
-    let mut output = CRYPT_INTEGER_BLOB {
-        cbData: 0,
-        pbData: ptr::null_mut(),
-    };
-    // SAFETY: all blobs remain valid for the synchronous DPAPI call. Windows
-    // allocates output; it is copied and freed exactly once below.
-    let ok = unsafe {
-        if encrypt {
-            CryptProtectData(
-                &input,
-                ptr::null(),
-                ptr::null(),
-                ptr::null(),
-                ptr::null(),
-                CRYPTPROTECT_UI_FORBIDDEN,
-                &mut output,
-            )
-        } else {
-            CryptUnprotectData(
-                &input,
-                ptr::null_mut(),
-                ptr::null(),
-                ptr::null(),
-                ptr::null(),
-                CRYPTPROTECT_UI_FORBIDDEN,
-                &mut output,
-            )
-        }
-    };
-    if ok == 0 {
-        return Err(ApiError::new(
+    crate::storage::dpapi(bytes, encrypt).map_err(|_| {
+        ApiError::new(
             "SUBSCRIPTION_STORAGE",
             "Windows could not unlock subscription storage. The existing file was preserved.",
-        ));
-    }
-    let copied = if output.cbData == 0 {
-        Vec::new()
-    } else {
-        unsafe { std::slice::from_raw_parts(output.pbData, output.cbData as usize).to_vec() }
-    };
-    unsafe {
-        LocalFree(output.pbData.cast());
-    }
-    Ok(copied)
+        )
+    })
 }
 pub(crate) fn protect_graph(text: &str) -> Result<String> {
     use base64::Engine;

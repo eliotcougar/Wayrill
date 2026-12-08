@@ -14,6 +14,13 @@ pub enum Delivery {
     Event(Arc<Message>),
     Snapshot(u64),
 }
+type Subscription = (
+    Option<Published>,
+    u64,
+    bool,
+    Vec<Arc<Message>>,
+    broadcast::Receiver<Delivery>,
+);
 
 #[derive(Default)]
 struct State {
@@ -21,6 +28,30 @@ struct State {
     evicted_through: u64,
     replay: VecDeque<(u64, Arc<Message>)>,
     latest: Option<(u64, Arc<Message>)>,
+    profile: Option<Arc<Value>>,
+}
+
+pub struct Published {
+    message: Arc<Message>,
+    pub profile: Arc<Value>,
+    pub sequence: u64,
+}
+impl Published {
+    pub fn snapshot(&self) -> &Value {
+        match self.message.as_ref() {
+            Message::Event { payload, .. } => payload,
+            _ => unreachable!(),
+        }
+    }
+}
+impl State {
+    fn published(&self) -> Option<Published> {
+        Some(Published {
+            message: self.latest.as_ref()?.1.clone(),
+            profile: self.profile.as_ref()?.clone(),
+            sequence: self.sequence,
+        })
+    }
 }
 
 pub struct Events {
@@ -54,6 +85,19 @@ impl Events {
         serde_json::json!({"instanceId":self.instance_id,"lifecycle":activity.0,"nativeActivity":activity.1,"idleMs":activity.2.elapsed().as_millis() as u64})
     }
     pub fn publish(&self, kind: &str, payload: Value) {
+        self.record(kind, payload, None);
+    }
+    pub fn publish_runtime(&self, kind: &str, payload: Value, profile: impl FnOnce() -> Value) {
+        let replace = {
+            let state = self.state.lock().unwrap();
+            state
+                .profile
+                .as_ref()
+                .is_none_or(|view| view["revision"] != payload["config"]["revision"])
+        };
+        self.record(kind, payload, Some(replace.then(profile)));
+    }
+    fn record(&self, kind: &str, payload: Value, runtime: Option<Option<Value>>) {
         crate::diagnostics::event(kind, &payload);
         let mut state = self.state.lock().unwrap();
         if kind == "runtime.activity"
@@ -71,6 +115,12 @@ impl Events {
         state.sequence += 1;
         let sequence = state.sequence;
         let message = self.message(sequence, kind, payload);
+        if let Some(profile) = runtime {
+            if let Some(profile) = profile {
+                state.profile = Some(Arc::new(profile));
+            }
+            state.latest = Some((sequence, message.clone()));
+        }
         state.replay.push_back((sequence, message.clone()));
         if state.replay.len() > REPLAY_CAPACITY {
             state.evicted_through = state.replay.pop_front().unwrap().0;
@@ -78,8 +128,8 @@ impl Events {
         let _ = self.tx.send(Delivery::Event(message));
     }
 
-    pub fn has_subscribers(&self) -> bool {
-        self.tx.receiver_count() != 0
+    pub fn published(&self) -> Option<Published> {
+        self.state.lock().unwrap().published()
     }
 
     pub fn publish_snapshot(&self, payload: Value) {
@@ -124,11 +174,7 @@ impl Events {
     pub fn sequence(&self) -> u64 {
         self.state.lock().unwrap().sequence
     }
-    pub fn subscribe(
-        &self,
-        after: u64,
-        instance: Option<&str>,
-    ) -> (u64, bool, Vec<Arc<Message>>, broadcast::Receiver<Delivery>) {
+    pub fn subscribe(&self, after: u64, instance: Option<&str>) -> Subscription {
         let state = self.state.lock().unwrap();
         let restarted = instance.is_some_and(|id| id != self.instance_id);
         let after = if restarted { 0 } else { after };
@@ -139,13 +185,54 @@ impl Events {
             .filter(|(sequence, _)| *sequence > after)
             .map(|(_, message)| message.clone())
             .collect();
-        (state.sequence, gap, replay, self.tx.subscribe())
+        (
+            state.published(),
+            state.sequence,
+            gap,
+            replay,
+            self.tx.subscribe(),
+        )
     }
 }
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
+    #[test]
+    fn reads_and_subscriptions_see_lifecycle_progress_without_waiting_for_telemetry() {
+        let events = Events::new();
+        let sample =
+            |revision, phase| json!({"config":{"revision":revision},"core":{},"lifecycle":phase});
+        events.publish_runtime(
+            "service.ready",
+            sample(1, "running"),
+            || json!({"revision":1}),
+        );
+        events.publish_snapshot(sample(1, "running"));
+        events.publish_runtime(
+            "runtime.progress",
+            sample(1, "stopping"),
+            || json!({"revision":1}),
+        );
+        let (view, sequence, _, _, _) = events.subscribe(0, None);
+        let view = view.unwrap();
+        assert_eq!(
+            events.published().unwrap().snapshot()["lifecycle"],
+            "stopping"
+        );
+        assert_eq!(view.snapshot()["lifecycle"], "stopping");
+        assert_eq!(
+            view.profile["revision"],
+            view.snapshot()["config"]["revision"]
+        );
+        assert_eq!(view.sequence, sequence);
+        events.publish_runtime(
+            "config.changed",
+            sample(2, "running"),
+            || json!({"revision":2}),
+        );
+        assert_eq!(events.published().unwrap().profile["revision"], 2);
+    }
     #[test]
     fn native_progress_query_is_independent_of_kernel_and_cleared_by_stage_changes() {
         let events = Events::new();
@@ -172,7 +259,7 @@ mod tests {
         for _ in 0..300 {
             e.publish("test", json!({}));
         }
-        let (seq, gap, events, _) = e.subscribe(1, Some(&e.instance_id));
+        let (_, seq, gap, events, _) = e.subscribe(1, Some(&e.instance_id));
         assert_eq!(seq, 300);
         assert!(gap);
         assert_eq!(events.len(), 256);
@@ -181,7 +268,7 @@ mod tests {
     fn exact_cursor_has_no_duplicates() {
         let e = Events::new();
         e.publish("test", json!({}));
-        let (_, gap, events, _) = e.subscribe(1, Some(&e.instance_id));
+        let (_, _, gap, events, _) = e.subscribe(1, Some(&e.instance_id));
         assert!(!gap);
         assert!(events.is_empty());
     }
@@ -191,7 +278,7 @@ mod tests {
         for _ in 0..3 {
             e.publish("test", json!({}));
         }
-        let (_, gap, replay, _) = e.subscribe(1, Some("previous-service-instance"));
+        let (_, _, gap, replay, _) = e.subscribe(1, Some("previous-service-instance"));
         assert!(gap);
         assert_eq!(replay.len(), 3);
     }
@@ -202,7 +289,7 @@ mod tests {
         for _ in 0..300 {
             e.publish_snapshot(json!({"sample":"old"}));
         }
-        let (_, _, _, mut live) = e.subscribe(0, None);
+        let (_, _, _, _, mut live) = e.subscribe(0, None);
         e.publish_snapshot(json!({"sample":"superseded"}));
         e.publish("core.state", json!({"state":"running"}));
         e.publish_snapshot(json!({"sample":"latest"}));
@@ -219,7 +306,7 @@ mod tests {
                 sequence: actual, kind: name, ..
             } if *actual == sequence && name == kind));
         }
-        let (sequence, gap, replay, _) = e.subscribe(1, Some(&e.instance_id));
+        let (_, sequence, gap, replay, _) = e.subscribe(1, Some(&e.instance_id));
         assert_eq!(sequence, 304);
         assert!(!gap);
         assert_eq!(replay.len(), 2);

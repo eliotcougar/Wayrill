@@ -87,6 +87,10 @@ export type ServiceSnapshot = {
     adapterRecoveryError?: ServiceError | null;
     sharedPid?: number | null;
     sharedName?: string | null;
+    attribution?: {
+      state: 'running' | 'recovering' | 'failed';
+      lastError: ServiceError | null;
+    } | null;
     sharing?: {
       managed: boolean;
       recoveryPending: boolean;

@@ -8,7 +8,10 @@ use std::{
     os::windows::{io::AsRawHandle, process::CommandExt},
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
-    sync::mpsc,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
     time::{Duration, Instant},
 };
 use wayrill_protocol::{ApiError, Result};
@@ -615,10 +618,42 @@ impl Worker {
         self.graceful_stop = false;
         self.call("stop", json!({})).map(|_| ())
     }
+    pub(crate) fn abort(mut self) {
+        self.graceful_stop = false;
+    }
+    pub(crate) fn stop_attribution(mut self) {
+        self.graceful_stop = false;
+        // The observer owns no packet routing. Ending the job can release its
+        // ETW lease even when the native inventory thread cannot unwind.
+        let _ = self.call_inner("stop", json!({}), None, Some(Duration::from_secs(1)));
+    }
     fn clear_firewall(mut self) -> Result<()> {
         self.call("firewall.clear", json!({})).map(|_| ())
     }
     pub(crate) fn call(&mut self, method: &str, data: Value) -> Result<Value> {
+        self.call_inner(method, data, None, None)
+    }
+    pub(crate) fn call_until_stopped(
+        &mut self,
+        method: &str,
+        data: Value,
+        stop: &AtomicBool,
+    ) -> Result<Value> {
+        self.call_inner(method, data, Some(stop), None)
+    }
+    fn call_inner(
+        &mut self,
+        method: &str,
+        data: Value,
+        stop: Option<&AtomicBool>,
+        timeout: Option<Duration>,
+    ) -> Result<Value> {
+        if stop.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+            return Err(ApiError::new(
+                "CANCELLED",
+                "The attribution worker is being retired.",
+            ));
+        }
         if method == "stop"
             || self
                 .resource_sample
@@ -633,7 +668,7 @@ impl Worker {
                 "Worker transport is no longer synchronized; restart is required.",
             ));
         }
-        let response_timeout = worker_response_timeout(method);
+        let response_timeout = timeout.unwrap_or_else(|| worker_response_timeout(method));
         let operation = if method == "sharing.set" {
             match data["role"].as_i64() {
                 Some(0) => "sharing.enablePublic",
@@ -660,12 +695,17 @@ impl Worker {
             wait_written(
                 &self.written,
                 self.sequence,
-                started + Duration::from_secs(15),
+                started + response_timeout.min(Duration::from_secs(15)),
+                stop,
             )?;
             let mut deadline = deadline;
             loop {
-                let response = self.output.recv_timeout(deadline.saturating_duration_since(Instant::now()))
-                    .map_err(|_| ApiError::new("CAPTURE_ERROR", "Capture worker stopped responding; the mutation outcome must be reconciled."))??;
+                let response = wait_worker(
+                    &self.output,
+                    deadline,
+                    stop,
+                    "Capture worker stopped responding; the mutation outcome must be reconciled.",
+                )??;
                 if let Some(progress) = worker_progress(&response, self.sequence, method)? {
                     crate::activity::report(progress);
                     deadline = Instant::now() + response_timeout;
@@ -678,9 +718,11 @@ impl Worker {
         .map_err(|mut error: ApiError| {
             error.message = format!("{operation}: {}", error.message);
             if let Ok(Some(status)) = self.child.try_wait() {
-                error.message.push_str(&format!(" Worker exited with code {:?}.",status.code()));
+                error
+                    .message
+                    .push_str(&format!(" Worker exited with code {:?}.", status.code()));
             }
-            crate::diagnostics::log(self.component,"error",&error.message);
+            crate::diagnostics::log(self.component, "error", &error.message);
             error
         })?;
         self.synchronized = true;
@@ -741,15 +783,14 @@ fn wait_written(
     written: &mpsc::Receiver<(u64, Result<()>)>,
     sequence: u64,
     deadline: Instant,
+    stop: Option<&AtomicBool>,
 ) -> Result<()> {
-    let (id, result) = written
-        .recv_timeout(deadline.saturating_duration_since(Instant::now()))
-        .map_err(|_| {
-            ApiError::new(
-                "CAPTURE_ERROR",
-                "Capture request write timed out or disconnected.",
-            )
-        })?;
+    let (id, result) = wait_worker(
+        written,
+        deadline,
+        stop,
+        "Capture request write timed out or disconnected.",
+    )?;
     if id != sequence {
         return Err(ApiError::new(
             "CAPTURE_ERROR",
@@ -757,6 +798,32 @@ fn wait_written(
         ));
     }
     result
+}
+fn wait_worker<T>(
+    receiver: &mpsc::Receiver<T>,
+    deadline: Instant,
+    stop: Option<&AtomicBool>,
+    message: &str,
+) -> Result<T> {
+    loop {
+        if stop.is_some_and(|signal| signal.load(Ordering::Acquire)) {
+            return Err(ApiError::new(
+                "CANCELLED",
+                "The capture worker is being retired.",
+            ));
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        let wait = if stop.is_some() {
+            remaining.min(Duration::from_millis(50))
+        } else {
+            remaining
+        };
+        match receiver.recv_timeout(wait) {
+            Ok(value) => return Ok(value),
+            Err(mpsc::RecvTimeoutError::Timeout) if wait < remaining => continue,
+            Err(_) => return Err(ApiError::new("CAPTURE_ERROR", message)),
+        }
+    }
 }
 impl Drop for Worker {
     fn drop(&mut self) {
@@ -786,7 +853,7 @@ impl Drop for Worker {
         }
     }
 }
-fn availability_result(result: &Result<Value>) -> Value {
+fn availability_result(result: &Result<()>) -> Value {
     match result {
         Ok(_) => json!({"state":"available","message":null}),
         Err(error) => {
@@ -844,6 +911,11 @@ impl FirewallCleanup {
     }
 }
 
+const AVAILABILITY_INTERVAL: Duration = Duration::from_secs(30);
+struct AvailabilityProbe {
+    result: mpsc::Receiver<Result<()>>,
+    superseded: bool,
+}
 pub struct Manager {
     root: PathBuf,
     interface_path: PathBuf,
@@ -852,7 +924,9 @@ pub struct Manager {
     firewall_cleanup: FirewallCleanup,
     last: Value,
     availability: Value,
-    availability_checked: Option<Instant>,
+    availability_probe: Option<AvailabilityProbe>,
+    availability_due: Instant,
+    availability_interval: Duration,
 }
 impl Manager {
     pub fn new(root: PathBuf, interface_path: PathBuf) -> Result<Self> {
@@ -878,7 +952,9 @@ impl Manager {
             firewall_cleanup: FirewallCleanup::Clean,
             last: json!({"state":"stopped","mode":"routing","inputs":[]}),
             availability: json!({"state":"unknown","message":"Capture ownership has not been checked."}),
-            availability_checked: None,
+            availability_probe: None,
+            availability_due: Instant::now(),
+            availability_interval: AVAILABILITY_INTERVAL,
         };
         match Worker::spawn(&manager.root) {
             Ok(worker) => {
@@ -888,7 +964,6 @@ impl Manager {
             // prevent using a graph that has never started packet capture.
             Err(error) => manager.firewall_cleanup = FirewallCleanup::Unavailable(error),
         }
-        manager.refresh_availability(true);
         Ok(manager)
     }
     pub fn preflight(&mut self, plan: &Plan) -> Result<()> {
@@ -902,23 +977,79 @@ impl Manager {
         self.check_available()
     }
     pub fn check_available(&mut self) -> Result<()> {
-        let result = self.once("check", json!({"ownedCapturePid":self.worker.as_ref().map(|w|w.child.id()),"servicePid":std::process::id()}));
-        self.availability = availability_result(&result);
-        self.availability_checked = Some(Instant::now());
-        result.map(|_| ())
+        let result = self.once("check", json!({"ownedCapturePid":self.worker.as_ref().map(|w|w.child.id()),"servicePid":std::process::id()})).map(|_| ());
+        // The explicit preflight supersedes an earlier display-only probe.
+        if let Some(probe) = &mut self.availability_probe {
+            probe.superseded = true;
+        }
+        self.record_availability(&result);
+        result
     }
     pub fn refresh_availability(&mut self, force: bool) -> bool {
-        if self.worker.is_some()
-            || (!force
-                && self
-                    .availability_checked
-                    .is_some_and(|t| t.elapsed() < Duration::from_secs(5)))
-        {
+        if let Some(probe) = &mut self.availability_probe {
+            if force {
+                probe.superseded = true;
+                self.availability_due = Instant::now();
+            }
+            let result = match probe.result.try_recv() {
+                Ok(result) => result,
+                Err(mpsc::TryRecvError::Empty) => return false,
+                Err(mpsc::TryRecvError::Disconnected) => Err(ApiError::new(
+                    "CAPTURE_ERROR",
+                    "Capture availability probe ended without a result.",
+                )),
+            };
+            let superseded = probe.superseded;
+            self.availability_probe = None;
+            if !superseded {
+                return self.worker.is_none() && self.record_availability(&result);
+            }
+        }
+        if self.worker.is_some() || (!force && Instant::now() < self.availability_due) {
             return false;
         }
-        let previous = self.availability.clone();
-        let _ = self.check_available(); // Failure blocks capture; it must not prevent service/editor use.
-        previous != self.availability
+        let root = self.root.clone();
+        let (reply, result) = mpsc::channel();
+        match std::thread::Builder::new()
+            .name("wayrill-capture-check".into())
+            .spawn(move || {
+                let checked = Worker::spawn(&root).and_then(|mut worker| {
+                    worker
+                        .call(
+                            "check",
+                            json!({"ownedCapturePid":null,"servicePid":std::process::id()}),
+                        )
+                        .map(|_| ())
+                });
+                let _ = reply.send(checked);
+            }) {
+            Ok(_) => {
+                self.availability_probe = Some(AvailabilityProbe {
+                    result,
+                    superseded: false,
+                });
+                false
+            }
+            Err(error) => self.record_availability(&Err(ApiError::io(
+                "Start capture availability probe",
+                error,
+            ))),
+        }
+    }
+    fn record_availability(&mut self, result: &Result<()>) -> bool {
+        self.availability_interval = if result
+            .as_ref()
+            .is_err_and(|error| error.code != "WINDIVERT_CONFLICT")
+        {
+            (self.availability_interval * 2).min(Duration::from_secs(120))
+        } else {
+            AVAILABILITY_INTERVAL
+        };
+        self.availability_due = Instant::now() + self.availability_interval;
+        let next = availability_result(result);
+        let changed = self.availability != next;
+        self.availability = next;
+        changed
     }
     pub fn status(&self) -> Value {
         let mut status = self.last.clone();
@@ -1178,12 +1309,12 @@ mod tests {
     fn stalled_capture_writes_and_stale_acknowledgements_are_bounded() {
         let (sender, written) = mpsc::sync_channel(1);
         let start = Instant::now();
-        assert!(wait_written(&written, 1, start + Duration::from_millis(20)).is_err());
+        assert!(wait_written(&written, 1, start + Duration::from_millis(20), None).is_err());
         assert!(start.elapsed() < Duration::from_secs(1));
         sender.send((1, Ok(()))).unwrap();
-        assert!(wait_written(&written, 2, Instant::now() + Duration::from_secs(1)).is_err());
+        assert!(wait_written(&written, 2, Instant::now() + Duration::from_secs(1), None).is_err());
         sender.send((3, Ok(()))).unwrap();
-        assert!(wait_written(&written, 3, Instant::now() + Duration::from_secs(1)).is_ok());
+        assert!(wait_written(&written, 3, Instant::now() + Duration::from_secs(1), None).is_ok());
     }
     #[test]
     fn progress_is_typed_correlated_and_only_valid_for_native_sharing() {
@@ -1220,10 +1351,7 @@ mod tests {
     }
     #[test]
     fn uncertain_ownership_never_becomes_available() {
-        assert_eq!(
-            availability_result(&Ok(json!({"available":true})))["state"],
-            "available"
-        );
+        assert_eq!(availability_result(&Ok(()))["state"], "available");
         let conflict = Err(ApiError::new(
             "WINDIVERT_CONFLICT",
             "WINDIVERT_CONFLICT: v2rayN is active.",

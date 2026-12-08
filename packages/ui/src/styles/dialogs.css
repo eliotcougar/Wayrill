@@ -14,6 +14,49 @@
   width: min(490px, 90vw);
   max-height: 80vh;
 }
+.app-dialog.private-forwarding {
+  width: min(640px, calc(100vw - 32px));
+}
+.private-forwarding :is(.dialog-body, section, fieldset, form) {
+  display: grid;
+  justify-items: start;
+  align-content: start;
+  gap: var(--space-3);
+}
+.private-forwarding :is(form, section, fieldset, label, details) {
+  box-sizing: border-box;
+  min-width: 0;
+  width: 100%;
+}
+.private-forwarding :is(h3, p, ul) {
+  margin: 0;
+}
+.private-forwarding fieldset {
+  margin: 0;
+  padding: var(--space-3);
+  border: 1px solid var(--border);
+  border-radius: var(--control-radius);
+  overflow-wrap: anywhere;
+}
+.private-forwarding :is(input:not([type='checkbox']), select, textarea) {
+  width: 100%;
+}
+.private-forwarding label:not(.check-control) {
+  display: grid;
+  gap: var(--space-1);
+}
+.private-forwarding details[open] > label {
+  margin-top: var(--space-2);
+}
+.private-forwarding .dialog-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+}
+.private-forwarding ul {
+  padding-inline-start: var(--space-4);
+}
 .rule-editor-window {
   width: min(1060px, calc(100vw - 48px));
   height: min(730px, calc(100vh - 48px));

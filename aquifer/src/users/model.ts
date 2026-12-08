@@ -129,13 +129,16 @@ export function sameSet(a: UserSet, b: UserSet) {
 export function createUserWorkspace(
   config: Record<string, unknown>,
   library: UserLibrary,
+  excludedCredentials?: ReadonlySet<string>,
 ): UserWorkspace {
   const workspace: UserWorkspace = { sets: [], bindings: [] };
   const existingByContent = new Map(library.sets.map((set) => [setContent(set), set]));
   for (const [index, inbound] of inboundObjects(config).entries()) {
     const protocol = inboundUserProtocol(inbound);
     if (!protocol) continue;
-    const accounts = inboundUsers(inbound);
+    const accounts = inboundUsers(inbound).filter(
+      (account) => protocol !== 'vless' || !excludedCredentials?.has(scalarText(account.id)),
+    );
     if (!accounts.length) continue;
     const set: UserSet = {
       id: newId(),

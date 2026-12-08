@@ -15,6 +15,118 @@
     }
   ],
   "$defs": {
+    "privateForwardingId": { "type": "string", "format": "uuid" },
+    "privateForwardingPort": { "type": "integer", "minimum": 1, "maximum": 65535 },
+    "privateForwardingProfile": {
+      "type": "object",
+      "properties": {
+        "format": { "const": "wayrill.private-forward" },
+        "version": { "const": 1 },
+        "id": { "$ref": "#/$defs/privateForwardingId" },
+        "name": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "role": { "enum": ["host", "viewer"] },
+        "credential": { "$ref": "#/$defs/privateForwardingId" },
+        "relay": {
+          "type": "object",
+          "properties": {
+            "address": { "type": "string", "minLength": 1, "maxLength": 253 },
+            "port": { "$ref": "#/$defs/privateForwardingPort" },
+            "serverName": { "type": "string", "minLength": 1, "maxLength": 253 },
+            "network": { "enum": ["raw", "ws", "xhttp"] },
+            "security": { "enum": ["tls", "reality"] },
+            "publicKey": { "type": "string", "minLength": 43, "maxLength": 43 },
+            "shortId": { "type": "string", "maxLength": 16 },
+            "alpn": {
+              "type": "array",
+              "minItems": 1,
+              "maxItems": 3,
+              "items": { "enum": ["h2", "http/1.1", "h3"] }
+            },
+            "path": { "type": "string", "maxLength": 512 },
+            "host": { "type": "string", "maxLength": 253 },
+            "mode": { "enum": ["auto", "packet-up", "stream-up", "stream-one"] }
+          },
+          "required": ["address", "port", "serverName", "network", "security"],
+          "additionalProperties": false
+        },
+        "services": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 32,
+          "items": {
+            "type": "object",
+            "properties": {
+              "id": { "$ref": "#/$defs/privateForwardingId" },
+              "name": { "type": "string", "minLength": 1, "maxLength": 100 },
+              "localPort": { "$ref": "#/$defs/privateForwardingPort" }
+            },
+            "required": ["id", "name", "localPort"],
+            "additionalProperties": false
+          }
+        }
+      },
+      "required": ["format", "version", "id", "name", "role", "credential", "relay", "services"],
+      "additionalProperties": false
+    },
+    "privateForwardingRequest": {
+      "type": "object",
+      "properties": {
+        "apiVersion": { "const": 1 },
+        "id": { "type": "integer", "minimum": 0 },
+        "method": { "type": "string" },
+        "params": { "type": "object" }
+      },
+      "required": ["apiVersion", "id", "method", "params"],
+      "additionalProperties": false,
+      "oneOf": [
+        {
+          "properties": {
+            "method": { "const": "privateForwarding.list" },
+            "params": { "maxProperties": 0 }
+          }
+        },
+        {
+          "properties": {
+            "method": { "const": "privateForwarding.import" },
+            "params": {
+              "properties": { "profile": { "$ref": "#/$defs/privateForwardingProfile" } },
+              "required": ["profile"],
+              "additionalProperties": false
+            }
+          }
+        },
+        {
+          "properties": {
+            "method": {
+              "enum": [
+                "privateForwarding.start",
+                "privateForwarding.stop",
+                "privateForwarding.remove"
+              ]
+            },
+            "params": {
+              "properties": { "id": { "$ref": "#/$defs/privateForwardingId" } },
+              "required": ["id"],
+              "additionalProperties": false
+            }
+          }
+        },
+        {
+          "properties": {
+            "method": { "const": "privateForwarding.port" },
+            "params": {
+              "properties": {
+                "id": { "$ref": "#/$defs/privateForwardingId" },
+                "service": { "$ref": "#/$defs/privateForwardingId" },
+                "localPort": { "$ref": "#/$defs/privateForwardingPort" }
+              },
+              "required": ["id", "service", "localPort"],
+              "additionalProperties": false
+            }
+          }
+        }
+      ]
+    },
     "resourceScheduleVersion": {
       "type": "object",
       "properties": {
@@ -52,7 +164,13 @@
         "method": { "const": "companion.routes" },
         "params": {
           "type": "object",
-          "properties": { "hosts": { "type": "array", "maxItems": 128, "items": { "type": "string", "minLength": 1, "maxLength": 255 } } },
+          "properties": {
+            "hosts": {
+              "type": "array",
+              "maxItems": 128,
+              "items": { "type": "string", "minLength": 1, "maxLength": 255 }
+            }
+          },
           "required": ["hosts"],
           "additionalProperties": false
         }
@@ -94,11 +212,17 @@
               "type": ["object", "null"],
               "properties": {
                 "lineage": {
-                  "type": "array", "maxItems": 64,
+                  "type": "array",
+                  "maxItems": 64,
                   "items": {
                     "type": "object",
-                    "properties": { "name": { "type": "string" }, "path": { "type": ["string", "null"] }, "package": { "type": ["string", "null"] } },
-                    "required": ["name"], "additionalProperties": false
+                    "properties": {
+                      "name": { "type": "string" },
+                      "path": { "type": ["string", "null"] },
+                      "package": { "type": ["string", "null"] }
+                    },
+                    "required": ["name"],
+                    "additionalProperties": false
                   }
                 },
                 "service": { "type": ["string", "null"] }
@@ -124,7 +248,12 @@
         "apiVersion": { "const": 1 },
         "id": { "type": "integer", "minimum": 0 },
         "method": { "enum": ["routing.diagnosticGet", "routing.diagnosticCancel"] },
-        "params": { "type": "object", "properties": { "job": { "type": "integer", "minimum": 1, "maximum": 9007199254740991 } }, "required": ["job"], "additionalProperties": false }
+        "params": {
+          "type": "object",
+          "properties": { "job": { "type": "integer", "minimum": 1, "maximum": 9007199254740991 } },
+          "required": ["job"],
+          "additionalProperties": false
+        }
       },
       "required": ["apiVersion", "id", "method", "params"],
       "additionalProperties": false
@@ -147,6 +276,7 @@
     },
     "request": {
       "oneOf": [
+        { "$ref": "#/$defs/privateForwardingRequest" },
         { "$ref": "#/$defs/routingActivity" },
         { "$ref": "#/$defs/companionRoutes" },
         { "$ref": "#/$defs/diagnosticStart" },
@@ -170,10 +300,7 @@
               "type": "object",
               "properties": {
                 "scope": {
-                  "enum": [
-                    "user",
-                    "machine"
-                  ]
+                  "enum": ["user", "machine"]
                 },
                 "expectedVersion": {
                   "type": "string",
@@ -181,19 +308,11 @@
                   "maxLength": 128
                 }
               },
-              "required": [
-                "scope",
-                "expectedVersion"
-              ],
+              "required": ["scope", "expectedVersion"],
               "additionalProperties": false
             }
           },
-          "required": [
-            "apiVersion",
-            "id",
-            "method",
-            "params"
-          ],
+          "required": ["apiVersion", "id", "method", "params"],
           "additionalProperties": false
         },
         {
@@ -217,11 +336,7 @@
               "additionalProperties": false
             }
           },
-          "required": [
-            "apiVersion",
-            "id",
-            "method"
-          ],
+          "required": ["apiVersion", "id", "method"],
           "additionalProperties": false
         },
         {
@@ -245,11 +360,7 @@
               "additionalProperties": false
             }
           },
-          "required": [
-            "apiVersion",
-            "id",
-            "method"
-          ],
+          "required": ["apiVersion", "id", "method"],
           "additionalProperties": false
         },
         {
@@ -273,11 +384,7 @@
               "additionalProperties": false
             }
           },
-          "required": [
-            "apiVersion",
-            "id",
-            "method"
-          ],
+          "required": ["apiVersion", "id", "method"],
           "additionalProperties": false
         },
         {
@@ -301,11 +408,7 @@
               "additionalProperties": false
             }
           },
-          "required": [
-            "apiVersion",
-            "id",
-            "method"
-          ],
+          "required": ["apiVersion", "id", "method"],
           "additionalProperties": false
         },
         {
@@ -334,11 +437,7 @@
               "additionalProperties": false
             }
           },
-          "required": [
-            "apiVersion",
-            "id",
-            "method"
-          ],
+          "required": ["apiVersion", "id", "method"],
           "additionalProperties": false
         },
         {
@@ -362,11 +461,7 @@
               "additionalProperties": false
             }
           },
-          "required": [
-            "apiVersion",
-            "id",
-            "method"
-          ],
+          "required": ["apiVersion", "id", "method"],
           "additionalProperties": false
         },
         {
@@ -401,18 +496,11 @@
                   ]
                 }
               },
-              "required": [
-                "config"
-              ],
+              "required": ["config"],
               "additionalProperties": false
             }
           },
-          "required": [
-            "apiVersion",
-            "id",
-            "method",
-            "params"
-          ],
+          "required": ["apiVersion", "id", "method", "params"],
           "additionalProperties": false
         },
         {
@@ -464,19 +552,11 @@
                   "maxLength": 128
                 }
               },
-              "required": [
-                "config",
-                "expectedRevision"
-              ],
+              "required": ["config", "expectedRevision"],
               "additionalProperties": false
             }
           },
-          "required": [
-            "apiVersion",
-            "id",
-            "method",
-            "params"
-          ],
+          "required": ["apiVersion", "id", "method", "params"],
           "additionalProperties": false
         },
         {
@@ -502,18 +582,11 @@
                   "maximum": 18446744073709552000
                 }
               },
-              "required": [
-                "revision"
-              ],
+              "required": ["revision"],
               "additionalProperties": false
             }
           },
-          "required": [
-            "apiVersion",
-            "id",
-            "method",
-            "params"
-          ],
+          "required": ["apiVersion", "id", "method", "params"],
           "additionalProperties": false
         },
         {
@@ -539,18 +612,11 @@
                   "maximum": 18446744073709552000
                 }
               },
-              "required": [
-                "revision"
-              ],
+              "required": ["revision"],
               "additionalProperties": false
             }
           },
-          "required": [
-            "apiVersion",
-            "id",
-            "method",
-            "params"
-          ],
+          "required": ["apiVersion", "id", "method", "params"],
           "additionalProperties": false
         },
         {
@@ -576,18 +642,11 @@
                   "maximum": 65535
                 }
               },
-              "required": [
-                "port"
-              ],
+              "required": ["port"],
               "additionalProperties": false
             }
           },
-          "required": [
-            "apiVersion",
-            "id",
-            "method",
-            "params"
-          ],
+          "required": ["apiVersion", "id", "method", "params"],
           "additionalProperties": false
         },
         {
@@ -623,18 +682,11 @@
                   ]
                 }
               },
-              "required": [
-                "afterSequence"
-              ],
+              "required": ["afterSequence"],
               "additionalProperties": false
             }
           },
-          "required": [
-            "apiVersion",
-            "id",
-            "method",
-            "params"
-          ],
+          "required": ["apiVersion", "id", "method", "params"],
           "additionalProperties": false
         },
         {
@@ -686,19 +738,11 @@
                   "maxLength": 128
                 }
               },
-              "required": [
-                "config",
-                "expectedRevision"
-              ],
+              "required": ["config", "expectedRevision"],
               "additionalProperties": false
             }
           },
-          "required": [
-            "apiVersion",
-            "id",
-            "method",
-            "params"
-          ],
+          "required": ["apiVersion", "id", "method", "params"],
           "additionalProperties": false
         },
         {
@@ -722,11 +766,7 @@
               "additionalProperties": false
             }
           },
-          "required": [
-            "apiVersion",
-            "id",
-            "method"
-          ],
+          "required": ["apiVersion", "id", "method"],
           "additionalProperties": false
         },
         {
@@ -750,11 +790,7 @@
               "additionalProperties": false
             }
           },
-          "required": [
-            "apiVersion",
-            "id",
-            "method"
-          ],
+          "required": ["apiVersion", "id", "method"],
           "additionalProperties": false
         },
         {
@@ -775,10 +811,7 @@
               "type": "object",
               "properties": {
                 "scope": {
-                  "enum": [
-                    "inbound",
-                    "outbound"
-                  ]
+                  "enum": ["inbound", "outbound"]
                 },
                 "offset": {
                   "type": "integer",
@@ -791,18 +824,11 @@
                   "maximum": 100
                 }
               },
-              "required": [
-                "scope",
-                "offset"
-              ],
+              "required": ["scope", "offset"],
               "additionalProperties": false
             }
           },
-          "required": [
-            "apiVersion",
-            "id",
-            "method"
-          ],
+          "required": ["apiVersion", "id", "method"],
           "additionalProperties": false
         },
         {
@@ -826,11 +852,7 @@
               "additionalProperties": false
             }
           },
-          "required": [
-            "apiVersion",
-            "id",
-            "method"
-          ],
+          "required": ["apiVersion", "id", "method"],
           "additionalProperties": false
         },
         {
@@ -854,11 +876,7 @@
               "additionalProperties": false
             }
           },
-          "required": [
-            "apiVersion",
-            "id",
-            "method"
-          ],
+          "required": ["apiVersion", "id", "method"],
           "additionalProperties": false
         },
         {
@@ -879,12 +897,7 @@
               "$ref": "#/$defs/loopbackChanges"
             }
           },
-          "required": [
-            "apiVersion",
-            "id",
-            "method",
-            "params"
-          ],
+          "required": ["apiVersion", "id", "method", "params"],
           "additionalProperties": false
         },
         {
@@ -908,11 +921,7 @@
               "additionalProperties": false
             }
           },
-          "required": [
-            "apiVersion",
-            "id",
-            "method"
-          ],
+          "required": ["apiVersion", "id", "method"],
           "additionalProperties": false
         },
         {
@@ -943,17 +952,11 @@
                   "type": "boolean"
                 }
               },
-              "required": [
-                "files"
-              ],
+              "required": ["files"],
               "additionalProperties": false
             }
           },
-          "required": [
-            "apiVersion",
-            "id",
-            "method"
-          ],
+          "required": ["apiVersion", "id", "method"],
           "additionalProperties": false
         },
         {
@@ -982,17 +985,11 @@
                   }
                 }
               },
-              "required": [
-                "files"
-              ],
+              "required": ["files"],
               "additionalProperties": false
             }
           },
-          "required": [
-            "apiVersion",
-            "id",
-            "method"
-          ],
+          "required": ["apiVersion", "id", "method"],
           "additionalProperties": false
         },
         {
@@ -1031,18 +1028,11 @@
                   }
                 }
               },
-              "required": [
-                "files",
-                "required"
-              ],
+              "required": ["files", "required"],
               "additionalProperties": false
             }
           },
-          "required": [
-            "apiVersion",
-            "id",
-            "method"
-          ],
+          "required": ["apiVersion", "id", "method"],
           "additionalProperties": false
         },
         {
@@ -1072,10 +1062,7 @@
                   "maxLength": 200
                 },
                 "kind": {
-                  "enum": [
-                    "geoip",
-                    "geosite"
-                  ]
+                  "enum": ["geoip", "geosite"]
                 },
                 "bytes": {
                   "type": "integer",
@@ -1083,19 +1070,11 @@
                   "maximum": 134217728
                 }
               },
-              "required": [
-                "file",
-                "kind",
-                "bytes"
-              ],
+              "required": ["file", "kind", "bytes"],
               "additionalProperties": false
             }
           },
-          "required": [
-            "apiVersion",
-            "id",
-            "method"
-          ],
+          "required": ["apiVersion", "id", "method"],
           "additionalProperties": false
         },
         {
@@ -1130,19 +1109,11 @@
                   "maxLength": 2097152
                 }
               },
-              "required": [
-                "upload",
-                "offset",
-                "hex"
-              ],
+              "required": ["upload", "offset", "hex"],
               "additionalProperties": false
             }
           },
-          "required": [
-            "apiVersion",
-            "id",
-            "method"
-          ],
+          "required": ["apiVersion", "id", "method"],
           "additionalProperties": false
         },
         {
@@ -1167,17 +1138,11 @@
                   "maxLength": 128
                 }
               },
-              "required": [
-                "upload"
-              ],
+              "required": ["upload"],
               "additionalProperties": false
             }
           },
-          "required": [
-            "apiVersion",
-            "id",
-            "method"
-          ],
+          "required": ["apiVersion", "id", "method"],
           "additionalProperties": false
         },
         {
@@ -1202,17 +1167,11 @@
                   "maxLength": 128
                 }
               },
-              "required": [
-                "upload"
-              ],
+              "required": ["upload"],
               "additionalProperties": false
             }
           },
-          "required": [
-            "apiVersion",
-            "id",
-            "method"
-          ],
+          "required": ["apiVersion", "id", "method"],
           "additionalProperties": false
         },
         {
@@ -1238,11 +1197,7 @@
               "additionalProperties": false
             }
           },
-          "required": [
-            "apiVersion",
-            "id",
-            "method"
-          ],
+          "required": ["apiVersion", "id", "method"],
           "additionalProperties": false
         },
         {
@@ -1266,11 +1221,7 @@
               "additionalProperties": false
             }
           },
-          "required": [
-            "apiVersion",
-            "id",
-            "method"
-          ],
+          "required": ["apiVersion", "id", "method"],
           "additionalProperties": false
         },
         {
@@ -1294,11 +1245,7 @@
               "additionalProperties": false
             }
           },
-          "required": [
-            "apiVersion",
-            "id",
-            "method"
-          ],
+          "required": ["apiVersion", "id", "method"],
           "additionalProperties": false
         },
         {
@@ -1334,10 +1281,7 @@
                   "maxLength": 128
                 },
                 "mode": {
-                  "enum": [
-                    "proxy",
-                    "automatic"
-                  ]
+                  "enum": ["proxy", "automatic"]
                 },
                 "inputTag": {
                   "type": "string",
@@ -1348,11 +1292,7 @@
                   "maxLength": 256
                 },
                 "allProtocol": {
-                  "enum": [
-                    "http",
-                    "socks5",
-                    "socks5h"
-                  ]
+                  "enum": ["http", "socks5", "socks5h"]
                 },
                 "bypass": {
                   "type": "string",
@@ -1378,18 +1318,11 @@
                   "type": "boolean"
                 }
               },
-              "required": [
-                "channel",
-                "expectedVersion"
-              ],
+              "required": ["channel", "expectedVersion"],
               "additionalProperties": false
             }
           },
-          "required": [
-            "apiVersion",
-            "id",
-            "method"
-          ],
+          "required": ["apiVersion", "id", "method"],
           "additionalProperties": false
         },
         {
@@ -1425,18 +1358,11 @@
                   "maxLength": 128
                 }
               },
-              "required": [
-                "channel",
-                "expectedVersion"
-              ],
+              "required": ["channel", "expectedVersion"],
               "additionalProperties": false
             }
           },
-          "required": [
-            "apiVersion",
-            "id",
-            "method"
-          ],
+          "required": ["apiVersion", "id", "method"],
           "additionalProperties": false
         },
         {
@@ -1472,18 +1398,11 @@
                   "maxLength": 128
                 }
               },
-              "required": [
-                "channel",
-                "expectedVersion"
-              ],
+              "required": ["channel", "expectedVersion"],
               "additionalProperties": false
             }
           },
-          "required": [
-            "apiVersion",
-            "id",
-            "method"
-          ],
+          "required": ["apiVersion", "id", "method"],
           "additionalProperties": false
         },
         {
@@ -1519,18 +1438,11 @@
                   "maxLength": 128
                 }
               },
-              "required": [
-                "channel",
-                "expectedVersion"
-              ],
+              "required": ["channel", "expectedVersion"],
               "additionalProperties": false
             }
           },
-          "required": [
-            "apiVersion",
-            "id",
-            "method"
-          ],
+          "required": ["apiVersion", "id", "method"],
           "additionalProperties": false
         },
         {
@@ -1565,18 +1477,11 @@
                   }
                 }
               },
-              "required": [
-                "revision",
-                "inputTags"
-              ],
+              "required": ["revision", "inputTags"],
               "additionalProperties": false
             }
           },
-          "required": [
-            "apiVersion",
-            "id",
-            "method"
-          ],
+          "required": ["apiVersion", "id", "method"],
           "additionalProperties": false
         },
         {
@@ -1602,17 +1507,11 @@
                   "maxLength": 128
                 }
               },
-              "required": [
-                "expectedVersion"
-              ],
+              "required": ["expectedVersion"],
               "additionalProperties": false
             }
           },
-          "required": [
-            "apiVersion",
-            "id",
-            "method"
-          ],
+          "required": ["apiVersion", "id", "method"],
           "additionalProperties": false
         },
         {
@@ -1638,17 +1537,11 @@
                   "maxLength": 128
                 }
               },
-              "required": [
-                "expectedVersion"
-              ],
+              "required": ["expectedVersion"],
               "additionalProperties": false
             }
           },
-          "required": [
-            "apiVersion",
-            "id",
-            "method"
-          ],
+          "required": ["apiVersion", "id", "method"],
           "additionalProperties": false
         },
         {
@@ -1677,19 +1570,11 @@
                   "maximum": 18446744073709552000
                 }
               },
-              "required": [
-                "enabled",
-                "expectedRevision"
-              ],
+              "required": ["enabled", "expectedRevision"],
               "additionalProperties": false
             }
           },
-          "required": [
-            "apiVersion",
-            "id",
-            "method",
-            "params"
-          ],
+          "required": ["apiVersion", "id", "method", "params"],
           "additionalProperties": false
         },
         {
@@ -1712,11 +1597,7 @@
               "additionalProperties": false
             }
           },
-          "required": [
-            "apiVersion",
-            "id",
-            "method"
-          ],
+          "required": ["apiVersion", "id", "method"],
           "additionalProperties": false
         },
         {
@@ -1744,17 +1625,11 @@
                 "rowOffset": { "type": "integer", "minimum": 0 },
                 "targetOffset": { "type": "integer", "minimum": 0 }
               },
-              "required": [
-                "job"
-              ],
+              "required": ["job"],
               "additionalProperties": false
             }
           },
-          "required": [
-            "apiVersion",
-            "id",
-            "method"
-          ],
+          "required": ["apiVersion", "id", "method"],
           "additionalProperties": false
         },
         {
@@ -1792,11 +1667,7 @@
               "additionalProperties": false
             }
           },
-          "required": [
-            "apiVersion",
-            "id",
-            "method"
-          ],
+          "required": ["apiVersion", "id", "method"],
           "additionalProperties": false
         },
         {
@@ -1845,28 +1716,16 @@
                         "maxLength": 128
                       }
                     },
-                    "required": [
-                      "id",
-                      "config",
-                      "outboundTag"
-                    ],
+                    "required": ["id", "config", "outboundTag"],
                     "additionalProperties": false
                   }
                 }
               },
-              "required": [
-                "testUrl",
-                "countryUrl",
-                "targets"
-              ],
+              "required": ["testUrl", "countryUrl", "targets"],
               "additionalProperties": false
             }
           },
-          "required": [
-            "apiVersion",
-            "id",
-            "method"
-          ],
+          "required": ["apiVersion", "id", "method"],
           "additionalProperties": false
         },
         {
@@ -1887,24 +1746,14 @@
               "type": "object",
               "properties": {
                 "channel": {
-                  "enum": [
-                    "winhttpLegacy",
-                    "winhttpMachine",
-                    "winhttpUser"
-                  ]
+                  "enum": ["winhttpLegacy", "winhttpMachine", "winhttpUser"]
                 }
               },
-              "required": [
-                "channel"
-              ],
+              "required": ["channel"],
               "additionalProperties": false
             }
           },
-          "required": [
-            "apiVersion",
-            "id",
-            "method"
-          ],
+          "required": ["apiVersion", "id", "method"],
           "additionalProperties": false
         },
         {
@@ -1928,11 +1777,7 @@
               "additionalProperties": false
             }
           },
-          "required": [
-            "apiVersion",
-            "id",
-            "method"
-          ],
+          "required": ["apiVersion", "id", "method"],
           "additionalProperties": false
         },
         {
@@ -1956,11 +1801,7 @@
               "additionalProperties": false
             }
           },
-          "required": [
-            "apiVersion",
-            "id",
-            "method"
-          ],
+          "required": ["apiVersion", "id", "method"],
           "additionalProperties": false
         },
         {
@@ -1985,17 +1826,11 @@
                   "pattern": "^[0-9a-f]{64}$"
                 }
               },
-              "required": [
-                "expectedVersion"
-              ],
+              "required": ["expectedVersion"],
               "additionalProperties": false
             }
           },
-          "required": [
-            "apiVersion",
-            "id",
-            "method"
-          ],
+          "required": ["apiVersion", "id", "method"],
           "additionalProperties": false
         },
         {
@@ -2014,9 +1849,7 @@
             },
             "params": {
               "type": "object",
-              "required": [
-                "filterId"
-              ],
+              "required": ["filterId"],
               "additionalProperties": false,
               "properties": {
                 "filterId": {
@@ -2032,11 +1865,7 @@
               }
             }
           },
-          "required": [
-            "apiVersion",
-            "id",
-            "method"
-          ],
+          "required": ["apiVersion", "id", "method"],
           "additionalProperties": false
         },
         {
@@ -2066,10 +1895,7 @@
                   "maxLength": 200
                 },
                 "kind": {
-                  "enum": [
-                    "geoip",
-                    "geosite"
-                  ]
+                  "enum": ["geoip", "geosite"]
                 },
                 "group": {
                   "type": "string",
@@ -2110,19 +1936,11 @@
                   "maxLength": 256
                 }
               },
-              "required": [
-                "file",
-                "kind"
-              ],
+              "required": ["file", "kind"],
               "additionalProperties": false
             }
           },
-          "required": [
-            "apiVersion",
-            "id",
-            "method",
-            "params"
-          ],
+          "required": ["apiVersion", "id", "method", "params"],
           "additionalProperties": false
         },
         {
@@ -2174,19 +1992,11 @@
                   "maxLength": 128
                 }
               },
-              "required": [
-                "config",
-                "expectedRevision"
-              ],
+              "required": ["config", "expectedRevision"],
               "additionalProperties": false
             }
           },
-          "required": [
-            "apiVersion",
-            "id",
-            "method",
-            "params"
-          ],
+          "required": ["apiVersion", "id", "method", "params"],
           "additionalProperties": false
         },
         {
@@ -2210,11 +2020,7 @@
               "additionalProperties": false
             }
           },
-          "required": [
-            "apiVersion",
-            "id",
-            "method"
-          ],
+          "required": ["apiVersion", "id", "method"],
           "additionalProperties": false
         },
         {
@@ -2235,10 +2041,7 @@
               "type": "object",
               "properties": {
                 "kind": {
-                  "enum": [
-                    "stash",
-                    "applied"
-                  ]
+                  "enum": ["stash", "applied"]
                 },
                 "offset": {
                   "type": "integer",
@@ -2251,18 +2054,11 @@
                   "maximum": 9007199254740991
                 }
               },
-              "required": [
-                "kind"
-              ],
+              "required": ["kind"],
               "additionalProperties": false
             }
           },
-          "required": [
-            "apiVersion",
-            "id",
-            "method",
-            "params"
-          ],
+          "required": ["apiVersion", "id", "method", "params"],
           "additionalProperties": false
         },
         {
@@ -2283,12 +2079,7 @@
               "$ref": "#/$defs/subscriptionUploadSpec"
             }
           },
-          "required": [
-            "apiVersion",
-            "id",
-            "method",
-            "params"
-          ],
+          "required": ["apiVersion", "id", "method", "params"],
           "additionalProperties": false
         },
         {
@@ -2342,20 +2133,11 @@
                   "maxLength": 524288
                 }
               },
-              "required": [
-                "token",
-                "offset",
-                "text"
-              ],
+              "required": ["token", "offset", "text"],
               "additionalProperties": false
             }
           },
-          "required": [
-            "apiVersion",
-            "id",
-            "method",
-            "params"
-          ],
+          "required": ["apiVersion", "id", "method", "params"],
           "additionalProperties": false
         },
         {
@@ -2379,18 +2161,11 @@
                   "type": "string"
                 }
               },
-              "required": [
-                "token"
-              ],
+              "required": ["token"],
               "additionalProperties": false
             }
           },
-          "required": [
-            "apiVersion",
-            "id",
-            "method",
-            "params"
-          ],
+          "required": ["apiVersion", "id", "method", "params"],
           "additionalProperties": false
         },
         {
@@ -2414,18 +2189,11 @@
                   "type": "string"
                 }
               },
-              "required": [
-                "token"
-              ],
+              "required": ["token"],
               "additionalProperties": false
             }
           },
-          "required": [
-            "apiVersion",
-            "id",
-            "method",
-            "params"
-          ],
+          "required": ["apiVersion", "id", "method", "params"],
           "additionalProperties": false
         },
         {
@@ -2450,10 +2218,7 @@
                   "maxLength": 128
                 },
                 "operation": {
-                  "enum": [
-                    "refresh",
-                    "test"
-                  ]
+                  "enum": ["refresh", "test"]
                 },
                 "entryIds": {
                   "type": "array",
@@ -2463,19 +2228,11 @@
                   }
                 }
               },
-              "required": [
-                "groupId",
-                "operation"
-              ],
+              "required": ["groupId", "operation"],
               "additionalProperties": false
             }
           },
-          "required": [
-            "apiVersion",
-            "id",
-            "method",
-            "params"
-          ],
+          "required": ["apiVersion", "id", "method", "params"],
           "additionalProperties": false
         },
         {
@@ -2501,18 +2258,11 @@
                   "maximum": 9007199254740991
                 }
               },
-              "required": [
-                "job"
-              ],
+              "required": ["job"],
               "additionalProperties": false
             }
           },
-          "required": [
-            "apiVersion",
-            "id",
-            "method",
-            "params"
-          ],
+          "required": ["apiVersion", "id", "method", "params"],
           "additionalProperties": false
         },
         {
@@ -2543,11 +2293,7 @@
               "additionalProperties": false
             }
           },
-          "required": [
-            "apiVersion",
-            "id",
-            "method"
-          ],
+          "required": ["apiVersion", "id", "method"],
           "additionalProperties": false
         },
         {
@@ -2571,11 +2317,7 @@
               "additionalProperties": false
             }
           },
-          "required": [
-            "apiVersion",
-            "id",
-            "method"
-          ],
+          "required": ["apiVersion", "id", "method"],
           "additionalProperties": false
         }
       ]
@@ -2602,13 +2344,7 @@
           "$ref": "#/$defs/error"
         }
       },
-      "required": [
-        "type",
-        "apiVersion",
-        "id",
-        "ok",
-        "result"
-      ],
+      "required": ["type", "apiVersion", "id", "ok", "result"],
       "additionalProperties": true,
       "allOf": [
         {
@@ -2620,9 +2356,7 @@
             }
           },
           "then": {
-            "required": [
-              "error"
-            ],
+            "required": ["error"],
             "properties": {
               "result": {
                 "type": "null"
@@ -2682,11 +2416,7 @@
           "type": "boolean"
         }
       },
-      "required": [
-        "code",
-        "message",
-        "retryable"
-      ],
+      "required": ["code", "message", "retryable"],
       "additionalProperties": true
     },
     "snapshot": {
@@ -2732,24 +2462,14 @@
               ]
             }
           },
-          "required": [
-            "present",
-            "revision",
-            "sha256"
-          ],
+          "required": ["present", "revision", "sha256"],
           "additionalProperties": true
         },
         "core": {
           "type": "object",
           "properties": {
             "state": {
-              "enum": [
-                "stopped",
-                "starting",
-                "stopping",
-                "running",
-                "failed"
-              ]
+              "enum": ["stopped", "starting", "stopping", "running", "failed"]
             },
             "pid": {
               "anyOf": [
@@ -2782,20 +2502,10 @@
               ]
             },
             "userSid": {
-              "type": [
-                "string",
-                "null"
-              ]
+              "type": ["string", "null"]
             }
           },
-          "required": [
-            "state",
-            "pid",
-            "generation",
-            "version",
-            "lastError",
-            "userSid"
-          ],
+          "required": ["state", "pid", "generation", "version", "lastError", "userSid"],
           "additionalProperties": true
         },
         "winDivert": {
@@ -2808,11 +2518,7 @@
               "const": "sniffOnly"
             },
             "state": {
-              "enum": [
-                "stopped",
-                "running",
-                "failed"
-              ]
+              "enum": ["stopped", "running", "failed"]
             },
             "packets": {
               "type": "integer",
@@ -2835,13 +2541,7 @@
               "maximum": 18446744073709552000
             }
           },
-          "required": [
-            "available",
-            "mode",
-            "state",
-            "packets",
-            "bytes"
-          ],
+          "required": ["available", "mode", "state", "packets", "bytes"],
           "additionalProperties": true
         },
         "systemProxy": {
@@ -2857,11 +2557,7 @@
               "type": "boolean"
             }
           },
-          "required": [
-            "managed",
-            "conflict",
-            "recoveryPending"
-          ],
+          "required": ["managed", "conflict", "recoveryPending"],
           "additionalProperties": true
         },
         "traffic": {
@@ -2880,10 +2576,7 @@
               "const": "LocalService"
             },
             "lastAttemptMs": {
-              "type": [
-                "integer",
-                "null"
-              ],
+              "type": ["integer", "null"],
               "minimum": 0
             },
             "lastError": {
@@ -2926,13 +2619,7 @@
               "type": "object",
               "properties": {
                 "operation": {
-                  "enum": [
-                    "start",
-                    "restart",
-                    "reloadResources",
-                    "apply",
-                    "stop"
-                  ]
+                  "enum": ["start", "restart", "reloadResources", "apply", "stop"]
                 },
                 "stage": {
                   "enum": [
@@ -2959,10 +2646,7 @@
                   ]
                 },
                 "percent": {
-                  "type": [
-                    "integer",
-                    "null"
-                  ],
+                  "type": ["integer", "null"],
                   "minimum": 0,
                   "maximum": 100
                 },
@@ -2970,12 +2654,7 @@
                   "type": "boolean"
                 }
               },
-              "required": [
-                "operation",
-                "stage",
-                "percent",
-                "recovering"
-              ],
+              "required": ["operation", "stage", "percent", "recovering"],
               "additionalProperties": false
             }
           ]
@@ -3017,27 +2696,15 @@
           "minimum": 0
         },
         "uploadPerSecond": {
-          "type": [
-            "number",
-            "null"
-          ],
+          "type": ["number", "null"],
           "minimum": 0
         },
         "downloadPerSecond": {
-          "type": [
-            "number",
-            "null"
-          ],
+          "type": ["number", "null"],
           "minimum": 0
         }
       },
-      "required": [
-        "sampleId",
-        "timestampMs",
-        "elapsedMs",
-        "uploadPerSecond",
-        "downloadPerSecond"
-      ],
+      "required": ["sampleId", "timestampMs", "elapsedMs", "uploadPerSecond", "downloadPerSecond"],
       "additionalProperties": false
     },
     "trafficHistory": {
@@ -3059,21 +2726,14 @@
           }
         }
       },
-      "required": [
-        "generation",
-        "revision",
-        "points"
-      ],
+      "required": ["generation", "revision", "points"],
       "additionalProperties": false
     },
     "trafficEndpoint": {
       "type": "object",
       "properties": {
         "scope": {
-          "enum": [
-            "inbound",
-            "outbound"
-          ]
+          "enum": ["inbound", "outbound"]
         },
         "tag": {
           "type": "string"
@@ -3085,17 +2745,11 @@
           "$ref": "#/$defs/byteTotal"
         },
         "uploadPerSecond": {
-          "type": [
-            "number",
-            "null"
-          ],
+          "type": ["number", "null"],
           "minimum": 0
         },
         "downloadPerSecond": {
-          "type": [
-            "number",
-            "null"
-          ],
+          "type": ["number", "null"],
           "minimum": 0
         }
       },
@@ -3113,11 +2767,7 @@
       "type": "object",
       "properties": {
         "state": {
-          "enum": [
-            "collecting",
-            "unavailable",
-            "stopped"
-          ]
+          "enum": ["collecting", "unavailable", "stopped"]
         },
         "generation": {
           "type": "integer",
@@ -3157,17 +2807,11 @@
           "$ref": "#/$defs/byteTotal"
         },
         "uploadPerSecond": {
-          "type": [
-            "number",
-            "null"
-          ],
+          "type": ["number", "null"],
           "minimum": 0
         },
         "downloadPerSecond": {
-          "type": [
-            "number",
-            "null"
-          ],
+          "type": ["number", "null"],
           "minimum": 0
         },
         "endpoints": {
@@ -3178,16 +2822,10 @@
           "maxItems": 128
         },
         "error": {
-          "type": [
-            "string",
-            "null"
-          ]
+          "type": ["string", "null"]
         },
         "persistenceError": {
-          "type": [
-            "string",
-            "null"
-          ]
+          "type": ["string", "null"]
         },
         "endpointCounts": {
           "type": "object",
@@ -3201,10 +2839,7 @@
               "minimum": 0
             }
           },
-          "required": [
-            "inbound",
-            "outbound"
-          ],
+          "required": ["inbound", "outbound"],
           "additionalProperties": false
         },
         "endpointsTruncated": {
@@ -3248,10 +2883,7 @@
           "minimum": 0
         },
         "scope": {
-          "enum": [
-            "inbound",
-            "outbound"
-          ]
+          "enum": ["inbound", "outbound"]
         },
         "offset": {
           "type": "integer",
@@ -3269,26 +2901,14 @@
           }
         }
       },
-      "required": [
-        "generation",
-        "revision",
-        "sampleId",
-        "scope",
-        "offset",
-        "total",
-        "endpoints"
-      ],
+      "required": ["generation", "revision", "sampleId", "scope", "offset", "total", "endpoints"],
       "additionalProperties": false
     },
     "captureSelector": {
       "type": "object",
       "properties": {
         "kind": {
-          "enum": [
-            "process",
-            "package",
-            "service"
-          ]
+          "enum": ["process", "package", "service"]
         },
         "value": {
           "type": "string",
@@ -3296,11 +2916,7 @@
           "maxLength": 4096
         },
         "mode": {
-          "enum": [
-            "name",
-            "path",
-            "folder"
-          ]
+          "enum": ["name", "path", "folder"]
         },
         "children": {
           "type": "boolean"
@@ -3309,13 +2925,7 @@
           "type": "boolean"
         }
       },
-      "required": [
-        "kind",
-        "value",
-        "mode",
-        "children",
-        "enabled"
-      ],
+      "required": ["kind", "value", "mode", "children", "enabled"],
       "additionalProperties": false
     },
     "captureInterface": {
@@ -3335,11 +2945,7 @@
           "type": "boolean"
         }
       },
-      "required": [
-        "id",
-        "name",
-        "monitored"
-      ],
+      "required": ["id", "name", "monitored"],
       "additionalProperties": false
     },
     "captureInterfaces": {
@@ -3356,10 +2962,7 @@
           }
         }
       },
-      "required": [
-        "monitorNewInterfaces",
-        "interfaces"
-      ],
+      "required": ["monitorNewInterfaces", "interfaces"],
       "additionalProperties": false
     },
     "captureInput": {
@@ -3387,10 +2990,7 @@
           "maxItems": 2,
           "uniqueItems": true,
           "items": {
-            "enum": [
-              "tcp",
-              "udp"
-            ]
+            "enum": ["tcp", "udp"]
           }
         },
         "predicates": {
@@ -3425,12 +3025,7 @@
           "description": "Reserved TUN ambiguity identity, distinct from all ordinary masks; omitted means Block."
         }
       },
-      "required": [
-        "tag",
-        "selectors",
-        "ports",
-        "networks"
-      ],
+      "required": ["tag", "selectors", "ports", "networks"],
       "additionalProperties": false
     },
     "capturePlan": {
@@ -3494,22 +3089,11 @@
               "description": "Share IPv6 using a dual-stack host TUN; preserve native IPv4 DHCP/NAT."
             }
           },
-          "required": [
-            "tag",
-            "expectedVersion",
-            "publicId",
-            "privateId",
-            "upstreamTags"
-          ],
+          "required": ["tag", "expectedVersion", "publicId", "privateId", "upstreamTags"],
           "additionalProperties": false
         }
       },
-      "required": [
-        "version",
-        "inputs",
-        "interfaces",
-        "bypassLocalTraffic"
-      ],
+      "required": ["version", "inputs", "interfaces", "bypassLocalTraffic"],
       "additionalProperties": false,
       "anyOf": [
         {
@@ -3520,14 +3104,10 @@
           }
         },
         {
-          "required": [
-            "tunSharing"
-          ]
+          "required": ["tunSharing"]
         },
         {
-          "required": [
-            "sharingDisabled"
-          ],
+          "required": ["sharingDisabled"],
           "properties": {
             "sharingDisabled": {
               "const": true
@@ -3536,10 +3116,7 @@
         }
       ],
       "not": {
-        "required": [
-          "sharingDisabled",
-          "tunSharing"
-        ],
+        "required": ["sharingDisabled", "tunSharing"],
         "properties": {
           "sharingDisabled": {
             "const": true
@@ -3570,29 +3147,19 @@
                 "type": "boolean"
               }
             },
-            "required": [
-              "family",
-              "enabled"
-            ],
+            "required": ["family", "enabled"],
             "additionalProperties": false
           }
         }
       },
-      "required": [
-        "expectedVersion",
-        "changes"
-      ],
+      "required": ["expectedVersion", "changes"],
       "additionalProperties": false
     },
     "captureStatus": {
       "type": "object",
       "properties": {
         "state": {
-          "enum": [
-            "stopped",
-            "running",
-            "failed"
-          ]
+          "enum": ["stopped", "running", "failed"]
         },
         "mode": {
           "const": "routing"
@@ -3626,49 +3193,29 @@
           ]
         },
         "lastError": {
-          "type": [
-            "string",
-            "null"
-          ]
+          "type": ["string", "null"]
         },
         "firewallManaged": {
           "type": "boolean"
         },
         "firewallRecoveryError": {
-          "type": [
-            "string",
-            "null"
-          ]
+          "type": ["string", "null"]
         },
         "availability": {
           "type": "object",
           "properties": {
             "state": {
-              "enum": [
-                "available",
-                "blocked",
-                "unknown"
-              ]
+              "enum": ["available", "blocked", "unknown"]
             },
             "message": {
-              "type": [
-                "string",
-                "null"
-              ]
+              "type": ["string", "null"]
             }
           },
-          "required": [
-            "state",
-            "message"
-          ],
+          "required": ["state", "message"],
           "additionalProperties": false
         }
       },
-      "required": [
-        "state",
-        "mode",
-        "inputs"
-      ],
+      "required": ["state", "mode", "inputs"],
       "additionalProperties": true
     },
     "displayNames": {
@@ -3741,10 +3288,7 @@
           "maxLength": 200
         },
         "kind": {
-          "enum": [
-            "geoip",
-            "geosite"
-          ]
+          "enum": ["geoip", "geosite"]
         },
         "url": {
           "type": "string",
@@ -3765,14 +3309,7 @@
           "type": "boolean"
         }
       },
-      "required": [
-        "file",
-        "kind",
-        "url",
-        "autoUpdate",
-        "intervalHours",
-        "fetchOnUse"
-      ],
+      "required": ["file", "kind", "url", "autoUpdate", "intervalHours", "fetchOnUse"],
       "additionalProperties": false
     },
     "tunStatus": {
@@ -3790,60 +3327,33 @@
       ],
       "properties": {
         "state": {
-          "enum": [
-            "running",
-            "stopped"
-          ]
+          "enum": ["running", "stopped"]
         },
         "pid": {
-          "type": [
-            "integer",
-            "null"
-          ],
+          "type": ["integer", "null"],
           "minimum": 1
         },
         "name": {
-          "type": [
-            "string",
-            "null"
-          ]
+          "type": ["string", "null"]
         },
         "interfaceIndex": {
-          "type": [
-            "integer",
-            "null"
-          ],
+          "type": ["integer", "null"],
           "minimum": 1
         },
         "uplink": {
-          "type": [
-            "string",
-            "null"
-          ]
+          "type": ["string", "null"]
         },
         "sharedPid": {
-          "type": [
-            "integer",
-            "null"
-          ],
+          "type": ["integer", "null"],
           "minimum": 1
         },
         "sharedName": {
-          "type": [
-            "string",
-            "null"
-          ]
+          "type": ["string", "null"]
         },
         "sharing": {
           "type": "object",
           "additionalProperties": false,
-          "required": [
-            "managed",
-            "recoveryPending",
-            "lastError",
-            "upstream",
-            "private"
-          ],
+          "required": ["managed", "recoveryPending", "lastError", "upstream", "private"],
           "properties": {
             "managed": {
               "type": "boolean"
@@ -3862,28 +3372,15 @@
               ]
             },
             "upstream": {
-              "type": [
-                "string",
-                "null"
-              ]
+              "type": ["string", "null"]
             },
             "private": {
-              "type": [
-                "string",
-                "null"
-              ]
+              "type": ["string", "null"]
             },
             "ipv6Forwarding": {
-              "type": [
-                "object",
-                "null"
-              ],
+              "type": ["object", "null"],
               "additionalProperties": false,
-              "required": [
-                "upstream",
-                "original",
-                "phase"
-              ],
+              "required": ["upstream", "original", "phase"],
               "properties": {
                 "upstream": {
                   "type": "string"
@@ -3892,26 +3389,14 @@
                   "type": "boolean"
                 },
                 "phase": {
-                  "enum": [
-                    "captured",
-                    "disabling",
-                    "active",
-                    "restoring"
-                  ]
+                  "enum": ["captured", "disabling", "active", "restoring"]
                 }
               }
             },
             "ipv6Clients": {
-              "type": [
-                "object",
-                "null"
-              ],
+              "type": ["object", "null"],
               "additionalProperties": false,
-              "required": [
-                "private",
-                "prefix",
-                "phase"
-              ],
+              "required": ["private", "prefix", "phase"],
               "properties": {
                 "private": {
                   "type": "string"
@@ -3920,12 +3405,7 @@
                   "type": "string"
                 },
                 "phase": {
-                  "enum": [
-                    "captured",
-                    "activating",
-                    "active",
-                    "restoring"
-                  ]
+                  "enum": ["captured", "activating", "active", "restoring"]
                 }
               }
             }
@@ -3935,13 +3415,7 @@
     },
     "routingHop": {
       "type": "object",
-      "required": [
-        "filterId",
-        "ruleId",
-        "rule",
-        "outputId",
-        "output"
-      ],
+      "required": ["filterId", "ruleId", "rule", "outputId", "output"],
       "additionalProperties": false,
       "properties": {
         "filterId": {

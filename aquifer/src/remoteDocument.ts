@@ -4,6 +4,7 @@ import { jsonEqual, jsonRecord, parseXrayJson } from './graph/xrayJson';
 import { compileRemote } from './remoteExport';
 import { remoteView, type RemoteView } from './remoteModel';
 import { emptyLibrary, parseUserLibrary, type UserWorkspace } from './users/model';
+import { parsePrivateForwarding, type PrivateForwarding } from './privateForwarding';
 
 export interface RemoteLayout {
   positions: Record<string, XYPosition>;
@@ -12,7 +13,12 @@ export interface RemoteLayout {
 }
 export const emptyLayout = (): RemoteLayout => ({ positions: {}, shown: [] });
 
-export function saveRemoteDocument(view: RemoteView, users: UserWorkspace, layout: RemoteLayout) {
+export function saveRemoteDocument(
+  view: RemoteView,
+  users: UserWorkspace,
+  layout: RemoteLayout,
+  forwarding?: PrivateForwarding,
+) {
   return JSON.stringify(
     {
       format: 'wayrill.remote',
@@ -27,6 +33,7 @@ export function saveRemoteDocument(view: RemoteView, users: UserWorkspace, layou
       }),
       users,
       layout,
+      ...(forwarding ? { privateForwarding: forwarding } : {}),
     },
     null,
     2,
@@ -64,7 +71,9 @@ export function restoreRemoteDocument(source: string, text: string) {
   });
   const users = { sets, bindings };
   const view = remoteView(source, graph);
-  const result = compileRemote(view, users);
+  const forwarding =
+    raw.privateForwarding === undefined ? undefined : parsePrivateForwarding(raw.privateForwarding);
+  const result = compileRemote(view, users, forwarding);
   if (result.errors.length || !jsonEqual(result.config, view.normalized))
     throw new Error('The saved graph does not compile to the current Xray configuration.');
   const positions = raw.layout.positions;
@@ -101,5 +110,5 @@ export function restoreRemoteDocument(source: string, text: string) {
     shown: raw.layout.shown as string[],
     ...(viewport ? { viewport: viewport as Viewport } : {}),
   };
-  return { view, users, layout };
+  return { view, users, layout, ...(forwarding ? { forwarding } : {}) };
 }

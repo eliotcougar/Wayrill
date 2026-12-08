@@ -1,6 +1,6 @@
 [package]
 name = "wayrill"
-version = "0.40.1"
+version = "0.40.2"
 description = "Wayrill routing workspace"
 edition = "2021"
 rust-version = "1.99"

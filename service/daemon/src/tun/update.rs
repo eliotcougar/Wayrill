@@ -57,19 +57,20 @@ pub(super) fn application_provider(
     service: &Path,
     input: Option<Value>,
     options: Option<&sharing::Options>,
-) -> Result<(Option<crate::capture::Worker>, Option<String>)> {
+) -> Result<(Option<attribution::Provider>, Option<String>)> {
     let mut applications = None;
     let mut endpoint = None;
     if let Some(input) = input {
         let nat_tag = input["natTag"].as_str().map(str::to_owned);
-        let mut provider = crate::capture::Worker::spawn_attribution(&service.join("attribution"))?;
+        let root = service.join("attribution");
+        let mut provider = crate::capture::Worker::spawn_attribution(&root)?;
         let width = input["predicates"]
             .as_array()
             .ok_or_else(|| invalid("TUN application predicates are missing."))?
             .len()
             .div_ceil(4)
             .max(1);
-        let result = provider.call("applications.start", input)?;
+        let result = provider.call("applications.start", input.clone())?;
         let port = result["port"]
             .as_u64()
             .filter(|p| (1..=65535).contains(p))
@@ -90,7 +91,9 @@ pub(super) fn application_provider(
             }
             endpoint = endpoint.map(|endpoint| format!("{endpoint}:{tag}"));
         }
-        applications = Some(provider);
+        applications = Some(attribution::Provider::supervise(
+            root, provider, input, result,
+        )?);
     }
     if let Some(options) = options.filter(|options| options.ipv6) {
         endpoint = Some(format!(
@@ -318,9 +321,7 @@ impl Manager {
             // packet consumer and provider before acquiring that observer again.
             // Keep its authored checkpoint until replacement succeeds. A missing
             // provider invalidates reuse, including during candidate rollback.
-            self.applications
-                .take()
-                .map_or(Ok(()), crate::capture::Worker::stop)?;
+            drop(self.applications.take());
             application_provider(service, plan.applications.clone(), options.as_ref())?
         };
         let control = crate::live::Control::for_worker(&plan.worker)?;

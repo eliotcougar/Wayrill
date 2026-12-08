@@ -19,6 +19,10 @@ Aquifer follows the public listener through Nginx to the Xray transport. This
 includes Nginx listeners reached through an Xray TLS fallback. Reading the
 server again refreshes the card after external Nginx changes.
 
+Use **Server → Private port forwarding** to give authorized Wayrill clients
+access to local TCP services behind NAT. One viewer profile can reach several
+publishers through the same relay. See the [setup guide](../docs/guide/private-forwarding.md).
+
 | Nginx configuration | Routes Aquifer recognizes |
 | --- | --- |
 | HTTP `proxy_pass` | XHTTP, WebSocket, and HTTPUpgrade, including literal path remapping |

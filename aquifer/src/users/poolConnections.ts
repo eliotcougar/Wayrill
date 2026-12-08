@@ -2,6 +2,7 @@ import { xrayOutbound } from '../profiles/import';
 import { serverPublicKey } from '../serverKeys';
 import type { NginxRoute } from '../nginxRoutes';
 import { xrayTransport } from '../xrayIngress';
+import { isPrivateForwardingAccount } from '@wayrill/core/privateForwarding';
 import {
   inboundUserProtocol,
   record,
@@ -139,7 +140,10 @@ export async function generatePoolConnections(
       'This VLESS inbound requires a separately provisioned client encryption string.',
     );
 
-  const active = set.users.filter((user) => user.enabled);
+  const active = set.users.filter(
+    (user) =>
+      user.enabled && (set.protocol !== 'vless' || !isPrivateForwardingAccount(user.account)),
+  );
   if (!active.length) throw new Error('This set has no enabled users.');
   const users = active.map((user) => {
     const account = user.account;

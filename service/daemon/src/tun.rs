@@ -3,6 +3,7 @@
 //! A constrained same-commit private-core worker routes packets to authenticated loopback
 //! relays; remote protocols/accounts remain in the restricted main core.
 pub(crate) mod adapters;
+mod attribution;
 mod names;
 use names::{ensure_name_available, rename_adapter};
 mod bootstrap;
@@ -1840,7 +1841,7 @@ pub struct Manager {
     adapter_settings: Option<Value>,
     uplink: Option<String>,
     uplink_guard: Option<uplink_guard::Guard>,
-    applications: Option<crate::capture::Worker>,
+    applications: Option<attribution::Provider>,
     sharing: sharing::Manager,
     keeper: Option<keeper::Client>,
     sharing_poll: Instant,
@@ -2174,7 +2175,7 @@ impl Manager {
         Ok(ids)
     }
     pub fn status(&self) -> Value {
-        json!({"state":if self.core.is_some() || self.keeper.is_some(){"running"}else{"stopped"},"pid":self.core.as_ref().map(|c|c.pid),"name":self.adapter.as_ref().map(|a|&a.name),"interfaceIndex":self.adapter.as_ref().map(|a|a.index),"uplink":self.uplink,"sharing":self.keeper.as_ref().map(|k|k.sharing_status()).unwrap_or_else(||self.sharing.status()),"adapterRecoveryError":self.adapter_recovery_error,"keeperPid":self.keeper.as_ref().map(|k|k.pid()),"sharedPid":self.keeper.as_ref().and_then(|k|k.core_pid()),"sharedName":self.keeper.as_ref().and_then(|k|k.adapter_name())})
+        json!({"state":if self.core.is_some() || self.keeper.is_some(){"running"}else{"stopped"},"pid":self.core.as_ref().map(|c|c.pid),"name":self.adapter.as_ref().map(|a|&a.name),"interfaceIndex":self.adapter.as_ref().map(|a|a.index),"uplink":self.uplink,"sharing":self.keeper.as_ref().map(|k|k.sharing_status()).unwrap_or_else(||self.sharing.status()),"adapterRecoveryError":self.adapter_recovery_error,"keeperPid":self.keeper.as_ref().map(|k|k.pid()),"sharedPid":self.keeper.as_ref().and_then(|k|k.core_pid()),"sharedName":self.keeper.as_ref().and_then(|k|k.adapter_name()),"attribution":self.applications.as_ref().map(attribution::Provider::status)})
     }
     pub(crate) fn dns_metrics(&self) -> [Option<crate::traffic::MetricsEndpoint>; 2] {
         [
@@ -2472,10 +2473,7 @@ impl Manager {
             adapter.preserve_disabled()?;
         }
         let host_result = self.core.take().map_or(Ok(()), |core| core.stop());
-        let application_result = self
-            .applications
-            .take()
-            .map_or(Ok(()), crate::capture::Worker::stop);
+        drop(self.applications.take());
         self.running = None;
         self.host_control = None;
         self.shared_worker = None;
@@ -2493,7 +2491,6 @@ impl Manager {
         let sharing_result = self.stop_shared(sharing);
         let mut cleanup = crate::lifecycle::Cleanup::default();
         cleanup.record("host packet worker", host_result);
-        cleanup.record("attribution companion", application_result);
         cleanup.record("host adapter restoration", adapter_result);
         cleanup.record("sharing handback", sharing_result);
         let result = cleanup.finish();
@@ -2530,9 +2527,6 @@ impl Manager {
                 error.message.push_str(" TUN capture has ended; affected applications may use native networking. Automatic recovery is pending; Stop cancels it.");
                 error
             })?;
-        }
-        if let Some(provider) = &mut self.applications {
-            provider.call("applications.status", json!({})).map_err(|error| ApiError::new("TUN_ATTRIBUTION_FAILED", format!("{} TUN capture has ended; affected applications may use native networking. Restart to resume.",error.message)))?;
         }
         if let Some(core) = &self.core {
             if let Some(code) = core.exit_code()? {

@@ -5,10 +5,22 @@ import { virtualDestinations } from './graph/virtualDestinations';
 import { outboundDependencyProblems } from './graph/protocols';
 import type { RemoteView } from './remoteModel';
 import { compileUsers, type UserWorkspace } from './users/model';
+import { addPrivateForwards, type PrivateForwarding } from './privateForwarding';
 
-export function compileRemote(view: RemoteView, users: UserWorkspace) {
+export function compileRemote(
+  view: RemoteView,
+  users: UserWorkspace,
+  forwarding?: PrivateForwarding,
+) {
   const config = compileXrayGraph(view.graph).config;
   const result = compileUsers(config, users);
+  if (forwarding?.publishers.length || forwarding?.viewers.length) {
+    try {
+      addPrivateForwards(result.config, forwarding);
+    } catch (error) {
+      result.errors.push(error instanceof Error ? error.message : String(error));
+    }
+  }
   const endpoints = virtualDestinations(result.config.api, result.config.inbounds);
   const handlers = new Set(endpoints.keys());
   const metrics = result.config.metrics;

@@ -24,6 +24,7 @@ mod outbound_tests;
 #[path = "../../pool_access.rs"]
 mod pool_access;
 mod pool_device;
+mod private_forwarding;
 mod proxy;
 mod recovery;
 mod resource_download;
@@ -533,7 +534,14 @@ async fn run_service(
             ),
         );
     }
-    events.publish("service.ready", lock_state(&kernel)?.snapshot());
+    let reads = {
+        let state = lock_state(&kernel)?;
+        state.changed("service.ready");
+        Arc::new(ReadView {
+            subscriptions: state.subscriptions.clone(),
+            hello: state.hello(),
+        })
+    };
     // Optional app presentation remains independent of routing activation and
     // recovery. Its actor never acquires the routing kernel lock.
     let timezone = lock_state(&kernel)?.browser_timezone.clone();
@@ -548,7 +556,7 @@ async fn run_service(
             diagnostics::log("timezone", "warning", &error.message);
         })
         .ok();
-    let manager = lock_state(&kernel)?.subscriptions.clone();
+    let manager = reads.subscriptions.clone();
     let gate = manager.gate.clone();
     // Serve lock-free activity queries while native startup holds the kernel.
     // JoinSet owns the listener, including every early-return startup failure.
@@ -559,6 +567,7 @@ async fn run_service(
         kernel.clone(),
         events.clone(),
         gate,
+        reads,
         stop.clone(),
     ));
     let boot_kernel = kernel.clone();
@@ -611,9 +620,7 @@ async fn run_service(
                         let mut k = lock_state(&k)?;
                         if !STOPPING.load(Ordering::SeqCst) {
                             if let Some(sample) = sample { k.accept_traffic(sample); }
-                            if k.events.has_subscribers() {
-                                k.events.publish_snapshot(k.snapshot());
-                            }
+                            k.events.publish_snapshot(k.snapshot());
                         }
                         Ok(())
                     }).await.map_err(|_| ApiError::new("SERVICE_FAULT", "Snapshot monitor failed."))??;
@@ -643,12 +650,22 @@ async fn run_service(
     drop(subscriptions);
     result
 }
+struct ReadView {
+    subscriptions: subscriptions::Manager,
+    hello: serde_json::Value,
+}
+fn starting_snapshot() -> ApiError {
+    let mut error = ApiError::new("BUSY", "The first service snapshot is not published yet.");
+    error.retryable = true;
+    error
+}
 async fn serve_clients(
     mut server: NamedPipeServer,
     owner: String,
     kernel: Arc<Mutex<kernel::Kernel>>,
     events: Arc<events::Events>,
     gate: operation_gate::Gate,
+    reads: Arc<ReadView>,
     mut stop: watch::Receiver<bool>,
 ) -> Result<()> {
     let slots = Arc::new(Semaphore::new(MAX_PIPE_CLIENTS));
@@ -668,7 +685,8 @@ async fn serve_clients(
                 let connected = std::mem::replace(&mut server, next);
                 if let Ok(slot) = slots.clone().try_acquire_owned() {
                     let (k,e,o,g,r) = (kernel.clone(), events.clone(), owner.clone(), gate.clone(), requests.clone());
-                    tokio::spawn(async move { let _slot = slot; let _ = client(connected,o,k,e,g,r).await; });
+                    let reads = reads.clone();
+                    tokio::spawn(async move { let _slot = slot; let _ = client(connected,o,k,e,g,r,reads).await; });
                 }
             }
         }
@@ -678,7 +696,10 @@ fn reserve_request(
     method: &str,
     requests: &Arc<Semaphore>,
 ) -> Result<Option<tokio::sync::OwnedSemaphorePermit>> {
-    if method == "service.activity" {
+    if matches!(
+        method,
+        "service.activity" | "service.status" | "service.sync" | "events.subscribe"
+    ) {
         return Ok(None);
     }
     static CATALOG_REQUESTS: std::sync::LazyLock<Arc<Semaphore>> =
@@ -711,6 +732,7 @@ async fn client(
     events: Arc<events::Events>,
     gate: operation_gate::Gate,
     requests: Arc<Semaphore>,
+    reads: Arc<ReadView>,
 ) -> Result<()> {
     let raw = pipe.as_raw_handle() as usize;
     let mut pipe = BufReader::new(pipe);
@@ -758,6 +780,29 @@ async fn client(
             continue;
         }
         let fast_reply = match request.method.as_str() {
+            "service.status" => Some((|| {
+                let _: kernel::Empty = wayrill_protocol::params(request.params.clone())?;
+                Ok(events
+                    .published()
+                    .ok_or_else(starting_snapshot)?
+                    .snapshot()
+                    .clone())
+            })()),
+            "service.sync" => Some(
+                match wayrill_protocol::params::<kernel::Empty>(request.params.clone()) {
+                    Ok(_) => {
+                        let reads = reads.clone();
+                        let events = events.clone();
+                        tokio::task::spawn_blocking(move || {
+                        let (view, subscriptions) = reads.subscriptions.synchronized(|subscriptions| (events.published(), subscriptions));
+                        let view = view.ok_or_else(starting_snapshot)?;
+                        Ok(json!({"snapshot":view.snapshot(),"profile":&*view.profile,
+                            "hello":reads.hello,"subscriptions":subscriptions,"sequence":view.sequence}))
+                    }).await.map_err(|error| ApiError::io("Read service state", error))?
+                    }
+                    Err(error) => Err(error),
+                },
+            ),
             "service.operationPrepare" => Some(
                 events
                     .receipts
@@ -816,28 +861,27 @@ async fn client(
                     continue;
                 }
             };
-            let k = kernel.clone();
-            let e = events.clone();
-            // Capture routing and library state under their respective locks. Capture
-            // the cursor and snapshot together so queued state events cannot predate
-            // the acknowledged snapshot while appearing newer than its cursor.
-            let (snapshot, subscriptions, sequence, gap, replay, mut receiver) =
+            // Pair the immutable runtime view and stream cursor with the current
+            // library status. Neither read acquires the routing lifecycle lock.
+            let subscriptions = reads.subscriptions.clone();
+            let stream = events.clone();
+            let ((view, sequence, gap, replay, mut receiver), subscriptions) =
                 tokio::task::spawn_blocking(move || {
-                    let _slot = slot;
-                    let k = lock_state(&k)?;
-                    Ok::<_, ApiError>(k.subscriptions.synchronized(|subscriptions| {
-                        let (sequence, gap, replay, receiver) =
-                            e.subscribe(p.after_sequence, p.after_instance_id.as_deref());
-                        (k.snapshot(), subscriptions, sequence, gap, replay, receiver)
-                    }))
+                    subscriptions.synchronized(|status| {
+                        (
+                            stream.subscribe(p.after_sequence, p.after_instance_id.as_deref()),
+                            status,
+                        )
+                    })
                 })
                 .await
-                .map_err(|_| ApiError::new("SERVICE_FAULT", "Snapshot task failed."))??;
+                .map_err(|error| ApiError::io("Read service events", error))?;
+            let view = view.ok_or_else(starting_snapshot)?;
             wayrill_ipc::write_message(
                 pipe.get_mut(),
                 &Message::response(
                     request.id,
-                    Ok(json!({"instanceId":events.instance_id,"sequence":sequence,"replayGap":gap,"snapshot":snapshot,"subscriptions":subscriptions})),
+                    Ok(json!({"instanceId":events.instance_id,"sequence":sequence,"replayGap":gap,"snapshot":view.snapshot(),"subscriptions":subscriptions})),
                 ),
             )
             .await?;
@@ -985,27 +1029,24 @@ mod tests {
     fn saturated_request_admission_rejects_kernel_dispatch_but_keeps_progress_available() {
         let requests = Arc::new(Semaphore::new(MAX_KERNEL_REQUESTS));
         let held: Vec<_> = (0..MAX_KERNEL_REQUESTS)
-            .map(|_| reserve_request("service.sync", &requests).unwrap().unwrap())
+            .map(|_| reserve_request("config.get", &requests).unwrap().unwrap())
             .collect();
-        for method in [
-            "service.sync",
-            "service.status",
-            "events.subscribe",
-            "config.applyAndStart",
-            "core.stop",
-        ] {
+        for method in ["config.get", "config.applyAndStart", "core.stop"] {
             let error = reserve_request(method, &requests).unwrap_err();
             assert_eq!(error.code, "BUSY");
             assert!(error.retryable);
         }
-        assert!(reserve_request("service.activity", &requests)
-            .unwrap()
-            .is_none());
+        for method in [
+            "service.activity",
+            "service.status",
+            "service.sync",
+            "events.subscribe",
+        ] {
+            assert!(reserve_request(method, &requests).unwrap().is_none());
+        }
         assert_eq!(requests.available_permits(), 0);
         drop(held);
-        assert!(reserve_request("events.subscribe", &requests)
-            .unwrap()
-            .is_some());
+        assert!(reserve_request("config.get", &requests).unwrap().is_some());
     }
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn disconnected_observer_cannot_admit_more_blocked_kernel_work() {
@@ -1014,10 +1055,10 @@ mod tests {
         let mut waiting = Vec::new();
         let mut connections = Vec::new();
         for _ in 1..MAX_KERNEL_REQUESTS {
-            waiting.push(reserve_request("service.sync", &requests).unwrap());
+            waiting.push(reserve_request("config.get", &requests).unwrap());
             connections.push(clients.clone().try_acquire_owned().unwrap());
         }
-        let permit = reserve_request("service.sync", &requests).unwrap();
+        let permit = reserve_request("config.get", &requests).unwrap();
         let connection = clients.clone().try_acquire_owned().unwrap();
         let (release, released) = std::sync::mpsc::channel();
         let (started, entered) = tokio::sync::oneshot::channel();
@@ -1041,7 +1082,7 @@ mod tests {
             // work. Their response does not need the occupied kernel lock.
             let _connection = clients.clone().try_acquire_owned().unwrap();
             assert_eq!(
-                reserve_request("service.sync", &requests).unwrap_err().code,
+                reserve_request("config.get", &requests).unwrap_err().code,
                 "BUSY"
             );
         }
@@ -1052,7 +1093,7 @@ mod tests {
         assert_eq!(requests.available_permits(), 0);
         release.send(()).unwrap();
         done.await.unwrap();
-        assert!(reserve_request("service.sync", &requests).is_ok());
+        assert!(reserve_request("config.get", &requests).is_ok());
         drop(waiting);
         assert_eq!(requests.available_permits(), MAX_KERNEL_REQUESTS);
     }
@@ -1060,7 +1101,7 @@ mod tests {
     async fn kernel_admission_is_released_after_operation_error_or_panic() {
         let requests = Arc::new(Semaphore::new(1));
         for panic in [false, true] {
-            let slot = reserve_request("service.sync", &requests).unwrap();
+            let slot = reserve_request("config.get", &requests).unwrap();
             let operation = tokio::task::spawn_blocking(move || -> Result<()> {
                 let _slot = slot;
                 assert!(!panic, "test worker panic");
@@ -1071,7 +1112,7 @@ mod tests {
             } else {
                 assert_eq!(operation.await.unwrap().unwrap_err().code, "TEST_FAILURE");
             }
-            assert!(reserve_request("service.sync", &requests).is_ok());
+            assert!(reserve_request("config.get", &requests).is_ok());
         }
     }
     #[test]

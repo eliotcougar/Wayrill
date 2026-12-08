@@ -1008,7 +1008,7 @@ mod output_tests {
             assert_eq!(output.lines.lock().unwrap().len(), 2);
             assert!(!output.started.load(Ordering::Acquire));
             assert!(output.routing.lock().unwrap().is_empty());
-            assert_eq!(events.subscribe(0, None).0, 0);
+            assert_eq!(events.sequence(), 0);
         }
         assert!(!helper_output("run -test"));
     }
@@ -1058,7 +1058,7 @@ mod output_tests {
             1,
         );
         output.observe(failed.into(), Some(&events), 1);
-        let (_, _, replay, _) = events.subscribe(0, None);
+        let (_, _, _, replay, _) = events.subscribe(0, None);
         assert!(
             matches!(replay.first().map(Arc::as_ref), Some(wayrill_protocol::Message::Event { kind, payload, .. })
             if kind == "core.log" && payload["message"] == failed)

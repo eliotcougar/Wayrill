@@ -134,6 +134,7 @@ pub struct Kernel {
     pub(crate) browser_timezone: crate::browser_timezone::Manager,
     protection: crate::app_protection::Manager,
     pool_loopback: crate::pool_device::Loopback,
+    private_forwarding: crate::private_forwarding::Manager,
     pool_protection_retry: Option<(crate::app_protection::Config, Instant)>,
     pool_device_errors: [Option<ApiError>; 2],
     pub(crate) subscriptions: crate::subscriptions::Manager,
@@ -626,6 +627,9 @@ impl Kernel {
                 data.join(crate::pool_device::LOOPBACK_JOURNAL),
                 base.join("attribution"),
             ),
+            private_forwarding: crate::private_forwarding::Manager::open(
+                data.join("private-forwarding.dpapi"),
+            ),
             pool_protection_retry: None,
             pool_device_errors: [None, None],
             subscriptions: crate::subscriptions::Manager::open(
@@ -742,7 +746,7 @@ impl Kernel {
     pub fn snapshot(&self) -> Value {
         json!({"appProtection":self.protection.summary(),"serviceVersion":env!("CARGO_PKG_VERSION"),"apiVersion":1,"instanceId":self.events.instance_id,"ownerSid":self.owner,"uptimeSeconds":self.started.elapsed().as_secs(),"config":{"present":self.profile.is_some(),"revision":self.revision(),"sha256":self.profile.as_ref().map(|p|&p.hash),"recoveryError":self.profile_recovery},"startup":self.startup.snapshot(self.recovery.boot_waiting()),"lifecycle":self.lifecycle,"recovery":self.recovery.snapshot(),"core":{"userSid":self.core.as_ref().map(|c|&c.user_sid),"state":self.core_state,"failureSource":self.health_fault,"pid":self.core.as_ref().map(|c|c.pid),"generation":self.generation,"version":crate::native::XRAY_VERSION,"lastError":self.last_error},"winDivert":self.divert.status(),"capture":self.capture.status(),"tun":self.tun.status(),"fakeDns":self.fake_dns_status(),"network":self.network.snapshot(),"tunAdapters":self.tun.adapter_preferences().ok(),"systemProxy":self.proxy.status(),"systemCapture":self.proxy.extras.summary(),"userSettings":{"waitingForUser":self.proxy.user_deferred(),"lastError":self.user_settings_error.as_ref().filter(|_|self.proxy.user_deferred())},"traffic":self.statistics.snapshot(),"observation":self.observation.as_ref().filter(|(generation, time, _)| *generation == self.generation && self.core_state == CoreState::Running && time.elapsed() < Duration::from_secs(10)).map(|(_, _, value)| value),"resources":self.resource_status()})
     }
-    fn hello(&self) -> Value {
+    pub(crate) fn hello(&self) -> Value {
         json!({"serviceVersion":env!("CARGO_PKG_VERSION"),"apiVersion":1,"instanceId":self.events.instance_id,"capabilities":["service.sync","subscriptions.service","subscriptions.replace","pool.managed","service.startup","resources.management","resources.browse","xray.lifecycle","routing.commandReceipts","xray.routingLive","routing.diagnostics","config.refreshOutbounds","windows.tun","windows.tun.adapters","windows.tun.applications","windows.tun.fakedns","windows.tun.nat","windows.tun.sharing","windows.ics.graph","xray.observatory","xray.statistics","xray.routingLog","routing.activity","companion.routes","xray.statistics.pages","xray.statistics.sorting","xray.statistics.reset","outbounds.testing","outbounds.interfaces","xray.nativeImport","xray.protocols","config.validate","config.apply","config.applyAndStart","config.displayNames","events.replay","windivert.sniffDiagnostic","windivert.routing","windivert.ruleProcesses","windows.catalog","windows.loopback","system.capture","system.capture.diagnostics","system.capture.scope","windivert.maintenance"],"notImplemented":["firewallRules","coreAutoUpdate","fullGraphCompilation"],"protocols":{"inbound":wayrill_protocol::INBOUND_PROTOCOLS,"outbound":wayrill_protocol::OUTBOUND_PROTOCOLS,"adapterRuntime":true},"maxFrameBytes":wayrill_protocol::MAX_FRAME,"maxConfigBytes":wayrill_protocol::MAX_CONFIG,"maxOutbounds":wayrill_protocol::MAX_OUTBOUNDS,"maxRoutingRules":wayrill_protocol::MAX_ROUTING_RULES})
     }
     fn config_view(&self) -> Value {
@@ -776,8 +780,9 @@ impl Kernel {
             json!(self.resources.reload_generation() > self.core_resource_generation);
         result
     }
-    fn changed(&self, kind: &str) {
-        self.events.publish(kind, self.snapshot());
+    pub(crate) fn changed(&self, kind: &str) {
+        self.events
+            .publish_runtime(kind, self.snapshot(), || self.config_view());
     }
     fn progress(&mut self, stage: crate::lifecycle::Stage) {
         if let Some(progress) = &mut self.lifecycle {
@@ -973,6 +978,9 @@ impl Kernel {
                 "Wait for the resource update to finish.",
             ));
         }
+        if method.starts_with("privateForwarding.") {
+            return self.private_forwarding.handle(method, input);
+        }
         match method {
             "browserTimezone.list" => {
                 let _: Empty = params(input)?;
@@ -1159,8 +1167,6 @@ impl Kernel {
             }
             "service.status" => {
                 let _: Empty = params(input)?;
-                self.capture.refresh_availability(false);
-                self.tick();
                 Ok(self.snapshot())
             }
             "routing.activity" => {
@@ -2651,6 +2657,10 @@ impl Kernel {
     }
     pub fn tick(&mut self) {
         let now = Instant::now();
+        if self.private_forwarding.enabled() {
+            let egress = self.outbound_egress();
+            self.private_forwarding.tick(now, &self.exe, egress);
+        }
         self.reconcile_pool_device(now);
         if self.protection.reconcile(now) {
             self.changed("appProtection.changed");
@@ -2969,6 +2979,7 @@ impl Kernel {
         }
     }
     pub fn shutdown(&mut self, reason: crate::lifecycle::ServiceExit) -> Result<()> {
+        self.private_forwarding.shutdown();
         self.outbound_tests.shutdown();
         self.routing_diagnostics.shutdown();
         self.resources.shutdown();

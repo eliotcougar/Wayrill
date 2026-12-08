@@ -4,6 +4,7 @@
   "private": true,
   "type": "module",
   "exports": {
+    "./privateForwarding": "./src/privateForwarding.ts",
     "./outboundValidation": "./src/outboundValidation.ts",
     "./xrayConfigNames": "./src/xrayConfigNames.ts",
     "./omitCoreDefaults": "./src/omitCoreDefaults.ts",

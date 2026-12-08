@@ -13,6 +13,7 @@ import {
 } from './model';
 import { generatePoolConnections } from './poolConnections';
 import { localOnlyInbound, nginxRoutes, nginxCredentialRoute } from '../nginxRoutes';
+import { isPrivateForwardingAccount } from '@wayrill/core/privateForwarding';
 
 async function digest(value: unknown) {
   const bytes = await crypto.subtle.digest(
@@ -41,6 +42,7 @@ export async function observedPoolAccounts(session: SavedSession, config: Config
     const users: UserSet['users'] = [];
     const seen = new Set<string>();
     for (const [position, account] of accountsInInbound.entries()) {
+      if (protocol === 'vless' && isPrivateForwardingAccount(account)) continue;
       const identity = accountIdentity(protocol, account);
       if (accountProblem(protocol, account) || !identity || seen.has(identity)) continue;
       seen.add(identity);

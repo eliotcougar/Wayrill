@@ -28,6 +28,7 @@ import {
 } from '../systemCapture';
 import type { GraphState } from '../graph/types';
 import type { RuntimeCompilation } from '../graph/runtime';
+import { useLiveSnapshot } from '../useRuntime';
 
 type Tab = 'proxy' | 'environment' | 'winhttp' | 'windivert' | 'loopback' | 'protection';
 type Run = (method: string, params?: Record<string, unknown>) => Promise<void>;
@@ -499,7 +500,9 @@ export default function SystemCaptureSettings({
     />
   );
   const captureRunning = snapshot?.capture.state === 'running';
-  const available = snapshot?.capture.availability?.state === 'available';
+  const live = useLiveSnapshot(null, tab === 'windivert');
+  const availability = live?.capture?.availability ?? snapshot?.capture.availability;
+  const available = availability?.state === 'available';
   const captureNames = new Map(
     graph.nodes
       .filter((n) => n.data.kind === 'windivert-inbound')
@@ -621,9 +624,9 @@ export default function SystemCaptureSettings({
                     {snapshot.capture.inputs.map((tag) => captureNames.get(tag) ?? tag).join(', ')}
                   </p>
                 ) : null}
-                {snapshot?.capture.availability?.message && (
+                {availability?.message && (
                   <p className="notice notice--error" role="alert">
-                    {snapshot.capture.availability.message}
+                    {availability.message}
                   </p>
                 )}
               </div>
