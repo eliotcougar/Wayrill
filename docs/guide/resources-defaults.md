@@ -7,7 +7,7 @@ rules or outbounds at once.
 
 ## Choose the resource files used by your rules
 
-Open **Settings → Resource files…**. The GeoSite and GeoIP tables show each file,
+Open **Settings → General settings… → Resource files**. The GeoSite and GeoIP tables show each file,
 its source, size, update time, default selection and auto-update setting.
 
 Select one default file for each type. A plain `geosite:` expression uses the
@@ -20,7 +20,7 @@ for explicit references. The runtime aliases point ordinary rules to the
 selected file without requiring you to rename every rule.
 
 The installer includes Original (XTLS). Fresh and clean installations also offer
-Russian (RunetFreedom), Iranian (Chocolate4U) and Chinese (Loyalsoldier) sets as
+Russian (RunetFreedom), Iranian (FDeghy) and Chinese (Loyalsoldier) sets as
 optional downloads from their latest upstream releases. Setup verifies the
 matching upstream checksums; its build-time fixture hashes do not restrict these
 downloads. Upgrades keep installed files and skip this selection.
@@ -85,7 +85,7 @@ expression against the selected file rather than guessing a provider's names.
 
 ## Change a shared setting
 
-Open **Settings → Global defaults…**. Search by setting name, transport or scope,
+Open **Settings → General settings…**. Search by setting name, transport or scope,
 or browse categories such as TLS & User-Agent, Multiplexing and Fragmentation.
 Common feature switches are visible; detailed tuning is in Advanced sections.
 
@@ -109,7 +109,7 @@ Wayrill's presets. For scope, buffering and native-import details, see
 
 ### UDP buffers
 
-In Global defaults → Connections, **UDP receive buffer (KiB)** and **UDP send
+In **General settings → Connections & DNS strategy**, **UDP receive buffer (KiB)** and **UDP send
 buffer (KiB)** set the outbound socket sizes independently. Compatible outbound
 editors expose the same fields under Socket, with the usual override/reset
 controls. The factory preset is 256 KiB each; `0` leaves the Windows default.

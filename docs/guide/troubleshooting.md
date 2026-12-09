@@ -84,7 +84,7 @@ continues. Resume shows the latest retained entries from the bounded history.
 Xray messages are collected by the networking service and sharing components;
 look here rather than searching for a separate `xray.log` beside the executable.
 The default core log level is warning. For a specific investigation, change
-**Settings → Global defaults… → Core, routing & policy → Core log level**, save
+**Settings → General settings… → Core, routing & policy → Core log level**, save
 and Apply. Restore a quieter level afterward if detailed logs are no longer
 needed.
 

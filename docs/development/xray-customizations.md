@@ -196,13 +196,13 @@ handler and `app/dispatcher/default.go`.
 The initializer registers `internet.RegisterListenerController` once at process
 setup. For UDP sockets it reads `WAYRILL_UDP_LISTENER_RECEIVE_BYTES` and
 `WAYRILL_UDP_LISTENER_SEND_BYTES`, validates them and applies Windows receive/send
-buffer options. It contains no hardcoded buffer-size default. Global Defaults
+buffer options. It contains no hardcoded buffer-size default. General settings
 and the compiled graph supply the app values; absent/zero retains OS defaults.
 Explicit socket options remain applied after the initializer. TCP is unchanged.
 
 Stored in `service/core-init/udp_windows.go`, copied into upstream `main`.
 This is added executable code using a supported hook, not a SOCKS source patch.
-See [UDP buffers](xray-customizations.md) and [Global Defaults](../reference/defaults-catalog.md).
+See [UDP buffers](xray-customizations.md) and [General settings](../reference/defaults-catalog.md).
 
 ### X02 — Native DNS waiter ownership and timeouts
 

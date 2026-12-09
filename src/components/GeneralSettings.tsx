@@ -2,6 +2,10 @@ import useEditorSave from './useEditorSave';
 import AdvancedSettings from './AdvancedSettings';
 import { basicGlobalSettings } from '../graph/settingsLayout';
 import TrafficUnitSettings from './TrafficUnitSettings';
+import OutboundTestSettings from './OutboundTestSettings';
+import UpdateDownloadOption from './UpdateDownloadOption';
+import type { OutboundTests } from '../useOutboundTests';
+import type { UpdateDownloadPreference } from '../useUpdateDownloadPreference';
 import ResourceFields from './ResourceFields';
 import { factoryResources, poolResourceKinds } from '../graph/resources';
 import DiagnosticList, {
@@ -35,7 +39,7 @@ import {
   embeddedCoreDefaults,
 } from '../graph/coreDefaults';
 import PolicyFields from './PolicyFields';
-import { jsonRecord, parseJson } from '../graph/xrayJson';
+import { jsonEqual, jsonRecord, parseJson } from '../graph/xrayJson';
 import {
   formatPoolSetting,
   isPoolResourceKey,
@@ -47,20 +51,45 @@ import {
 import { graphMetricsTag, updateImportedCoreDefaults } from '../graph/nativeCore';
 import { DEFAULT_METRICS_TAG, occupiedTags, tagOverrideProblem } from '../graph/nodeTags';
 
-export default function GlobalDefaultsEditor({
+const preferenceSections = [
+  {
+    id: 'outbound-tests',
+    title: 'Outbound tests',
+    keywords:
+      'latency test url delay test udp test destination stun dns country exit ip speed test url bandwidth',
+  },
+  {
+    id: 'updates',
+    title: 'Updates',
+    keywords: 'download updates directly installer wayrill connection',
+  },
+  { id: 'display', title: 'Traffic display', keywords: 'rate amount units' },
+] as const;
+const settingsSections = [...preferenceSections, ...defaultSections];
+
+export default function GeneralSettings({
   graph,
+  testSettings,
+  updateDownload,
   onApply,
   onClose,
   initialSection,
 }: {
   initialSection?: string;
   graph: GraphState;
+  testSettings: OutboundTests['settings'];
+  updateDownload: UpdateDownloadPreference;
   onApply: (defaults: GlobalDefaults) => void;
   onClose: () => void;
 }) {
-  const { save, saveError } = useEditorSave(onClose);
+  const [testDraft, setTestDraft] = useState(testSettings.value);
+  const testSettingsChanged = !jsonEqual(testDraft, testSettings.value);
+  const { save, saveError } = useEditorSave(() => {
+    if (!testSettingsChanged) onClose();
+  });
   const requested = useRequestedDiagnostic();
   const dialog = useRef<HTMLDialogElement>(null);
+  const content = useRef<HTMLDivElement>(null);
   const [draft, setDraft] = useState<GlobalDefaults>(() =>
     structuredClone(graph.defaults ?? factoryDefaults()),
   );
@@ -69,6 +98,23 @@ export default function GlobalDefaultsEditor({
       (requested?.fieldKey === 'resources' ? 'resources' : (initialSection ?? 'inputs')),
   );
   const [search, setSearch] = useState('');
+  const query = search.trim().toLowerCase();
+  const visible = useMemo(
+    () =>
+      globalFields.filter((f) =>
+        query
+          ? (f.label + ' ' + f.scope + ' ' + f.help + ' ' + f.key).toLowerCase().includes(query)
+          : f.section === section,
+      ),
+    [query, section],
+  );
+  const showResources = query
+    ? 'resource files sources geoip geosite auto-update'.includes(query)
+    : section === 'resources';
+  const visiblePreferences = preferenceSections.filter((item) =>
+    query ? `${item.title.toLowerCase()} ${item.keywords}`.includes(query) : item.id === section,
+  );
+  const showGraphControls = !!visible.length || showResources;
   const { invalid: invalidPolicy, report: policyValidity } = useFieldValidity();
   const [policyRevision, setPolicyRevision] = useState(0);
   const resetPolicyDraft = (key?: string) => {
@@ -122,43 +168,38 @@ export default function GlobalDefaultsEditor({
     JSON.stringify(graph.defaults?.resources ?? factoryResources())
       ? 1
       : 0);
-  const overridden = graph.nodes.reduce((n, node) => n + (node.data.overrides?.length ?? 0), 0);
-  const affected = graph.nodes.filter((node) =>
-    globalFields.some(
-      (f) =>
-        draft.settings[f.key] !== graph.defaults?.settings[f.key] &&
+  const { overridden, affected } = useMemo(() => {
+    if (!showGraphControls) return { overridden: 0, affected: 0 };
+    const changedKeys = new Set(
+      globalFields
+        .filter((f) => draft.settings[f.key] !== graph.defaults?.settings[f.key])
+        .map((f) => f.key),
+    );
+    return {
+      overridden: graph.nodes.reduce((n, node) => n + (node.data.overrides?.length ?? 0), 0),
+      affected: graph.nodes.filter((node) =>
         bindingsFor(node.data.kind).some(
-          (b) => b.key === f.key && !node.data.overrides?.includes(b.nodeKey),
+          (b) => changedKeys.has(b.key) && !node.data.overrides?.includes(b.nodeKey),
         ),
-    ),
-  ).length;
-  const large = largeGraph(graph);
+      ).length,
+    };
+  }, [graph, draft.settings, showGraphControls]);
+  const large = showGraphControls && largeGraph(graph);
   const previewGraph = useMemo(() => {
-    if (errors.length) return graph;
+    if (!showGraphControls || errors.length) return graph;
     try {
       return updateImportedCoreDefaults(graph, draft);
     } catch {
       return applyDefaults(graph, draft);
     }
-  }, [graph, draft, errors.length]);
+  }, [graph, draft, errors.length, showGraphControls]);
   const analysis = useGraphAnalysis(previewGraph, large && !errors.length, 'nodes');
   const inheritedErrors = useMemo(() => {
-    if (errors.length) return [];
+    if (!showGraphControls || errors.length) return [];
     const issues = large ? analysis.issues : diagnoseGraph(previewGraph);
     return issues.filter((i) => i.severity === 'error' && i.nodeId);
-  }, [previewGraph, errors.length, large, analysis.issues]);
+  }, [previewGraph, errors.length, large, analysis.issues, showGraphControls]);
   const checkFailure = large && analysis.issues.find((i) => i.severity === 'error' && !i.nodeId);
-  const visible = useMemo(
-    () =>
-      globalFields.filter((f) =>
-        search.trim()
-          ? (f.label + ' ' + f.scope + ' ' + f.help + ' ' + f.key)
-              .toLowerCase()
-              .includes(search.trim().toLowerCase())
-          : f.section === section,
-      ),
-    [search, section],
-  );
   const [visited, setVisited] = useState<string[]>([]);
   const visibleKeys = useMemo(() => visible.map((f) => f.key), [visible]);
   useEffect(() => {
@@ -322,11 +363,15 @@ export default function GlobalDefaultsEditor({
       <div className="rule-editor-titlebar">
         <div>
           <h2 id="defaults-title">
-            <Settings2 size={18} /> Global defaults
+            <Settings2 size={18} /> General settings
           </h2>
-          <p>Defaults for this graph · unset fields use Xray {embeddedCoreDefaults.version}.</p>
+          <p>
+            {showGraphControls
+              ? `Unset graph defaults use Xray ${embeddedCoreDefaults.version}.`
+              : 'App preferences apply to all graphs.'}
+          </p>
         </div>
-        <button className="icon-button" aria-label="Close global defaults" onClick={onClose}>
+        <button className="icon-button" aria-label="Close general settings" onClick={onClose}>
           <X size={18} />
         </button>
       </div>
@@ -335,50 +380,42 @@ export default function GlobalDefaultsEditor({
           <Search size={15} aria-hidden="true" />
           <input
             autoComplete="off"
-            aria-label="Search global defaults"
+            aria-label="Search general settings"
             placeholder="Search settings, transport or scope…"
             value={search}
             onChange={(e) => setSearch(e.target.value)}
           />
         </label>
-        <span>{globalFields.length} settings</span>
       </div>
       <div className="defaults-columns">
-        <nav className="defaults-navigation" aria-label="Default categories">
-          {[...defaultSections, { id: 'display', title: 'Traffic display', description: '' }].map(
-            (s) => (
+        <nav className="defaults-navigation" aria-label="Settings categories">
+          {settingsSections.map((s) => {
+            const count = globalFields.filter((f) => f.section === s.id).length;
+            return (
               <button
                 key={s.id}
-                aria-pressed={!search && section === s.id}
+                aria-pressed={!query && section === s.id}
                 onClick={() => {
                   setSection(s.id);
                   setSearch('');
+                  if (content.current) content.current.scrollTop = 0;
                 }}
               >
                 <span>{s.title}</span>
-                {!['resources', 'display'].includes(s.id) && (
-                  <small>{globalFields.filter((f) => f.section === s.id).length}</small>
-                )}
+                {count > 0 && <small>{count}</small>}
+                {s.id === 'outbound-tests' && testSettingsChanged && <small>Unsaved</small>}
               </button>
-            ),
-          )}
+            );
+          })}
         </nav>
-        <div className="defaults-content">
-          {!search && section !== 'resources' && (
+        <div className="defaults-content" ref={content}>
+          {!query && showGraphControls && section !== 'resources' && (
             <div className="defaults-category-heading">
-              <h3>
-                {section === 'display'
-                  ? 'Traffic display'
-                  : defaultSections.find((s) => s.id === section)?.title}
-              </h3>
-              {section !== 'display' && (
-                <p>{defaultSections.find((s) => s.id === section)?.description}</p>
-              )}
+              <h3>{defaultSections.find((s) => s.id === section)?.title}</h3>
+              <p>{defaultSections.find((s) => s.id === section)?.description}</p>
             </div>
           )}
-          {(search
-            ? 'resources geoip geosite files sources updates'.includes(search.trim().toLowerCase())
-            : section === 'resources') && (
+          {showResources && (
             <>
               {poolSettingKeys.filter(isPoolResourceKey).map((key) => (
                 <div key={key}>{poolPreference(key)}</div>
@@ -405,14 +442,26 @@ export default function GlobalDefaultsEditor({
               />
             </>
           )}
-          {(search
-            ? 'traffic display rate amount units'.includes(search.trim().toLowerCase())
-            : section === 'display') && (
-            <>
-              <TrafficUnitSettings />
-              <p className="field-help">App preference · applies immediately to all graphs.</p>
-            </>
-          )}
+          {preferenceSections.map((item) => (
+            <section key={item.id} hidden={!visiblePreferences.includes(item)}>
+              <div className="defaults-category-heading">
+                <h3>{item.title}</h3>
+                {item.id !== 'outbound-tests' && <p>Changes apply immediately.</p>}
+              </div>
+              {item.id === 'outbound-tests' ? (
+                <OutboundTestSettings
+                  draft={testDraft}
+                  changed={testSettingsChanged}
+                  onChange={setTestDraft}
+                  onSave={testSettings.save}
+                />
+              ) : item.id === 'updates' ? (
+                <UpdateDownloadOption preference={updateDownload} />
+              ) : (
+                <TrafficUnitSettings />
+              )}
+            </section>
+          ))}
           {defaultSections.map((category) => {
             const retained = globalFields.filter(
                 (f) =>
@@ -429,7 +478,7 @@ export default function GlobalDefaultsEditor({
             const active = retained.some((f) => visibleKeys.includes(f.key));
             return (
               <section key={category.id} hidden={!active} className="defaults-settings-group">
-                {!!search && <h3>{category.title}</h3>}
+                {!!query && <h3>{category.title}</h3>}
                 {!!basic.length && renderFields(basic)}
                 {!!advanced.length && (
                   <AdvancedSettings
@@ -438,7 +487,7 @@ export default function GlobalDefaultsEditor({
                         (f) => visibleKeys.includes(f.key) && Object.hasOwn(draft.settings, f.key),
                       )
                       .map((f) => f.label)}
-                    reveal={!!search.trim() && advanced.some((f) => visibleKeys.includes(f.key))}
+                    reveal={!!query && advanced.some((f) => visibleKeys.includes(f.key))}
                   >
                     {renderFields(advanced)}
                   </AdvancedSettings>
@@ -446,12 +495,14 @@ export default function GlobalDefaultsEditor({
               </section>
             );
           })}
-          {!visible.length && !['resources', 'display'].includes(section) && (
-            <p className="empty-state">No matching defaults.</p>
+          {!showGraphControls && !visiblePreferences.length && (
+            <p className="empty-state">No matching settings.</p>
           )}
-          {large && analysis.pending && <p role="status">Checking affected nodes…</p>}
-          {checkFailure && <p role="alert">{checkFailure.message}</p>}
-          {!!inheritedErrors.length && (
+          {showGraphControls && large && analysis.pending && (
+            <p role="status">Checking affected nodes…</p>
+          )}
+          {showGraphControls && checkFailure && <p role="alert">{checkFailure.message}</p>}
+          {showGraphControls && !!inheritedErrors.length && (
             <div className="notice notice--warning defaults-impact-warning" role="status">
               <strong>
                 {inheritedErrors.length} node configuration issue(s) after these defaults
@@ -467,50 +518,58 @@ export default function GlobalDefaultsEditor({
           )}
         </div>
       </div>
-      {!!errors.length && (
+      {showGraphControls && !!errors.length && (
         <div className="rule-editor-diagnostics" role="alert">
           <DiagnosticList issues={errors} onIssue={reviewLocal} local />
         </div>
       )}
-      {saveError && (
+      {showGraphControls && saveError && (
         <p className="notice notice--error" role="alert">
           {saveError}
         </p>
       )}
-      <div className="rule-editor-footer">
-        <span>
-          {changed ? changed + ' changed · ' + affected + ' node(s) affected' : 'No changes'}
-          {overridden > 0 && ` · ${overridden} independent settings retained`}
-        </span>
-        <button
-          className="secondary-button"
-          onClick={() => {
-            setDraft(resetCoreDefault(draft));
-            resetPolicyDraft();
-          }}
-        >
-          Use all Xray defaults
-        </button>
-        <button
-          className="secondary-button"
-          onClick={() => {
-            setDraft(factoryDefaults());
-            resetPolicyDraft();
-          }}
-        >
-          Factory defaults
-        </button>
-        <button className="secondary-button" onClick={onClose}>
-          Cancel
-        </button>
-        <button
-          className="primary-button"
-          disabled={!!errors.length || Object.values(invalidPolicy).some(Boolean) || !changed}
-          onClick={() => save(() => onApply(draft))}
-        >
-          Save defaults
-        </button>
-      </div>
+      {showGraphControls ? (
+        <div className="rule-editor-footer">
+          <span>
+            {changed ? changed + ' changed · ' + affected + ' node(s) affected' : 'No changes'}
+            {overridden > 0 && ` · ${overridden} independent settings retained`}
+          </span>
+          <button
+            className="secondary-button"
+            onClick={() => {
+              setDraft(resetCoreDefault(draft));
+              resetPolicyDraft();
+            }}
+          >
+            Use all Xray defaults
+          </button>
+          <button
+            className="secondary-button"
+            onClick={() => {
+              setDraft(factoryDefaults());
+              resetPolicyDraft();
+            }}
+          >
+            Factory defaults
+          </button>
+          <button className="secondary-button" onClick={onClose}>
+            Cancel
+          </button>
+          <button
+            className="primary-button"
+            disabled={!!errors.length || Object.values(invalidPolicy).some(Boolean) || !changed}
+            onClick={() => save(() => onApply(draft))}
+          >
+            Save defaults
+          </button>
+        </div>
+      ) : (
+        <div className="rule-editor-footer">
+          <button className="secondary-button" onClick={onClose}>
+            Close
+          </button>
+        </div>
+      )}
     </dialog>
   );
 }

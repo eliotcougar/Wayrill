@@ -41,7 +41,7 @@ keys, transport and TLS/REALITY server settings must agree with the peer. Do not
 fill an empty field just because a hint displays a default; an omitted field and
 an explicit value can have different meanings.
 
-Common tuning can inherit [Global defaults](defaults-catalog.md). Credentials,
+Common tuning can inherit [graph defaults](defaults-catalog.md). Credentials,
 peer identities and adapter choices remain node-specific. Named controls and
 Native JSON retain supported imported values and extended settings. If you edit
 both representations, review the resulting values and Validate before applying.
@@ -71,7 +71,7 @@ uses Xray's userspace implementation on Windows.
 Compatible socket inbound editors have **Advanced → Socket buffers** under name
 detection; Proxy exposes its applicable listener controls in Properties. These
 per-listener receive/send fields use **bytes**. The graph-wide UDP listener
-controls in Global defaults use **KiB**.
+controls in General settings use **KiB**.
 
 The editor offers controls for the actual listener transport. SOCKS/Mixed UDP
 associations use the shared UDP listener defaults because upstream Xray does not

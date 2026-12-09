@@ -30,7 +30,7 @@ come from the chosen endpoint being blocked or unavailable.
 
 ## Choose test destinations
 
-Open **Settings → Outbound tests…**:
+Configure tests under **Settings → General settings… → Outbound tests**.
 
 - **Latency test URL** should return a small successful response and keep the
   connection open for the measured request. **Delay unavailable** means the first

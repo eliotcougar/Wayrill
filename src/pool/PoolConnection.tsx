@@ -968,9 +968,9 @@ export default function PoolConnection({
           </div>
           {!justConnected && status.connection.personalSettings && (
             <p className="field-help">
-              You can change local capture, Global defaults, DNS and probe settings, and add
-              personal Before or After traffic rules while continuing to receive Pool updates. Use
-              Edit configuration choices to change your graph, filters or outbounds.
+              You can change local capture, graph defaults, DNS and probe settings, and add personal
+              Before or After traffic rules while continuing to receive Pool updates. Use Edit
+              configuration choices to change your graph, filters or outbounds.
             </p>
           )}
           <details className="editor-advanced">

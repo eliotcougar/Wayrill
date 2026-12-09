@@ -125,7 +125,7 @@ export const xrayDefinitions: NodeDefinition[] = [
     fields: [
       {
         ...jsonField,
-        help: 'Root sections excluding inbounds, outbounds, DNS and observatories. routing may contain options but not rules or balancers. Global defaults edits are applied to the mapped core fields.',
+        help: 'Root sections excluding inbounds, outbounds, DNS and observatories. routing may contain options but not rules or balancers. Graph defaults edits are applied to the mapped core fields.',
       },
     ],
   },

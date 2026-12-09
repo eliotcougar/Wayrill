@@ -12,7 +12,7 @@ from the node's current name and identity, or uses the singleton default for
 native DNS and metrics. Graph edges stay attached and exact references in the
 graph follow the edit. Prefix selectors keep their spelling and can match a
 different set after a tag changes. Core metrics also exposes its tag in the
-advanced Core, routing & policy settings in Global Defaults.
+advanced Core, routing & policy settings in General settings.
 
 Tagless native imports still round-trip unchanged. Editor previews derive stable
 identities from node IDs; an explicit edit saves those identities into the draft.

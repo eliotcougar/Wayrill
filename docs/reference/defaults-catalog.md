@@ -1,6 +1,6 @@
 # Defaults and inheritance
 
-Use **Settings → Global defaults…** to set values shared by compatible nodes.
+Use **Settings → General settings…** to set values shared by compatible nodes.
 This reference explains which value wins and where to find common controls in
 the first beta. For resource management, see
 [Resource files and defaults](../guide/resources-defaults.md).
@@ -30,7 +30,7 @@ as a generic way to clear a value.
 
 | Category | Typical controls and purpose |
 | --- | --- |
-| **Resource files** | Select default GeoSite/GeoIP files and manage sources/updates. Also accessible from Settings → Resource files…. |
+| **Resource files** | Select default GeoSite and GeoIP files and manage their sources and updates. |
 | **Traffic sources & name detection** | SOCKS UDP, HTTP/TLS/QUIC name detection, routing-only inspection, exclusions, policy level and shared UDP listener buffers. |
 | **TLS & User-Agent** | Client fingerprint, TLS versions/ALPN and transport User-Agent headers where applicable. Server identities and keys stay on each node. |
 | **Multiplexing** | Mux and XUDP settings for compatible protocols. Transport-specific multiplexing may have separate controls. |
@@ -45,17 +45,20 @@ Use the search field to locate a setting by name, transport or scope. Controls
 apply only to compatible protocols and active transports. An inactive transport's
 saved settings can remain available without affecting the current transport.
 
-DNS servers, request policies and resolver preferences belong to the
-[DNS nodes](../guide/dns.md), rather than a separate DNS setup wizard in Global
-defaults. Routing-domain strategy controls lookups made while evaluating IP
-rules; it is separate from an outbound's destination/server DNS strategy.
+Configure DNS servers, request policies and resolver preferences in the DNS
+nodes. Routing-domain strategy controls lookups made while evaluating IP rules.
+Each outbound has its own strategy for resolving destinations and servers.
+[DNS routing](../guide/dns.md)
 
 ## Save or reset defaults
 
-The window edits a draft. **Cancel** discards it; **Save defaults** accepts the
-change into the graph. Check/Validate, then Start/Apply to change the running
+Graph defaults are edited in a draft. **Cancel** discards it, and **Save defaults**
+accepts the change into the graph. Check/Validate, then Start/Apply to change the running
 configuration. Changing a global value updates inheriting fields and retains
 explicit node overrides. Undo/Redo includes values and inheritance state.
+
+In **Outbound tests**, use **Save test settings** to keep your changes across
+graphs. **Updates** and **Traffic display** apply immediately.
 
 **Use Xray default** removes one app value. **Use all Xray defaults** clears the
 shared app values. **Factory defaults** restores Wayrill's presets; it does not

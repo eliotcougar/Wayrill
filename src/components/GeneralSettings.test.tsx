@@ -2,9 +2,20 @@
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
-import GlobalDefaultsEditor from './GlobalDefaultsEditor';
+import GeneralSettings from './GeneralSettings';
 import { createPolicyExample } from '../graph/policyExample';
 import { importXrayConfig } from '../graph/xrayImport';
+import {
+  defaultTestSettings,
+  testSettingsKey,
+  useOutboundTestSettings,
+} from '../outboundTestSettings';
+import { UPDATE_DIRECT_KEY, useUpdateDownloadPreference } from '../useUpdateDownloadPreference';
+
+const preferences = {
+  testSettings: { value: defaultTestSettings, save: vi.fn() },
+  updateDownload: { direct: false, error: '', change: vi.fn() },
+};
 
 let root: Root, host: HTMLDivElement;
 beforeEach(() => {
@@ -52,8 +63,22 @@ it('checks a large subscription in the background and ignores superseded results
       }),
     );
     await act(() =>
-      root.render(<GlobalDefaultsEditor graph={graph} onApply={vi.fn()} onClose={vi.fn()} />),
+      root.render(
+        <GeneralSettings
+          {...preferences}
+          graph={graph}
+          onApply={vi.fn()}
+          onClose={vi.fn()}
+          initialSection="updates"
+        />,
+      ),
     );
+    await act(() => vi.advanceTimersByTime(100));
+    expect(messages).toHaveLength(0);
+    const inputs = [...host.querySelectorAll<HTMLButtonElement>('nav button')].find((button) =>
+      button.textContent?.startsWith('Traffic sources'),
+    )!;
+    await act(() => inputs.click());
     expect(host.textContent).toContain('Checking affected nodes');
     await act(() => vi.advanceTimersByTime(100));
     expect(messages).toHaveLength(1);
@@ -102,11 +127,11 @@ it('replaces an invalid named policy draft when complete policy JSON is edited',
   graph.defaults!.settings.policy = '{"levels":{"0":{"handshake":60},"1":{"handshake":40}}}';
   await act(() =>
     root.render(
-      <GlobalDefaultsEditor
+      <GeneralSettings
+        {...preferences}
         graph={graph}
         onApply={apply}
         onClose={vi.fn()}
-
         initialSection="core"
       />,
     ),
@@ -132,4 +157,60 @@ it('replaces an invalid named policy draft when complete policy JSON is edited',
   expect(save().disabled).toBe(false);
   await act(() => save().click());
   expect(JSON.parse(apply.mock.calls[0][0].settings.policy)).toEqual(JSON.parse(replacement));
+});
+
+it('keeps test edits when switching categories and saves app preferences independently of the graph', async () => {
+  const graph = createPolicyExample();
+  const apply = vi.fn();
+  const close = vi.fn();
+  function Settings() {
+    const testSettings = useOutboundTestSettings();
+    const updateDownload = useUpdateDownloadPreference();
+    return (
+      <GeneralSettings
+        graph={graph}
+        testSettings={testSettings}
+        updateDownload={updateDownload}
+        onApply={apply}
+        onClose={close}
+      />
+    );
+  }
+  const click = (text: string) =>
+    act(() => {
+      const button = [...host.querySelectorAll('button')].find(
+        (item) => item.textContent?.startsWith(text) && !item.closest('[hidden]'),
+      )!;
+      button.click();
+    });
+  localStorage.removeItem(testSettingsKey);
+  localStorage.removeItem(UPDATE_DIRECT_KEY);
+  try {
+    await act(() => root.render(<Settings />));
+    await click('Outbound tests');
+    const testUrl = host.querySelector<HTMLInputElement>('#outbound-test-url')!;
+    const custom = 'https://example.com/generate_204';
+    await act(() => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(
+        testUrl,
+        custom,
+      );
+      testUrl.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    await click('Updates');
+    await act(() =>
+      host.querySelector<HTMLInputElement>('section:not([hidden]) .check-control input')!.click(),
+    );
+    expect(localStorage.getItem(UPDATE_DIRECT_KEY)).toBe('true');
+    expect(localStorage.getItem(testSettingsKey)).toBeNull();
+    await click('Outbound tests');
+    expect(testUrl.value).toBe(custom);
+    await click('Save test settings');
+    expect(JSON.parse(localStorage.getItem(testSettingsKey)!).testUrl).toBe(custom);
+    expect(apply).not.toHaveBeenCalled();
+    expect(close).not.toHaveBeenCalled();
+  } finally {
+    localStorage.removeItem(testSettingsKey);
+    localStorage.removeItem(UPDATE_DIRECT_KEY);
+  }
 });

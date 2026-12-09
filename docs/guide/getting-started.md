@@ -38,19 +38,21 @@ upgrading from an older version that cannot check for unsaved work, confirm
 that work is saved in interactive setup, or close the tools before unattended
 setup.
 
-For unattended setup, pass `--silent` to the installer from the intended
-Windows user's desktop. Setup still requires elevation. It starts the service
-and restores Wayrill to the tray, taskbar, or visible window if it was open
-when setup began. Desktop apps that were closed stay closed.
+To run setup automatically, pass `--unattended` from the intended Windows
+user's desktop. Setup shows a progress page and closes it on success. Pass
+`--silent` for quiet installation. Both modes require elevation, start the
+service, and restore the previous desktop window state. Desktop apps that
+were closed stay closed.
 
 To upgrade from the app, open **Help → Check for updates…**. **Install update**
 downloads the Windows installer, verifies its SHA-256 checksum against GitHub's
-release metadata, and starts silent setup. Windows can still ask for administrator
+release metadata, and shows setup progress in a separate window. Setup closes
+that window when the update completes. Windows can still ask for administrator
 approval. **View on GitHub** opens the release notes and downloads.
 
 By default, Wayrill downloads the installer through its running connection.
 To use the Windows internet connection, turn on **Download updates directly**.
-The same checkbox is available under **Settings → Updates…**.
+The same checkbox is available under **Settings → General settings… → Updates**.
 
 ## Import a profile or subscription
 

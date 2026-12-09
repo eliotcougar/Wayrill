@@ -40,7 +40,6 @@ import type { Diagnostic } from './graph/types';
 import useOutboundTests, { OutboundTestsContext } from './useOutboundTests';
 import { compatibleObservedGroups } from './observatorySummary';
 import { GraphProbeStatus, LiveTrafficRates } from './components/LiveGraphStatus';
-import OutboundTestSettings from './components/OutboundTestSettings';
 import OutboundTestResults from './components/OutboundTestResults';
 import useExecutionGraph from './useExecutionGraph';
 import useWorkspaceViewport from './useWorkspaceViewport';
@@ -103,7 +102,7 @@ import DnsEditor from './components/DnsEditor';
 import NativeDnsEditor from './components/NativeDnsEditor';
 import CoreOptionsEditor from './components/CoreOptionsEditor';
 import { isNativeConfigEditor, isNativeXrayKind } from './graph/xrayNodes';
-import GlobalDefaultsEditor from './components/GlobalDefaultsEditor';
+import GeneralSettings from './components/GeneralSettings';
 import RuntimePanel from './components/RuntimePanel';
 import GraphRuntimeToolbar from './components/GraphRuntimeToolbar';
 import GraphCheckDialog from './components/GraphCheckDialog';
@@ -155,7 +154,6 @@ import useGraphEditor from './useGraphEditor';
 import useTheme from './useTheme';
 import AppearanceSettings from './components/AppearanceSettings';
 import UpdateDialog from './components/UpdateDialog';
-import UpdateDownloadOption from './components/UpdateDownloadOption';
 import { useUpdateDownloadPreference } from './useUpdateDownloadPreference';
 import PoolExport from './pool/PoolExport';
 import { openPool, sendPoolExport } from './pool/handoff';
@@ -183,7 +181,7 @@ import type { StashLink } from './graph/types';
 
 const nodeTypes = { rule: RuleNode };
 const edgeTypes = { schematic: SchematicEdge };
-type DialogKind = 'help' | 'updates' | 'updateSettings' | 'about' | 'validation' | null;
+type DialogKind = 'help' | 'updates' | 'about' | 'validation' | null;
 
 type LayerWorkspace = {
   graph: GraphState;
@@ -287,7 +285,6 @@ function GraphEditor({ layer, simulation }: AppProps) {
       outboundInterfaces.adapters.map((a) => [a.name, a.active]),
     ]),
   );
-  const [testSettingsOpen, setTestSettingsOpen] = useState(false);
   const [poolTest, setPoolTest] = useState<{ graph: GraphState; stash: Stash }>();
   const subscriptionMaintenance = useSubscriptionMaintenance(
     stash,
@@ -1223,6 +1220,23 @@ function GraphEditor({ layer, simulation }: AppProps) {
       label: 'Settings',
       items: [
         {
+          label: 'General settings…',
+          disabled: graphBlocked,
+          action: () => {
+            setSpaceHeld(false);
+            setDefaultsOpen(true);
+          },
+        },
+        {
+          label: 'System traffic capture…',
+          disabled: graphBlocked,
+          action: () => {
+            setSpaceHeld(false);
+            setWindowsCaptureOpen(true);
+          },
+        },
+        { label: '', separator: true },
+        {
           label: 'Appearance…',
           action: () => {
             setSpaceHeld(false);
@@ -1241,38 +1255,6 @@ function GraphEditor({ layer, simulation }: AppProps) {
           action: () => {
             setSpaceHeld(false);
             setTunAdaptersOpen(true);
-          },
-        },
-        {
-          label: 'Outbound tests…',
-          action: () => {
-            setSpaceHeld(false);
-            setTestSettingsOpen(true);
-          },
-        },
-        { label: 'Updates…', action: () => setDialog('updateSettings') },
-        { label: '', separator: true },
-        {
-          label: 'System traffic capture…',
-          action: () => {
-            setSpaceHeld(false);
-            setWindowsCaptureOpen(true);
-          },
-        },
-        { label: '', separator: true },
-        {
-          label: 'Global defaults…',
-          action: () => {
-            setSpaceHeld(false);
-            setDefaultsOpen(true);
-          },
-        },
-        {
-          label: 'Resource files…',
-          action: () => {
-            setSpaceHeld(false);
-            setDefaultsSection('resources');
-            setDefaultsOpen(true);
           },
         },
       ],
@@ -1348,18 +1330,7 @@ function GraphEditor({ layer, simulation }: AppProps) {
             item.label === 'Close Wayrill' ? item : { ...item, disabled: true },
           ),
         }
-      : menu.label === 'Settings' && graphBlocked
-        ? {
-            ...menu,
-            items: menu.items.map((item) =>
-              ['Global defaults…', 'Resource files…', 'System traffic capture…'].includes(
-                item.label,
-              )
-                ? { ...item, disabled: true }
-                : item,
-            ),
-          }
-        : menu,
+      : menu,
   );
 
   if (editor.loading)
@@ -1408,12 +1379,6 @@ function GraphEditor({ layer, simulation }: AppProps) {
                             : menus
                         }
                       />
-                      {testSettingsOpen && (
-                        <OutboundTestSettings
-                          settings={outboundTests.settings}
-                          onClose={() => setTestSettingsOpen(false)}
-                        />
-                      )}
                       {outboundTests.open && <OutboundTestResults tests={outboundTests} />}
                       {poolTest && (
                         <PoolConnectionTests {...poolTest} onClose={() => setPoolTest(undefined)} />
@@ -2419,9 +2384,11 @@ function GraphEditor({ layer, simulation }: AppProps) {
                       )}
                       {defaultsOpen && (
                         <TagGraphContext.Provider value={{ graph: editor.graph }}>
-                          <GlobalDefaultsEditor
+                          <GeneralSettings
                             initialSection={defaultsSection}
                             graph={editor.graph}
+                            testSettings={outboundTests.settings}
+                            updateDownload={updateDownload}
                             onApply={(defaults) => {
                               requireGraphSave(editor.updateDefaults(defaults));
                             }}
@@ -2529,11 +2496,6 @@ function GraphEditor({ layer, simulation }: AppProps) {
                       )}
                       {dialog === 'updates' && (
                         <UpdateDialog onClose={() => setDialog(null)} preference={updateDownload} />
-                      )}
-                      {dialog === 'updateSettings' && (
-                        <Dialog title="Updates" onClose={() => setDialog(null)}>
-                          <UpdateDownloadOption preference={updateDownload} />
-                        </Dialog>
                       )}
                       {(dialog === 'help' || dialog === 'about') && (
                         <Dialog

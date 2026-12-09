@@ -106,7 +106,7 @@ const listenerFields: SettingDefinition[] = [
     help: 'Selects a level in the global Xray policy configuration.',
   }),
   json('advanced', 'streamSettings', 'Listener stream settings (JSON)', {
-    help: 'SOCKS UDP uses the listener buffers in Global defaults. These stream settings configure its TCP listener.',
+    help: 'SOCKS UDP uses the listener buffers in General settings. These stream settings configure its TCP listener.',
   }),
 ];
 

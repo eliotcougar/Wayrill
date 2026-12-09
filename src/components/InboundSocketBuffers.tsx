@@ -107,7 +107,7 @@ export default function InboundSocketBuffers({
         buffers.
       </p>
       {socksUDP && (
-        <p className="runtime-scope">SOCKS UDP uses the listener buffers in Global defaults.</p>
+        <p className="runtime-scope">SOCKS UDP uses the listener buffers in General settings.</p>
       )}
     </AdvancedSettings>
   );

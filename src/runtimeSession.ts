@@ -479,7 +479,9 @@ export class RuntimeSession {
             if (!current()) return routingCommandSuperseded;
             if (prepared.ready && !prepared.busy) break;
             if (!prepared.busy || Date.now() > deadline)
-              throw new Error('Resource files are not ready. Review Settings → Resource files.');
+              throw new Error(
+                'Resource files are not ready. Review Settings → General settings → Resource files.',
+              );
             this.update({ notice: 'Preparing resource files…' });
             await new Promise((resolve) => setTimeout(resolve, 1000));
           }
