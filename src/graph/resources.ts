@@ -1,3 +1,4 @@
+import { currentResourceUrl, iranianResourceProvider } from '@wayrill/core/resourceSources';
 import { policyProfileId } from './profileIdentity';
 import { editSourceConditions } from './ruleSourceEdits';
 import { editSourcedDnsRule } from './dnsRuleSourceEdits';
@@ -53,11 +54,7 @@ export const resourceProviders = [
     geosite:
       'https://github.com/runetfreedom/russia-v2ray-rules-dat/releases/latest/download/geosite.dat',
   },
-  {
-    name: 'Chocolate4U · Iranian rules',
-    geoip: 'https://github.com/Chocolate4U/Iran-v2ray-rules/releases/latest/download/geoip.dat',
-    geosite: 'https://github.com/Chocolate4U/Iran-v2ray-rules/releases/latest/download/geosite.dat',
-  },
+  iranianResourceProvider,
   {
     name: 'Loyalsoldier',
     geoip: 'https://github.com/Loyalsoldier/v2ray-rules-dat/releases/latest/download/geoip.dat',
@@ -189,7 +186,7 @@ export function parseResources(value: unknown): ResourceSet {
     ids.add(e.id);
     names.add(e.name.toLowerCase());
   }
-  return structuredClone(s);
+  return { ...s, files: s.files.map((file) => ({ ...file, url: currentResourceUrl(file.url) })) };
 }
 /** Normalize the previous menu once; exports and subsequent saves use rows only. */
 function upgradeResources(value: object): ResourceSet {

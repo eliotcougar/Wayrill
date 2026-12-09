@@ -1,6 +1,7 @@
 import { createContext } from 'react';
 import {
   factoryResources,
+  packagedResources,
   resourceFilename,
   resourceSourceName,
   type ResourceKind,
@@ -130,15 +131,13 @@ export function geoSources(set: ResourceSet, kind: ResourceKind): GeoSource[] {
       prefix: `ext:${extra.name}:`,
     });
   }
-  for (const [prefix, label] of [
-    ['', 'XTLS'],
-    ['ru-', 'RunetFreedom'],
-    ['ir-', 'Chocolate4U'],
-    ['cn-', 'Loyalsoldier'],
-  ]) {
-    const file = `${prefix}${kind}.dat`;
-    if (!result.some((s) => s.file === file))
-      result.push({ file, label: `${file} · ${label}`, prefix: `ext:${file}:` });
+  for (const file of packagedResources) {
+    if (file.kind === kind && !result.some((s) => s.file === file.name))
+      result.push({
+        file: file.name,
+        label: `${file.name} · ${resourceSourceName(file)}`,
+        prefix: `ext:${file.name}:`,
+      });
   }
   return result;
 }

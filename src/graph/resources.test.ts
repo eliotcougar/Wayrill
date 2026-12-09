@@ -32,6 +32,30 @@ const officeFile = {
   throughWayrill: false,
 };
 describe('shared resource files', () => {
+  it('moves the saved Iranian feed while keeping custom URLs, filenames and schedules', () => {
+    const defaults = factoryResources();
+    const set = factoryResources();
+    const previous = 'https://github.com/Chocolate4U/Iran-v2ray-rules/releases';
+    const iranian = set.files.filter((file) => file.name.startsWith('ir-'));
+    for (const file of iranian) {
+      file.url = `${previous}/latest/download/${file.kind}.dat`;
+      Object.assign(file, { enabled: true, autoUpdate: true, intervalHours: 13 });
+    }
+    for (const file of set.files) {
+      if (!iranian.includes(file)) file.enabled = false;
+    }
+    const pinnedUrl = `${previous}/download/20261201/geosite.dat`;
+    set.files.push({ ...officeFile, url: pinnedUrl });
+
+    const restored = parseResources(set);
+    expect(restored.files.filter((file) => file.name.startsWith('ir-'))).toEqual(
+      iranian.map((file) => ({
+        ...file,
+        url: defaults.files.find((candidate) => candidate.id === file.id)!.url,
+      })),
+    );
+    expect(restored.files.at(-1)?.url).toBe(pinnedUrl);
+  });
   it('keeps a renamed direct reference as a local override when URL rules refresh', () => {
     const graph = createTrafficExample();
     graph.defaults = {

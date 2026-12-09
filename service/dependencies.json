@@ -52,12 +52,12 @@
       {
         "path": "ir-geoip.dat",
         "license": "GPL-3.0-only",
-        "sourceRepository": "https://github.com/Chocolate4U/Iran-v2ray-rules"
+        "sourceRepository": "https://github.com/FDeghy/Iran-v2ray-rules"
       },
       {
         "path": "ir-geosite.dat",
         "license": "GPL-3.0-only",
-        "sourceRepository": "https://github.com/Chocolate4U/Iran-v2ray-rules"
+        "sourceRepository": "https://github.com/FDeghy/Iran-v2ray-rules"
       },
       {
         "path": "cn-geoip.dat",

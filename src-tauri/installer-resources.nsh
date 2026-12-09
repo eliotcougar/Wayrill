@@ -66,9 +66,9 @@ Function WayrillResourcePage
   ${NSD_CreateLabel} 0 12u 100% 18u "Original (XTLS) - included, works offline"
   Pop $R0
   !insertmacro WayrillResourceCheckbox "Russian (RunetFreedom, full files)" 40 2 $WayrillRussianCheck
-  !insertmacro WayrillResourceCheckbox "Iranian (Chocolate4U)" 68 4 $WayrillIranianCheck
+  !insertmacro WayrillResourceCheckbox "Iranian (FDeghy)" 68 4 $WayrillIranianCheck
   !insertmacro WayrillResourceCheckbox "Chinese (Loyalsoldier)" 96 8 $WayrillChineseCheck
-  ${NSD_CreateLabel} 0 122u 100% 24u "Optional files download from the Internet. Add files later in Settings > Resource files."
+  ${NSD_CreateLabel} 0 122u 100% 24u "Optional files download from the Internet. Add files later in General settings > Resource files."
   Pop $R0
   nsDialogs::Show
 FunctionEnd

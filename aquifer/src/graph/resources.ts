@@ -1,3 +1,4 @@
+import { currentResourceUrl, iranianResourceProvider } from '@wayrill/core/resourceSources';
 import { jsonArray, parseJson } from './xrayJson';
 import { readRuleTable, tableSettings, routingListEntries } from './rules';
 import type { GlobalDefaults, GraphState, RuleNodeData } from './types';
@@ -46,11 +47,7 @@ export const resourceProviders = [
     geosite:
       'https://github.com/runetfreedom/russia-v2ray-rules-dat/releases/latest/download/geosite.dat',
   },
-  {
-    name: 'Chocolate4U · Iranian rules',
-    geoip: 'https://github.com/Chocolate4U/Iran-v2ray-rules/releases/latest/download/geoip.dat',
-    geosite: 'https://github.com/Chocolate4U/Iran-v2ray-rules/releases/latest/download/geosite.dat',
-  },
+  iranianResourceProvider,
 ];
 export const factoryResources = (): ResourceSet => ({
   mode: 'packaged',
@@ -145,7 +142,12 @@ export function parseResources(value: unknown): ResourceSet {
     ids.add(e.id);
     names.add(e.name.toLowerCase());
   }
-  return structuredClone(s);
+  return {
+    ...s,
+    geoipUrl: currentResourceUrl(s.geoipUrl),
+    geositeUrl: currentResourceUrl(s.geositeUrl),
+    extras: s.extras.map((extra) => ({ ...extra, url: currentResourceUrl(extra.url) })),
+  };
 }
 export function readResources(defaults?: GlobalDefaults): ResourceSet {
   return parseResources(defaults?.resources ?? factoryResources());

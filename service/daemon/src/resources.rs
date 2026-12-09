@@ -60,6 +60,7 @@ pub struct FilePlan {
     pub id: String,
     pub file: String,
     pub kind: String,
+    #[serde(deserialize_with = "current_resource_url")]
     pub url: String,
     pub auto_update: bool,
     pub interval_hours: u32,
@@ -67,6 +68,21 @@ pub struct FilePlan {
     #[serde(default)]
     pub through_wayrill: bool,
 }
+
+fn current_resource_url<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<String, D::Error> {
+    let url = String::deserialize(deserializer)?;
+    let asset = url
+        .strip_prefix("https://github.com/Chocolate4U/Iran-v2ray-rules/releases/latest/download/");
+    Ok(match asset {
+        Some(asset @ ("geoip.dat" | "geosite.dat")) => {
+            format!("https://github.com/FDeghy/Iran-v2ray-rules/releases/latest/download/{asset}")
+        }
+        _ => url,
+    })
+}
+
 pub(crate) fn download_files(
     files: &[FilePlan],
     stop: &AtomicBool,
@@ -425,6 +441,11 @@ struct Metadata {
     sha256: String,
     last_error: Option<String>,
     source_url: String,
+}
+impl Metadata {
+    fn matches_schedule(&self, plan: &FilePlan) -> bool {
+        self.last_attempt_url.is_empty() || self.last_attempt_url == plan.url
+    }
 }
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -999,6 +1020,10 @@ impl Manager {
                         plan.is_some_and(|p| p.auto_update) && retry.files.contains(file)
                     })
                     .map(|retry| retry.message.as_str());
+                let source_error = m
+                    .last_error
+                    .as_deref()
+                    .filter(|_| plan.is_none_or(|p| m.matches_schedule(p)));
                 json!({
                     "id": plan.map(|p| &p.id),
                     "file": file,
@@ -1006,7 +1031,7 @@ impl Manager {
                     "updatedAtMs": m.updated_at_ms,
                     "bytes": metadata.as_ref().map(fs::Metadata::len),
                     "sha256": m.sha256,
-                    "lastError": launch_error.or(m.last_error.as_deref()),
+                    "lastError": launch_error.or(source_error),
                 })
             })
             .collect::<Vec<_>>();
@@ -1260,16 +1285,18 @@ impl Manager {
         if s.busy || self.upload_active() {
             return;
         }
+        let current_time = now();
         let due = s
             .stored
             .files
             .iter()
             .filter(|p| {
                 p.auto_update
-                    && now().saturating_sub(
+                    && current_time.saturating_sub(
                         s.stored
                             .metadata
                             .get(&p.file)
+                            .filter(|m| m.matches_schedule(p))
                             .map_or(0, |m| m.last_attempt_ms),
                     ) >= u64::from(p.interval_hours) * 3600000
             })
@@ -1920,6 +1947,61 @@ mod transactional_tests {
             fetch_on_use: false,
             through_wayrill: false,
         }
+    }
+    #[test]
+    fn saved_iranian_schedule_follows_the_new_feed_without_the_desktop() {
+        let lab = Lab::new();
+        let previous =
+            "https://github.com/Chocolate4U/Iran-v2ray-rules/releases/latest/download/geoip.dat";
+        let current =
+            "https://github.com/FDeghy/Iran-v2ray-rules/releases/latest/download/geoip.dat";
+        let plan = FilePlan {
+            id: "packaged-ir-geoip".into(),
+            file: "ir-geoip.dat".into(),
+            url: previous.into(),
+            auto_update: true,
+            through_wayrill: true,
+            ..plan()
+        };
+        storage::write(
+            &lab.root.join("state/resources.json"),
+            &Stored {
+                files: vec![plan.clone()],
+                metadata: BTreeMap::from([(
+                    plan.file.clone(),
+                    Metadata {
+                        last_attempt_ms: now(),
+                        last_attempt_url: previous.into(),
+                        last_error: Some("Old source unavailable.".into()),
+                        ..Default::default()
+                    },
+                )]),
+                ..Stored::default()
+            },
+        )
+        .unwrap();
+        let mut manager = lab.manager();
+        let status = manager.snapshot();
+        let row = status["files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["file"] == plan.file)
+            .unwrap();
+        assert!(row["lastError"].is_null());
+
+        // No running proxy means the new attempt fails before downloading.
+        manager.tick();
+        manager.worker.take().unwrap().join().unwrap();
+        assert_eq!(
+            manager.state.lock().unwrap().stored.metadata[&plan.file].last_attempt_url,
+            current
+        );
+        manager.tick();
+        assert!(
+            manager.worker.is_none(),
+            "respect the new source's interval"
+        );
     }
     #[test]
     fn pool_provisions_only_referenced_missing_files_without_requesting_a_reload() {
