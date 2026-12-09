@@ -375,8 +375,8 @@ pub(super) fn reset_forwarding(index: u32) -> Result<()> {
             continue;
         }
         checked(code, "Read owned TUN forwarding")?;
-        if row.ForwardingEnabled {
-            row.ForwardingEnabled = false;
+        if row.ForwardingEnabled != 0 {
+            row.ForwardingEnabled = 0;
             // Get can return a nonzero IPv4 SitePrefixLength, but Set requires
             // zero even for a read-modify-write of another field (netioapi).
             if family == AF_INET {

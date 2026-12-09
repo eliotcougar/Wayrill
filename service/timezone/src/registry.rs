@@ -198,7 +198,7 @@ fn value(
                 "bias" => zone.Bias,
                 "standardbias" => zone.StandardBias,
                 "daylightbias" => zone.DaylightBias,
-                "dynamicdaylighttimedisabled" => zone.DynamicDaylightTimeDisabled as i32,
+                "dynamicdaylighttimedisabled" => i32::from(zone.DynamicDaylightTimeDisabled != 0),
                 "activetimebias" => {
                     zone.Bias
                         + if classify(zone) == TIME_ZONE_ID_DAYLIGHT {

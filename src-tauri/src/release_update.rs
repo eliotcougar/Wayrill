@@ -439,7 +439,7 @@ fn route_source(luid: NET_LUID_LH, index: u32, family: u16) -> Option<(IpAddr, u
         ..Default::default()
     };
     // Strong-host sends keep sockets bound to this address on its owning interface.
-    if unsafe { GetIpInterfaceEntry(&mut row) } != 0 || row.WeakHostSend {
+    if unsafe { GetIpInterfaceEntry(&mut row) } != 0 || row.WeakHostSend != 0 {
         return None;
     }
     let mut destination = SOCKADDR_INET::default();

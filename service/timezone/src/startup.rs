@@ -48,6 +48,22 @@ static mut PROVIDER: Provider = Provider {
 };
 static mut VERIFIER: bool = false;
 
+// Policy version 3 stores the Windows layout emitted by the bridge. Check it
+// at compile time for both the 32-bit and 64-bit startup hooks.
+const _: () = {
+    type Zone = DYNAMIC_TIME_ZONE_INFORMATION;
+    assert!(mem::size_of::<Zone>() == 432);
+    assert!(mem::offset_of!(Zone, Bias) == 0);
+    assert!(mem::offset_of!(Zone, StandardName) == 4);
+    assert!(mem::offset_of!(Zone, StandardDate) == 68);
+    assert!(mem::offset_of!(Zone, StandardBias) == 84);
+    assert!(mem::offset_of!(Zone, DaylightName) == 88);
+    assert!(mem::offset_of!(Zone, DaylightDate) == 152);
+    assert!(mem::offset_of!(Zone, DaylightBias) == 168);
+    assert!(mem::offset_of!(Zone, TimeZoneKeyName) == 172);
+    assert!(mem::offset_of!(Zone, DynamicDaylightTimeDisabled) == 428);
+};
+
 fn read_zone() -> Option<(DYNAMIC_TIME_ZONE_INFORMATION, u64, String)> {
     // Resolve IANA names in the controller's adapter, outside the loader lock.
     // Startup reads only fixed-size native registry data; it loads no DLLs.
@@ -99,26 +115,25 @@ fn read_zone() -> Option<(DYNAMIC_TIME_ZONE_INFORMATION, u64, String)> {
             return None;
         }
         if version == "3" {
-            let mut data = [0u8; mem::size_of::<DYNAMIC_TIME_ZONE_INFORMATION>()];
-            let mut size = data.len() as u32;
+            // All fields of the generated structure are integers or arrays of
+            // integers. RegGetValueW can fill the aligned value directly.
+            let mut value = DYNAMIC_TIME_ZONE_INFORMATION::default();
+            let expected_size = mem::size_of_val(&value) as u32;
+            let mut size = expected_size;
             if RegGetValueW(
                 HKEY_CURRENT_USER,
                 path.as_ptr(),
                 wide("Zone").as_ptr(),
                 RRF_RT_REG_BINARY,
                 ptr::null_mut(),
-                data.as_mut_ptr().cast(),
+                (&raw mut value).cast(),
                 &mut size,
             ) != ERROR_SUCCESS
-                || size as usize != data.len()
-                || data[mem::offset_of!(DYNAMIC_TIME_ZONE_INFORMATION, DynamicDaylightTimeDisabled)]
-                    > 1
+                || size != expected_size
+                || value.DynamicDaylightTimeDisabled > 1
             {
                 return None;
             }
-            // All other fields are integer arrays. Validate the native boolean
-            // before creating a Rust value from user-writable registry bytes.
-            let value = ptr::read_unaligned(data.as_ptr().cast::<DYNAMIC_TIME_ZONE_INFORMATION>());
             let end = value.TimeZoneKeyName.iter().position(|v| *v == 0)?;
             if String::from_utf16(&value.TimeZoneKeyName[..end])
                 .ok()?

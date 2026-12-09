@@ -65,15 +65,15 @@ fn interface(id: &str) -> Result<MIB_IPINTERFACE_ROW> {
 }
 fn flags(row: &MIB_IPINTERFACE_ROW) -> Flags {
     Flags {
-        forwarding: row.ForwardingEnabled,
-        advertising: row.AdvertisingEnabled,
+        forwarding: row.ForwardingEnabled != 0,
+        advertising: row.AdvertisingEnabled != 0,
     }
 }
 fn set_flags(id: &str, value: Flags) -> Result<()> {
     let mut row = interface(id)?;
     if flags(&row) != value {
-        row.ForwardingEnabled = value.forwarding;
-        row.AdvertisingEnabled = value.advertising;
+        row.ForwardingEnabled = u8::from(value.forwarding);
+        row.AdvertisingEnabled = u8::from(value.advertising);
         let code = unsafe { SetIpInterfaceEntry(&mut row) };
         if code != 0 {
             return Err(failure(format!(
@@ -134,7 +134,7 @@ fn owned(row: &MIB_UNICASTIPADDRESS_ROW) -> bool {
         && row.SuffixOrigin == IpSuffixOriginManual
         && row.ValidLifetime == u32::MAX
         && row.PreferredLifetime == u32::MAX
-        && row.SkipAsSource
+        && row.SkipAsSource != 0
 }
 pub(super) fn preflight(id: &str) -> Result<()> {
     let row = interface(id)?;
@@ -216,7 +216,7 @@ impl Lease {
         row.SuffixOrigin = IpSuffixOriginManual;
         row.ValidLifetime = u32::MAX;
         row.PreferredLifetime = u32::MAX;
-        row.SkipAsSource = true;
+        row.SkipAsSource = 1;
         let code = unsafe { CreateUnicastIpAddressEntry(&row) };
         if code != 0 {
             let reason = if code == ERROR_OBJECT_ALREADY_EXISTS {

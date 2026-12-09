@@ -114,8 +114,8 @@ impl Guard {
             check_capture_mode(
                 &self.name,
                 family,
-                row.ForwardingEnabled,
-                row.WeakHostSend,
+                row.ForwardingEnabled != 0,
+                row.WeakHostSend != 0,
                 allow_forwarding,
             )?;
         }

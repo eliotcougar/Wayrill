@@ -63,7 +63,7 @@ fn row(id: &str) -> Result<Option<MIB_IPINTERFACE_ROW>> {
     Ok(Some(row))
 }
 pub(super) fn read(id: &str) -> Result<Option<bool>> {
-    Ok(row(id)?.map(|r| r.ForwardingEnabled))
+    Ok(row(id)?.map(|r| r.ForwardingEnabled != 0))
 }
 pub(super) fn required(id: &str) -> Result<bool> {
     read(id)?.ok_or_else(|| {
@@ -80,10 +80,10 @@ pub(super) fn set(id: &str, forwarding: bool) -> Result<()> {
             "The recorded ICS uplink IPv6 interface is unavailable.",
         )
     })?;
-    if row.ForwardingEnabled != forwarding {
+    if (row.ForwardingEnabled != 0) != forwarding {
         // Read-modify-write the current row; preserve MTU, metrics, discovery,
         // weak-host flags and all other configurable fields. No persistent store.
-        row.ForwardingEnabled = forwarding;
+        row.ForwardingEnabled = u8::from(forwarding);
         let code = unsafe { SetIpInterfaceEntry(&mut row) };
         if code != 0 {
             return Err(ApiError::io(

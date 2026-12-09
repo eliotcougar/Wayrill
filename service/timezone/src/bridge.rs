@@ -505,7 +505,7 @@ fn encoded_zone(
     bytes.extend(zone::systemtime_bytes(value.DaylightDate));
     bytes.extend(value.DaylightBias.to_le_bytes());
     bytes.extend(value.TimeZoneKeyName.into_iter().flat_map(u16::to_le_bytes));
-    bytes.push(u8::from(value.DynamicDaylightTimeDisabled));
+    bytes.push(u8::from(value.DynamicDaylightTimeDisabled != 0));
     bytes.resize(432, 0);
     bytes
 }

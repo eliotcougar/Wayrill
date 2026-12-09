@@ -281,7 +281,7 @@ fn rename_handle(file: &File, destination: &Path) -> io::Result<()> {
 }
 
 fn withdraw(file: File) -> io::Result<()> {
-    let disposition = FILE_DISPOSITION_INFO { DeleteFile: true };
+    let disposition = FILE_DISPOSITION_INFO { DeleteFile: 1 };
     // SAFETY: the live handle has DELETE access and the disposition is fixed size.
     let result = unsafe {
         SetFileInformationByHandle(

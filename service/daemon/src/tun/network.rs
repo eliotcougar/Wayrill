@@ -530,7 +530,7 @@ impl Notifications {
                 AF_UNSPEC,
                 Some(interface_changed),
                 (&*context as *const NotificationContext).cast(),
-                false,
+                0,
                 &mut handle,
             )
         };

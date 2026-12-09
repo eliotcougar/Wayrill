@@ -2329,7 +2329,7 @@ impl Manager {
                         "Read owned IPv6 TUN forwarding failed ({code})."
                     )));
                 }
-                row.ForwardingEnabled = true;
+                row.ForwardingEnabled = 1;
                 let code = unsafe { SetIpInterfaceEntry(&mut row) };
                 if code != 0 {
                     return Err(invalid(format!(

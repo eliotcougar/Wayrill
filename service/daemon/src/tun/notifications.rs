@@ -43,14 +43,14 @@ impl Changes {
                     AF_UNSPEC,
                     Some(interface_changed),
                     std::ptr::null(),
-                    false,
+                    0,
                     &mut changes.handles[0],
                 ),
                 NotifyUnicastIpAddressChange(
                     AF_UNSPEC,
                     Some(address_changed),
                     std::ptr::null(),
-                    false,
+                    0,
                     &mut changes.handles[1],
                 ),
             ]
