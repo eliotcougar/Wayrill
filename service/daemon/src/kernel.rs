@@ -1589,25 +1589,35 @@ impl Kernel {
         };
         let id = raw["transactionId"].as_str().unwrap_or("").to_owned();
         self.begin_progress(crate::lifecycle::Operation::Start);
+        let mut retired_while_stopped = false;
         let mut result = (|| {
             // Keep the handoff until every scope is restored. Its version/CAS
             // checks remain authoritative across failed starts and service exits.
-            if let Some(error) = &self.profile_recovery {
-                return Err(error.clone());
-            }
             let intent = crate::upgrade::validate(
                 raw.clone(),
                 &self.owner,
                 self.revision(),
                 &self.profile_path,
             )?;
-            self.tun.finish_retirement()?;
-            self.proxy.check_owned()?;
             let run = intent.routing(self.startup.enabled(), self.recovery.established());
             let canceled_boot = run.is_none() && intent.boot_pending;
             if canceled_boot && self.recovery.boot_pending() {
                 self.recovery.stop()?;
             }
+            if let Some(error) = &self.profile_recovery {
+                if error.code == "CAPTURE_RETIRED" {
+                    if let Some(run) = run {
+                        if !self.recovery.wants_running() {
+                            self.recovery.request(run)?;
+                        }
+                    } else {
+                        retired_while_stopped = !self.recovery.retain_assignments();
+                    }
+                }
+                return Err(error.clone());
+            }
+            self.tun.finish_retirement()?;
+            self.proxy.check_owned()?;
             let mut requests = intent.settings;
             if canceled_boot {
                 requests.retain(|request| request.mode != "proxy");
@@ -1649,7 +1659,14 @@ impl Kernel {
         })();
         let mut retired_capture = false;
         if let Err(error) = &mut result {
-            if let Err(recovery) = self.retire_core(Retirement::Fault(Fault::Core)) {
+            // A retired profile still needs replacement, but an upgrade of
+            // already stopped routing must not start blocking protected apps.
+            let retirement = if retired_while_stopped {
+                Retirement::Stop(SharingExit::Suspend)
+            } else {
+                Retirement::Fault(Fault::Core)
+            };
+            if let Err(recovery) = self.retire_core(retirement) {
                 error
                     .message
                     .push_str(&format!(" Recovery remains pending: {}", recovery.message));
