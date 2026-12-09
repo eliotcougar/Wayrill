@@ -192,6 +192,9 @@ VIAddVersionKey "ProductVersion" "${VERSION}"
 Var ReinstallPageCheck
 Page custom PageReinstall
 Function PageReinstall
+  ; Unattended setup always installs in place. EarlyChecks validates its version.
+  ${IfThen} $WayrillUnattended = 1 ${|} Abort ${|}
+
   ; Uninstall previous WiX installation if exists.
   ;
   ; A WiX installer stores the installation info in registry
@@ -365,7 +368,23 @@ Var AppStartMenuFolder
 
 ; 7. Installation page
 !include "${WAYRILL_HOOK_DIR}\installer-resources.nsh"
+!define MUI_PAGE_CUSTOMFUNCTION_SHOW WayrillShowInstallProgress
 !insertmacro MUI_PAGE_INSTFILES
+
+Function WayrillShowInstallProgress
+  ${If} $WayrillUnattended = 1
+    SetDetailsView hide
+    ; Keep per-file paths in Show details. The heading names the current phase.
+    FindWindow $0 "#32770" "" $HWNDPARENT
+    GetDlgItem $0 $0 1006 ; IDC_INTROTEXT
+    ShowWindow $0 ${SW_HIDE}
+    GetDlgItem $0 $HWNDPARENT 3 ; IDC_BACK
+    ShowWindow $0 ${SW_HIDE}
+    GetDlgItem $0 $HWNDPARENT 1 ; IDOK (Next)
+    ShowWindow $0 ${SW_HIDE}
+    !insertmacro MUI_HEADER_TEXT "Preparing Wayrill setup" "Checking the existing installation and saving its state."
+  ${EndIf}
+FunctionEnd
 
 ; 8. Finish page
 ;
@@ -441,10 +460,11 @@ FunctionEnd
 {{/each}}
 
 Function .onInit
-  Call WayrillEnableSilentMode
+  Call WayrillReadInstallMode
 
   ${GetOptions} $CMDLINE "/P" $PassiveMode
-  ${IfNot} ${Errors}
+  ${If} $WayrillUnattended = 1
+  ${OrIfNot} ${Errors}
     StrCpy $PassiveMode 1
   ${EndIf}
 
@@ -459,7 +479,9 @@ Function .onInit
   ${EndIf}
 
   !if "${DISPLAYLANGUAGESELECTOR}" == "true"
-    !insertmacro MUI_LANGDLL_DISPLAY
+    ${If} $WayrillUnattended <> 1
+      !insertmacro MUI_LANGDLL_DISPLAY
+    ${EndIf}
   !endif
 
   !insertmacro SetContext
@@ -497,6 +519,18 @@ FunctionEnd
 Section EarlyChecks
   ; Abort silent installer if downgrades is disabled
   !if "${ALLOWDOWNGRADES}" == "false"
+  ${If} $WayrillUnattended = 1
+    ReadRegStr $0 SHCTX "${UNINSTKEY}" "DisplayVersion"
+    ${If} $0 != ""
+      nsis_tauri_utils::SemverCompare "${VERSION}" $0
+      Pop $0
+      ${If} $0 = -1
+        MessageBox MB_OK|MB_ICONSTOP "$(newerVersionInstalled)"
+        SetErrorLevel 1
+        Abort
+      ${EndIf}
+    ${EndIf}
+  ${EndIf}
   ${If} ${Silent}
     ; If downgrading
     ${If} $R0 = -1
@@ -511,7 +545,7 @@ Section EarlyChecks
   ${EndIf}
   !endif
 
-  ${If} $WayrillSilentRestore = 1
+  ${If} $WayrillRestoreDesktop = 1
     Call WayrillStageInstallerScripts
     Call WayrillRememberDesktopWindow
   ${EndIf}
@@ -714,6 +748,10 @@ Section Install
   ; The Wayrill preinstall hook saves and closes the owner window gracefully.
   ; Never fall through to Tauri's force-termination macro.
 
+  ${If} $WayrillUnattended = 1
+    !insertmacro MUI_HEADER_TEXT "Installing Wayrill ${VERSION}" "Replacing application files. Setup will close when installation is complete."
+  ${EndIf}
+
   ; Copy main executable
   StrCpy $WayrillWritingPackage 1
   File "${MAINBINARYSRCPATH}"
@@ -832,12 +870,19 @@ Function WayrillRestoreTools
   !insertmacro WayrillRestoreTool "Pool" "Pool\wayrill-pool.exe"
 FunctionEnd
 
+Function WayrillReopenDesktop
+  ${If} $WayrillRestoreDesktop = 1
+  ${AndIf} $WayrillDesktopWindow != ""
+  ${AndIf} $WayrillDesktopWindow != "closed"
+  ${AndIf} ${FileExists} "$INSTDIR\${MAINBINARYNAME}.exe"
+    nsis_tauri_utils::RunAsUser "$INSTDIR\${MAINBINARYNAME}.exe" "--restore-window=$WayrillDesktopWindow"
+  ${EndIf}
+FunctionEnd
+
 Function .onInstSuccess
   Call WayrillRestoreTools
-  ${If} $WayrillSilentRestore = 1
-    ${If} $WayrillDesktopWindow != "closed"
-      nsis_tauri_utils::RunAsUser "$INSTDIR\${MAINBINARYNAME}.exe" "--restore-window=$WayrillDesktopWindow"
-    ${EndIf}
+  ${If} $WayrillRestoreDesktop = 1
+    Call WayrillReopenDesktop
     Return
   ${EndIf}
 
@@ -856,6 +901,7 @@ FunctionEnd
 Function .onInstFailed
   ${If} $WayrillWritingPackage != 1
     Call WayrillRestoreTools
+    Call WayrillReopenDesktop
   ${EndIf}
 FunctionEnd
 

@@ -48,15 +48,16 @@ FunctionEnd
 !include TextFunc.nsh
 !define WAYRILL_HOOK_DIR "${__FILEDIR__}"
 Var WayrillInstallerPid
-Var WayrillSilentRestore
+Var WayrillRestoreDesktop
+Var WayrillUnattended
 Var WayrillDesktopWindow
 Var WayrillReopenAquifer
 Var WayrillReopenPool
 Var WayrillWritingPackage
 Var WayrillToolPid
 
-Function WayrillEnableSilentMode
-  ; Read Windows argv so paths or arguments containing --silent aren't switches.
+Function WayrillReadInstallMode
+  ; Match whole argv entries so paths containing a switch stay paths.
   System::Call 'kernel32::GetCommandLineW() p.r5'
   System::Call 'shell32::CommandLineToArgvW(p r5, *i .r0) p.r1'
   ${If} $1 P<> 0
@@ -68,13 +69,21 @@ Function WayrillEnableSilentMode
       System::Call '*$2(p .r3)'
       System::Call 'kernel32::lstrcmpW(p r3, w "--silent") i.r4'
       ${If} $4 = 0
-        StrCpy $WayrillSilentRestore 1
+        StrCpy $WayrillRestoreDesktop 1
         SetSilent silent
-        ${ExitDo}
+      ${Else}
+        System::Call 'kernel32::lstrcmpW(p r3, w "--unattended") i.r4'
+        ${If} $4 = 0
+          StrCpy $WayrillRestoreDesktop 1
+          StrCpy $WayrillUnattended 1
+        ${EndIf}
       ${EndIf}
     ${Loop}
     System::Call 'kernel32::LocalFree(p r1)'
   ${EndIf}
+  ; An explicit quiet switch takes precedence.
+  IfSilent 0 +2
+  StrCpy $WayrillUnattended 0
 FunctionEnd
 !macro WayrillReadInstallerLog Action LogPath
   Pop $0
@@ -188,6 +197,10 @@ Function WayrillRetire${Tool}
   ${VersionCompare} "$2" "${HandoffVersion}" $2
   ${If} $2 = 2
     IfSilent legacy_cancel
+    ${If} $WayrillUnattended = 1
+      MessageBox MB_ICONSTOP|MB_OK "Save your work and close Wayrill ${Tool}, then try the update again."
+      Goto legacy_cancel
+    ${EndIf}
     MessageBox MB_ICONEXCLAMATION|MB_OKCANCEL "Save any work and finish active operations in Wayrill ${Tool}. Select OK when setup can close it. Setup will reopen it after the upgrade." IDCANCEL legacy_cancel
     StrCpy $0 $WayrillToolPid
     StrCpy $5 "Wayrill ${Tool}"
@@ -240,7 +253,7 @@ FunctionEnd
   System::Call 'kernel32::GetCurrentProcessId() i.r4'
   StrCpy $WayrillInstallerPid $4
   StrCpy $5 ""
-  ${If} $WayrillSilentRestore = 1
+  ${If} $WayrillRestoreDesktop = 1
     StrCpy $5 "-SilentDesktop"
   ${EndIf}
   nsExec::Exec '"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$PLUGINSDIR\Installer-Service.ps1" -Action Prepare -LogPath "$PLUGINSDIR\Wayrill-Service.log" -InstallerPid $WayrillInstallerPid $5'

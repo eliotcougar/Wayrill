@@ -160,7 +160,7 @@ pub async fn install_update(
                 .hwnd()
                 .map_err(|_| "Could not find the Wayrill window.".into())
                 .and_then(|hwnd| {
-                    crate::elevated_process::launch(hwnd.0, &path, "--silent", SW_SHOWNORMAL)
+                    crate::elevated_process::launch(hwnd.0, &path, "--unattended", SW_SHOWNORMAL)
                 });
             drop(verified);
             let _ = started.send(result.map(|process| (process, path)));

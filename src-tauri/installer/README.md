@@ -14,9 +14,10 @@ Setup asks the installed Aquifer and Pool in the owner's session to close before
 
 The Aquifer and Pool Start-menu shortcuts follow the selected folder and `/NS` preference. The finish-page Run option and unattended `/R` option apply only to main Wayrill. Saved tool settings and accepted Aquifer server jobs are independent of the installer handoff.
 
-Pass `--silent` to install without setup pages and preserve the desktop's state.
-Setup records whether Wayrill is closed, in the tray, or has a normal,
-maximized, or taskbar-minimized window. After the service starts, it restores
-that presentation for the interactive owner. If the desktop apps were closed,
-setup starts only the service. Elevation requirements still apply, and legacy `/S`
-and `/R` retain their behavior when `--silent` is absent.
+The in-app updater uses `--unattended` to show a single progress page and close
+it automatically on success. Pass `--silent` for fully quiet setup. Both modes
+record whether Wayrill is closed, in the tray, or has a normal, maximized, or
+taskbar-minimized window. After the service starts, setup restores that
+presentation for the interactive owner. If the desktop apps were closed, setup
+starts only the service. Elevation requirements still apply. Legacy `/S` and
+`/R` remain available.
