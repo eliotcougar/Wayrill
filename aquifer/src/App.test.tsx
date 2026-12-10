@@ -9,6 +9,7 @@ import { createUserWorkspace, emptyLibrary } from './users/model';
 import { remoteView } from './remoteModel';
 import { emptyLayout, saveRemoteDocument } from './remoteDocument';
 import { exportJson, type UserStore } from './users/storage';
+import { loadServers, saveServers } from './serverList';
 import type {
   RemoteClient,
   ConfigSnapshot,
@@ -94,6 +95,13 @@ const inventory: SessionInventory = {
   windowsUser: 'PC\\Alice',
   warnings: [],
 };
+const savedServer = {
+  id: 'server-1',
+  name: 'FlauntVPN',
+  link: inventory.sessions[0],
+  configPath: '',
+};
+const otherProfile = { id: 'Other', name: 'Other', host: 'other.example', user: 'root', port: 22 };
 const snapshot: ConfigSnapshot = {
   path: '/etc/xray/config.json',
   text: JSON.stringify(demoConfig),
@@ -182,12 +190,21 @@ const button = (label: string) =>
   ].find(
     (b) =>
       b.getAttribute('aria-label') === label ||
-      (b.querySelector('.menu-item-text')?.textContent ?? b.textContent)?.trim() === label,
+      (b.querySelector('.menu-item-text')?.textContent ?? b.textContent)?.trim() === label ||
+      (label === 'Read server' && b.textContent?.trim() === 'Open graph'),
   )!;
 
 async function menuAction(menu: string, item: string) {
   await act(async () => button(menu).click());
   await act(async () => button(item).click());
+}
+
+async function selectServer(id = savedServer.id) {
+  const select = host.querySelector<HTMLSelectElement>('#managed-server')!;
+  await act(async () => {
+    select.value = id;
+    select.dispatchEvent(new Event('change', { bubbles: true }));
+  });
 }
 
 it('opens the xray.service config before an auxiliary daemon', async () => {
@@ -300,6 +317,7 @@ beforeEach(async () => {
     window.setTimeout(() => callback(performance.now()), 0);
   window.cancelAnimationFrame = (id) => window.clearTimeout(id);
   localStorage.clear();
+  saveServers([savedServer]);
   vi.mocked(exportJson).mockClear();
   credentialStore = {
     load: vi.fn().mockResolvedValue(emptyLibrary()),
@@ -483,29 +501,30 @@ it('reads server health without downloading a configuration', async () => {
 it('waits for disconnect before switching servers', async () => {
   vi.mocked(client.sessions).mockResolvedValue({
     ...inventory,
-    sessions: [
-      ...inventory.sessions,
-      { id: 'Other', name: 'Other', host: 'other.example', user: 'root', port: 22 },
-    ],
+    sessions: [...inventory.sessions, otherProfile],
   });
+  await act(async () => button('Import servers').click());
   await act(async () =>
-    host.querySelector<HTMLButtonElement>('[aria-label="Refresh saved sessions"]')!.click(),
+    host.querySelector<HTMLInputElement>('.server-catalog-options input')!.click(),
   );
+  await act(async () => button('Import selected').click());
+  await act(async () => button('New configuration').click());
   let finish: () => void = () => {};
   vi.mocked(client.disconnect).mockReturnValue(
     new Promise<void>((resolve) => {
       finish = resolve;
     }),
   );
-  const select = host.querySelector<HTMLSelectElement>('#saved-session')!;
+  const select = host.querySelector<HTMLSelectElement>('#managed-server')!;
+  const other = loadServers().find(({ link }) => link.id === 'Other')!;
   await act(async () => {
-    select.value = 'Other';
+    select.value = other.id;
     select.dispatchEvent(new Event('change', { bubbles: true }));
   });
   expect(button('Read server').disabled).toBe(true);
   expect(client.discover).not.toHaveBeenCalled();
   await act(async () => finish());
-  expect(select.value).toBe('Other');
+  expect(select.value).toBe(other.id);
   await act(async () => button('Read server').click());
   expect(client.discover).toHaveBeenCalledWith('Other', expect.any(AbortSignal));
 });
@@ -703,11 +722,8 @@ it('reports unsupported WinSCP before any remote request', async () => {
     executableVersion: '5.13.9.9343',
     compatibilityError: 'WinSCP 5.13.9 cannot stream configuration files.',
   });
-  await act(async () =>
-    host.querySelector<HTMLButtonElement>('[aria-label="Refresh saved sessions"]')!.click(),
-  );
+  await menuAction('Server', 'Refresh profiles');
   expect(button('Read server').disabled).toBe(true);
-  expect(button('Read file').disabled).toBe(true);
   expect(button('Server status').disabled).toBe(true);
   expect(host.querySelector('[role="alert"]')!.textContent).toContain('5.13.9');
   expect(client.discover).not.toHaveBeenCalled();
@@ -785,8 +801,8 @@ it('finds sessions from an explicitly chosen INI and uses its source-bound ident
   );
   expect(client.choose).toHaveBeenCalledWith('ini');
   expect(host.textContent).toContain(ini);
-  await act(async () => button('Read server').click());
-  expect(client.discover).toHaveBeenCalledWith('ini-flaunt', expect.any(AbortSignal));
+  expect(button('Relink profile')).toBeDefined();
+  expect(button('Open graph')).toBeUndefined();
 });
 it('shows actionable setup when automatic detection finds no executable or sites', async () => {
   vi.mocked(client.sessions).mockResolvedValue({
@@ -795,14 +811,15 @@ it('shows actionable setup when automatic detection finds no executable or sites
     sessions: [],
     warnings: ['WinSCP was not found. Use Locate WinSCP.'],
   });
-  await act(async () =>
-    host.querySelector<HTMLButtonElement>('[aria-label="Refresh saved sessions"]')!.click(),
-  );
+  await menuAction('Server', 'Refresh profiles');
   expect(button('Read server').disabled).toBe(true);
+  await act(async () => button('WinSCP setup').click());
   expect(host.querySelector('[aria-label="Locate WinSCP"]')).not.toBeNull();
   expect(host.textContent).toContain('PC\\Alice');
 });
 it('reads the visible default path directly without discovery', async () => {
+  await act(async () => button('New configuration').click());
+  await selectServer();
   await act(async () => button('Read file').click());
   expect(client.discover).not.toHaveBeenCalled();
   expect(client.read).toHaveBeenCalledWith(
@@ -830,6 +847,8 @@ it('falls back to SFTP when discovery returns no result', async () => {
 });
 it('falls back to the edited path when discovery finds no files', async () => {
   vi.mocked(client.discover).mockResolvedValue({ ...discovery, files: [] });
+  await act(async () => button('New configuration').click());
+  await selectServer();
   await act(async () => {
     const input = host.querySelector<HTMLInputElement>('#remote-path')!;
     Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(
@@ -1084,9 +1103,10 @@ it('runs graph checks and ignores global shortcuts while an editor is open', asy
   expect(exportJson).not.toHaveBeenCalled();
 });
 it('reads a local draft deployment target before allowing remote validation', async () => {
-  expect(button('Apply…').disabled).toBe(true);
   await menuAction('File', 'Load Example');
   await act(async () => button('Server configuration').click());
+  expect(button('Apply…').disabled).toBe(true);
+  await selectServer();
   expect(button('Apply…').disabled).toBe(false);
   await act(async () => button('Apply…').click());
   expect(client.read).toHaveBeenCalledWith(
@@ -1410,28 +1430,167 @@ it('offers only outbounds as the next hop in inline outbound settings', async ()
   expect(tags).not.toContain('local-admin');
 });
 
-it('refreshes server status after session inventory switches to a different server', async () => {
-  await menuAction('Server', 'Server status…');
-  expect(host.querySelector('[aria-labelledby="server-status-title"]')?.textContent).toContain(
-    'demo-linux',
-  );
-  await act(async () =>
-    host.querySelector<HTMLButtonElement>('[aria-label="Close server status"]')!.click(),
-  );
+it('preserves a saved server when its WinSCP profile changes and uses only an explicit relink', async () => {
+  const replacement = { ...otherProfile, name: savedServer.link.name };
   vi.mocked(client.sessions).mockResolvedValue({
     ...inventory,
-    sessions: [
-      { id: 'Other', name: 'Other server', host: 'other.example.test', user: 'root', port: 22 },
-    ],
+    sessions: [replacement],
   });
-  await menuAction('Server', 'Refresh saved sessions');
+  await act(async () => button('Refresh all').click());
+  expect(host.textContent).toContain('WinSCP profile needs relinking');
+  expect(button('Open graph')).toBeUndefined();
+  expect(button('Server status')).toBeUndefined();
+  expect(client.serverStatus).not.toHaveBeenCalled();
+  expect(button('Refresh all').disabled).toBe(false);
+  await act(async () => button('Relink profile').click());
+  const select = host.querySelector<HTMLSelectElement>('.server-catalog-dialog select')!;
+  await act(async () => {
+    select.value = replacement.id;
+    select.dispatchEvent(new Event('change', { bubbles: true }));
+  });
+  expect(host.querySelector('.server-catalog-dialog')?.textContent).toContain('example.net:22');
+  const submit = host.querySelector<HTMLButtonElement>(
+    '.server-catalog-dialog button[type="submit"]',
+  )!;
+  expect(submit.textContent).toBe('Relink profile');
+  await act(async () => submit.click());
+  expect(loadServers()).toEqual([{ ...savedServer, link: replacement }]);
   vi.mocked(client.serverStatus).mockResolvedValue({ ...serverStatus, hostname: 'other-linux' });
-  await menuAction('Server', 'Server status…');
+  await act(async () => button('Server status').click());
   expect(client.serverStatus).toHaveBeenLastCalledWith('Other', expect.any(AbortSignal));
   expect(host.querySelector('[aria-labelledby="server-status-title"]')?.textContent).toContain(
     'other-linux',
   );
-  expect(host.querySelector('[aria-labelledby="server-status-title"]')?.textContent).not.toContain(
-    'demo-linux',
+});
+
+it('imports selected profiles, persists card order and opens the chosen configuration path', async () => {
+  const thirdProfile = { ...otherProfile, id: 'third', name: 'Third' };
+  vi.mocked(client.sessions).mockResolvedValue({
+    ...inventory,
+    sessions: [...inventory.sessions, otherProfile, thirdProfile],
+  });
+  await act(async () => button('Import servers').click());
+  const options = host.querySelectorAll<HTMLInputElement>('.server-catalog-options input');
+  expect(options).toHaveLength(2);
+  await act(async () => options[0].click());
+  await inputValue('Search profiles', 'Third');
+  expect(host.querySelectorAll('.server-catalog-options input')).toHaveLength(1);
+  expect(host.querySelector('.server-catalog-options')?.textContent).toContain('Third');
+  expect(host.querySelector('.server-catalog-selection')?.textContent).toBe('1 selected');
+  await act(async () => button('Import selected').click());
+  expect(client.discover).not.toHaveBeenCalled();
+  await act(async () => button('Move Other earlier').click());
+  expect(loadServers().map(({ name }) => name)).toEqual(['Other', 'FlauntVPN']);
+  await act(async () => button('Edit Other').click());
+  const path = host.querySelector<HTMLInputElement>('input[placeholder="Discover automatically"]')!;
+  await act(async () => {
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(
+      path,
+      '/srv/other.json',
+    );
+    path.dispatchEvent(new Event('input', { bubbles: true }));
+  });
+  await act(async () => button('Save server').click());
+  await act(async () =>
+    root.render(<App key="reopened" client={client} credentialStore={credentialStore} />),
   );
+  expect(Array.from(host.querySelectorAll('.server-card h2'), (node) => node.textContent)).toEqual([
+    'Other',
+    'FlauntVPN',
+  ]);
+  await act(async () => button('Open graph').click());
+  expect(client.discover).not.toHaveBeenCalled();
+  expect(client.read).toHaveBeenCalledWith('Other', '/srv/other.json', expect.any(AbortSignal));
+});
+
+it('imports a usable PuTTY profile and connects through its saved link', async () => {
+  const putty = { ...otherProfile, source: 'putty' as const };
+  const advanced = {
+    ...putty,
+    id: 'proxy',
+    name: 'Proxy profile',
+    issue: 'Import this profile in WinSCP first.',
+  };
+  vi.mocked(client.sessions).mockResolvedValue({
+    ...inventory,
+    sessions: [...inventory.sessions, { ...otherProfile, id: 'available-winscp' }, putty, advanced],
+  });
+  await act(async () => button('Import servers').click());
+  await act(async () => {
+    const source = host.querySelector<HTMLSelectElement>('.server-catalog-source select')!;
+    source.value = 'putty';
+    source.dispatchEvent(new Event('change', { bubbles: true }));
+  });
+  const options = host.querySelectorAll<HTMLInputElement>('.server-catalog-options input');
+  expect(options).toHaveLength(2);
+  expect(options[1].disabled).toBe(true);
+  await act(async () => options[0].click());
+  await act(async () => button('Import selected').click());
+  expect(loadServers().map(({ link }) => link)).toEqual([savedServer.link, putty]);
+  await act(async () => button('Move Other earlier').click());
+  await act(async () => button('Open graph').click());
+  expect(client.discover).toHaveBeenCalledWith(putty.id, expect.any(AbortSignal));
+});
+
+it('checks each linked server in order and reports results after a failed check', async () => {
+  const other = { id: 'server-2', name: 'Other', link: otherProfile, configPath: '' };
+  saveServers([savedServer, other]);
+  vi.mocked(client.sessions).mockResolvedValue({
+    ...inventory,
+    sessions: [...inventory.sessions, otherProfile],
+  });
+  let failFirst!: (reason: Error) => void;
+  vi.mocked(client.serverStatus).mockReturnValueOnce(
+    new Promise((_, reject) => {
+      failFirst = reject;
+    }),
+  );
+  await act(async () =>
+    root.render(<App key="two-servers" client={client} credentialStore={credentialStore} />),
+  );
+  await act(async () => button('Refresh all').click());
+  expect(client.serverStatus).toHaveBeenCalledTimes(1);
+  expect(client.serverStatus).toHaveBeenCalledWith('FlauntVPN', expect.any(AbortSignal));
+  expect(host.querySelector('.server-refresh-progress')?.textContent).toContain('1 of 2');
+  await act(async () => failFirst(new Error('SSH connection timed out.')));
+  expect(client.serverStatus).toHaveBeenLastCalledWith('Other', expect.any(AbortSignal));
+  const cards = host.querySelectorAll('.server-card');
+  expect(cards[0].textContent).toContain('SSH connection timed out.');
+  expect(cards[1].textContent).toContain('Reboot required');
+  expect(cards[1].textContent).toContain('Updates · 1 ready · 2 kept back');
+  expect(cards[1].textContent).not.toContain(otherProfile.host);
+
+  let finishCancelled!: (result: ServerStatus) => void;
+  vi.mocked(client.serverStatus).mockReturnValueOnce(
+    new Promise((resolve) => {
+      finishCancelled = resolve;
+    }),
+  );
+  await act(async () => button('Refresh all').click());
+  await act(async () => button('Cancel refresh').click());
+  expect(vi.mocked(client.serverStatus).mock.calls.at(-1)?.[1]?.aborted).toBe(true);
+  expect(host.querySelector('.server-refresh-progress')?.textContent).toContain('Cancelling');
+  await act(async () => finishCancelled(serverStatus));
+  expect(client.serverStatus).toHaveBeenCalledTimes(3);
+  expect(cards[0].textContent).toContain('SSH connection timed out.');
+  expect(button('Refresh all').disabled).toBe(false);
+});
+
+it('refreshes the open file after reading a secondary configuration', async () => {
+  await act(async () => button('Open graph').click());
+  await act(async () => button('Configuration').click());
+  const path = host.querySelector<HTMLInputElement>('#remote-path')!;
+  const secondary = '/etc/xray/sidecar.json';
+  vi.mocked(client.read).mockResolvedValue({ ...snapshot, path: secondary });
+  await act(async () => {
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(
+      path,
+      secondary,
+    );
+    path.dispatchEvent(new Event('input', { bubbles: true }));
+  });
+  await act(async () => button('Read file').click());
+  await act(async () => button('Refresh from server').click());
+  expect(client.discover).toHaveBeenCalledTimes(1);
+  expect(client.read).toHaveBeenLastCalledWith('FlauntVPN', secondary, expect.any(AbortSignal));
 });

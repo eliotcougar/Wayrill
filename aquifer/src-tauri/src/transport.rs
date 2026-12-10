@@ -94,10 +94,7 @@ impl Console {
             "option batch abort",
             "option confirm off",
             "option reconnecttime 0",
-            &format!(
-                "open \"{}\" -timeout=15 -rawsettings FSProtocol=2 PingType=1 PingIntervalSecs=30",
-                connection.name
-            ),
+            connection.open_command.as_str(),
         ] {
             command.raw_arg(format!("\"{}\"", line.replace('"', "\"\"")));
         }

@@ -1,12 +1,25 @@
 import { invoke, isTauri } from '@tauri-apps/api/core';
 import type { NginxObservation } from './nginxRoutes';
 
+export const profileSourceNames = { winscp: 'WinSCP', putty: 'PuTTY' } as const;
+export type ProfileSource = keyof typeof profileSourceNames;
+
 export interface SavedSession {
   id: string;
   name: string;
   host: string;
   user: string;
   port: number;
+  source?: ProfileSource;
+  issue?: string;
+}
+
+export function profileSource(session: SavedSession): ProfileSource {
+  return session.source ?? 'winscp';
+}
+
+export function profileRelinkMessage(session: SavedSession) {
+  return `${profileSourceNames[profileSource(session)]} profile needs relinking`;
 }
 export interface SessionInventory {
   sessions: SavedSession[];

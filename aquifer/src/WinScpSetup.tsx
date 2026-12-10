@@ -68,7 +68,7 @@ export default function WinScpSetup({
             <p className="muted">WinSCP {inventory.executableVersion}</p>
           )}
           <div className="editor-field">
-            <label htmlFor="session-storage">Session storage</label>
+            <label htmlFor="session-storage">WinSCP storage</label>
             <div className="field-with-button">
               <select
                 className="text-control"
@@ -100,7 +100,7 @@ export default function WinScpSetup({
         {inventory && (
           <dl className="setup-source">
             <div>
-              <dt>Current source</dt>
+              <dt>WinSCP profile source</dt>
               <dd>{inventory.source}</dd>
             </div>
             {inventory.windowsUser && (

@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useInstallerExit } from '@wayrill/ui/useInstallerExit';
 import {
+  ArrowLeft,
   FileJson,
   FolderOpen,
   Network,
@@ -56,6 +57,7 @@ import {
   desktopAvailable,
   errorMessage,
   nativeClient,
+  profileRelinkMessage,
   type ConfigSnapshot,
   type Discovery,
   type RemoteClient,
@@ -67,6 +69,15 @@ import { demoConfig, sharedUsersExample } from './demo';
 import { jsonEqual, jsonRecord, parseXrayJson } from './graph/xrayJson';
 import WinScpSetup from './WinScpSetup';
 import ServerStatusDialog from './ServerStatusDialog';
+import ServerDashboard, { type HealthResult, type ServerRefresh } from './ServerDashboard';
+import ServerCatalogDialog from './ServerCatalogDialog';
+import {
+  loadServers,
+  saveServers,
+  serverHealth,
+  sessionAddress,
+  type ManagedServer,
+} from './serverList';
 import ConfigDeploymentDialog from './ConfigDeploymentDialog';
 import {
   addSetToWorkspace,
@@ -110,7 +121,22 @@ export default function App({
     targetName?: string;
   } | null>(null);
   const [inventory, setInventory] = useState<SessionInventory | null>(null),
-    [session, setSession] = useState('');
+    [serverId, setServerId] = useState('');
+  const [serverList, setServerList] = useState(() => {
+    try {
+      return { entries: loadServers(), error: '' };
+    } catch (reason) {
+      return { entries: [], error: errorMessage(reason) };
+    }
+  });
+  const servers = serverList.entries;
+  const [catalog, setCatalog] = useState<{ server?: ManagedServer } | null>(null);
+  const [inventoryError, setInventoryError] = useState('');
+  const remoteAvailable = desktopAvailable || client !== nativeClient;
+  const [inventoryLoading, setInventoryLoading] = useState(remoteAvailable);
+  const inventoryRequests = useRef({ sequence: 0 }).current;
+  const [serverResults, setServerResults] = useState<Record<string, HealthResult>>({});
+  const [serverRefresh, setServerRefresh] = useState<ServerRefresh | null>(null);
   const [setupOpen, setSetupOpen] = useState(false),
     [setupBusy, setSetupBusy] = useState(false);
   const sessions: SavedSession[] = inventory?.sessions ?? [];
@@ -120,6 +146,7 @@ export default function App({
   const [poolCacheError, setPoolCacheError] = useState('');
   const [status, setStatus] = useState<ServerStatus | null>(null);
   const [statusOpen, setStatusOpen] = useState(false);
+  const [statusTarget, setStatusTarget] = useState('');
   const [deploymentOpen, setDeploymentOpen] = useState(false);
   const [forwarding, setForwarding] = useState<PrivateForwarding>();
   const [forwardingOpen, setForwardingOpen] = useState(false);
@@ -162,19 +189,15 @@ export default function App({
     [generation, setGeneration] = useState(0);
   const requests = useRef({ sequence: 0, controller: null as AbortController | null }).current,
     fileInput = useRef<HTMLInputElement>(null);
-  const activeSession = sessions.find((item) => item.id === session);
-  const sourceHost = sessions.find((item) => item.id === sourceSession)?.host;
-  // Discovery/status belong to the selected endpoint, including automatic
-  // selection changes after refreshing or reconfiguring WinSCP sessions.
-  useEffect(() => {
-    setDiscovery(null);
-    setDiscoveryNote('');
-    setStatus(null);
-    setStatusOpen(false);
-    setStatusError('');
-    setPath(DEFAULT_CONFIG_PATH);
-  }, [session]);
-  const sshAvailable = !!inventory?.executable && !inventory.compatibilityError;
+  const activeServer = servers.find((item) => item.id === serverId);
+  const activeProfile = sessions.find((item) => item.id === activeServer?.link.id);
+  const activeSession = activeProfile?.issue ? undefined : activeProfile;
+  const session = activeSession?.id ?? '';
+  const sourceHost = sourceSession === activeServer?.link.id ? activeServer?.link.host : undefined;
+  const statusServer = servers.find((item) => item.id === statusTarget);
+  const sshConfigured = !!inventory?.executable && !inventory.compatibilityError;
+  const sshAvailable = sshConfigured && !inventoryLoading;
+  const dashboard = !activeServer && !snapshot;
   useEffect(() => {
     let active = true;
     void credentialStore
@@ -221,6 +244,7 @@ export default function App({
       !draftDirty &&
       !busy &&
       !setupBusy &&
+      !catalog &&
       !settingsId &&
       !usersDialog &&
       chainRoot === null &&
@@ -276,32 +300,72 @@ export default function App({
 
   const acceptInventory = useCallback((result: SessionInventory) => {
     setInventory(result);
-    setSession((current) =>
-      result.sessions.some((item) => item.id === current)
-        ? current
-        : (result.sessions[0]?.id ?? ''),
-    );
-    if (!result.executable || !result.sessions.length || result.compatibilityError)
-      setSetupOpen(true);
-    setError('');
+    setInventoryError(result.compatibilityError ?? result.warnings[0] ?? '');
   }, []);
 
   const loadSessions = useCallback(async () => {
+    if (!desktopAvailable && client === nativeClient) return;
+    const request = ++inventoryRequests.sequence;
+    setInventoryLoading(true);
     try {
       const result = await client.sessions();
-      acceptInventory(result);
+      if (request === inventoryRequests.sequence) {
+        acceptInventory(result);
+        return result;
+      }
     } catch (reason) {
-      setError(errorMessage(reason));
-      setSetupOpen(true);
+      if (request === inventoryRequests.sequence) {
+        setInventory(null);
+        setInventoryError(errorMessage(reason));
+      }
+    } finally {
+      if (request === inventoryRequests.sequence) setInventoryLoading(false);
     }
-  }, [client, acceptInventory]);
+  }, [client, acceptInventory, inventoryRequests]);
   useEffect(() => {
     if (desktopAvailable || client !== nativeClient) void loadSessions();
     return () => {
+      inventoryRequests.sequence++;
       requests.controller?.abort();
       requests.sequence++;
     };
-  }, [client, loadSessions, requests]);
+  }, [client, loadSessions, requests, inventoryRequests]);
+  const openCatalog = (server?: ManagedServer) => {
+    setCatalog({ server });
+    void loadSessions();
+  };
+  const commitServers = (entries: ManagedServer[]) => {
+    saveServers(entries);
+    setServerList({ entries, error: '' });
+    if (
+      statusServer &&
+      entries.find(({ id }) => id === statusServer.id)?.link.id !== statusServer.link.id
+    ) {
+      setStatusTarget('');
+      setStatus(null);
+    }
+    const previousLinks = new Map(servers.map(({ id, link }) => [id, link.id]));
+    setServerResults((results) =>
+      Object.fromEntries(
+        entries.flatMap(({ id, link }) =>
+          results[id] && previousLinks.get(id) === link.id ? [[id, results[id]]] : [],
+        ),
+      ),
+    );
+  };
+  const moveServer = (id: string, target: string) => {
+    if (id === target) return;
+    const from = servers.findIndex((server) => server.id === id);
+    const to = servers.findIndex((server) => server.id === target);
+    if (from < 0 || to < 0) return;
+    const next = servers.slice();
+    next.splice(to, 0, next.splice(from, 1)[0]);
+    try {
+      commitServers(next);
+    } catch (reason) {
+      setError(errorMessage(reason));
+    }
+  };
   const present = (result: ConfigSnapshot, label: string, origin = '') => {
     setSourceSession(origin);
     setDeploymentOpen(false);
@@ -392,25 +456,50 @@ export default function App({
     requests.controller = null;
     setBusy('');
   };
-  const read = async (name: string, filename: string, token: number, signal: AbortSignal) => {
+  const read = async (
+    target: ManagedServer,
+    filename: string,
+    token: number,
+    signal: AbortSignal,
+  ) => {
     setBusy('Reading configuration');
-    const result = await client.read(name, filename, signal);
+    const result = await client.read(target.link.id, filename, signal);
     if (token !== requests.sequence || signal.aborted) return;
-    const server = sessions.find((item) => item.id === name);
-    present(result, server?.name ?? 'Remote server', name);
-    cacheObserved(server, result);
+    present(result, target.name, target.link.id);
+    cacheObserved(target.link, result);
   };
-  const connect = async () => {
-    if (!mayReplaceDraft()) return;
+  const connect = async (target = activeServer) => {
+    if (
+      !target ||
+      !sshAvailable ||
+      !sessions.some(({ id, issue }) => id === target.link.id && !issue) ||
+      !mayReplaceDraft()
+    )
+      return;
+    const changedServer = target.id !== serverId;
+    setServerId(target.id);
+    if (changedServer) {
+      setDiscovery(null);
+      setPath(target.configPath || DEFAULT_CONFIG_PATH);
+    }
     const { token, signal } = beginRequest();
-    setBusy('Finding Xray configuration');
     setError('');
     setDiscoveryNote('');
     try {
+      // Reopening a card uses its preferred file. Refreshing an open graph
+      // reads the same file, even if a different default was detected earlier.
+      const filename =
+        snapshot && sourceSession === target.link.id ? snapshot.path : target.configPath;
+      if (filename) {
+        setPath(filename);
+        await read(target, filename, token, signal);
+        return;
+      }
+      setBusy('Finding Xray configuration');
       let result: Discovery | null = null;
       let discoveryIssue = 'Discovery found no readable configuration.';
       try {
-        result = await client.discover(session, signal);
+        result = await client.discover(target.link.id, signal);
       } catch (reason) {
         if (
           !reason ||
@@ -431,12 +520,12 @@ export default function App({
         readable[0];
       if (file) {
         setPath(file.path);
-        await read(session, file.path, token, signal);
+        await read(target, file.path, token, signal);
       } else {
-        const filename = path.trim() || DEFAULT_CONFIG_PATH;
+        const filename = (!changedServer && path.trim()) || DEFAULT_CONFIG_PATH;
         setPath(filename);
         try {
-          await read(session, filename, token, signal);
+          await read(target, filename, token, signal);
         } catch (reason) {
           throw new Error(`Could not read ${filename}: ${errorMessage(reason)} ${discoveryIssue}`, {
             cause: reason,
@@ -454,30 +543,77 @@ export default function App({
     }
   };
   const openPath = async () => {
-    if (!mayReplaceDraft()) return;
+    if (!activeServer || !session || !sshAvailable || !mayReplaceDraft()) return;
     const { token, signal } = beginRequest();
     setError('');
     setDiscoveryNote('');
     try {
-      await read(session, path.trim(), token, signal);
+      await read(activeServer, path.trim(), token, signal);
     } catch (reason) {
       if (token === requests.sequence && !signal.aborted) setError(errorMessage(reason));
     } finally {
       finishRequest(token);
     }
   };
-  const refreshStatus = async () => {
+  const recordStatus = (target: ManagedServer, result: HealthResult) => {
+    setServerResults((current) => ({ ...current, [target.id]: result }));
+  };
+  const refreshStatus = async (target: ManagedServer) => {
     const { token, signal } = beginRequest();
     setStatusError('');
     setBusy('Reading server status');
     try {
-      const result = await client.serverStatus(session, signal);
-      if (token === requests.sequence && !signal.aborted) setStatus(result);
+      const result = await client.serverStatus(target.link.id, signal);
+      if (token === requests.sequence && !signal.aborted) {
+        setStatus(result);
+        recordStatus(target, { health: serverHealth(result) });
+      }
     } catch (reason) {
-      if (token === requests.sequence && !signal.aborted) setStatusError(errorMessage(reason));
+      if (token === requests.sequence && !signal.aborted) {
+        setStatusError(errorMessage(reason));
+        recordStatus(target, { error: errorMessage(reason) });
+      }
     } finally {
       finishRequest(token);
     }
+  };
+  const refreshServers = async () => {
+    if (!canRefreshServers || requests.controller) return;
+    const { token, signal } = beginRequest();
+    setBusy('Checking servers');
+    setServerRefresh({ phase: 'profiles' });
+    setError('');
+    try {
+      const refreshed = await loadSessions();
+      if (!refreshed?.executable || refreshed.compatibilityError) return;
+      const profiles = new Set(
+        refreshed.sessions.filter(({ issue }) => !issue).map(({ id }) => id),
+      );
+      const targets = servers.filter(({ link }) => profiles.has(link.id));
+      for (const [index, target] of targets.entries()) {
+        if (signal.aborted) break;
+        setServerRefresh({
+          phase: 'checking',
+          serverId: target.id,
+          name: target.name,
+          index: index + 1,
+          total: targets.length,
+        });
+        try {
+          const result = await client.serverStatus(target.link.id, signal);
+          if (!signal.aborted) recordStatus(target, { health: serverHealth(result) });
+        } catch (reason) {
+          if (!signal.aborted) recordStatus(target, { error: errorMessage(reason) });
+        }
+      }
+    } finally {
+      if (token === requests.sequence) setServerRefresh(null);
+      finishRequest(token);
+    }
+  };
+  const cancelServerRefresh = () => {
+    requests.controller?.abort();
+    setServerRefresh({ phase: 'cancelling' });
   };
   const cancelStatus = () => {
     requests.controller?.abort();
@@ -492,6 +628,7 @@ export default function App({
     setPoolCacheError('');
     setStatus(null);
     setStatusOpen(false);
+    setStatusTarget('');
     setStatusError('');
     setPath(DEFAULT_CONFIG_PATH);
     setSnapshot(null);
@@ -520,8 +657,8 @@ export default function App({
     setFilesOpen(true);
     setQuery('');
   };
-  const disconnect = async (nextSession?: string) => {
-    const keepLocalDraft = nextSession !== undefined && !!view && !sourceSession;
+  const disconnect = async (nextServerId?: string) => {
+    const keepLocalDraft = nextServerId !== undefined && !!view && !sourceSession;
     if (!keepLocalDraft && !mayReplaceDraft()) return;
     setBusy('Disconnecting');
     try {
@@ -531,7 +668,9 @@ export default function App({
         setStatus(null);
         setStatusOpen(false);
       } else clear();
-      if (nextSession !== undefined) setSession(nextSession);
+      setServerId(nextServerId ?? '');
+      const nextServer = servers.find(({ id }) => id === nextServerId);
+      setPath(nextServer?.configPath || DEFAULT_CONFIG_PATH);
     } catch (reason) {
       setError(errorMessage(reason));
     } finally {
@@ -544,6 +683,8 @@ export default function App({
     try {
       const result = await action();
       if (result) {
+        inventoryRequests.sequence++;
+        setInventoryLoading(false);
         setDiscovery(null);
         setStatus(null);
         setStatusOpen(false);
@@ -637,6 +778,7 @@ export default function App({
     ...(view?.notices ?? []),
   ];
   const blocked = !!busy || setupBusy;
+  const canRefreshServers = remoteAvailable && servers.length > 0 && !inventoryLoading && !blocked;
   const canRead = !!session && sshAvailable && !blocked;
   const canDeploy =
     canRead &&
@@ -683,9 +825,17 @@ export default function App({
     setSelected('');
     setPropertiesVisible(true);
   };
-  const openStatus = () => {
+  const openStatus = (target = activeServer) => {
+    if (
+      !target ||
+      !sshAvailable ||
+      !sessions.some(({ id, issue }) => id === target.link.id && !issue)
+    )
+      return;
+    setStatusTarget(target.id);
+    setStatus(null);
     setStatusOpen(true);
-    if (!status) void refreshStatus();
+    void refreshStatus(target);
   };
   const exportConfiguration = () => {
     if (!compilation || compilation.errors.length || blocked || !discardInline()) return;
@@ -782,7 +932,7 @@ export default function App({
       if (token !== requests.sequence || signal.aborted) return;
       setSnapshot(target);
       setSourceSession(session);
-      setSourceLabel(activeSession?.name ?? 'Remote server');
+      setSourceLabel(activeServer?.name ?? 'Remote server');
       setDocumentSynced(false);
       setDeploymentOpen(true);
       setError('');
@@ -947,14 +1097,26 @@ export default function App({
     {
       label: 'Server',
       items: [
-        {
-          label: snapshot && sourceSession === session ? 'Refresh from server' : 'Read server',
-          shortcut: 'Ctrl+R',
-          disabled: !canRead,
-          action: () => void connect(),
-        },
+        { label: 'Servers', disabled: dashboard || blocked, action: () => void disconnect() },
+        { label: 'Import servers…', disabled: blocked, action: () => openCatalog() },
+        dashboard
+          ? {
+              label: 'Refresh all',
+              shortcut: 'Ctrl+R',
+              disabled: !canRefreshServers,
+              action: () => void refreshServers(),
+            }
+          : {
+              label:
+                session && snapshot && sourceSession === session
+                  ? 'Refresh from server'
+                  : 'Read server',
+              shortcut: 'Ctrl+R',
+              disabled: !canRead,
+              action: () => void connect(),
+            },
         { label: 'Read file', disabled: !canRead || !path.trim(), action: () => void openPath() },
-        { label: 'Server status…', disabled: !canRead, action: openStatus },
+        { label: 'Server status…', disabled: !canRead, action: () => openStatus() },
         {
           label: 'Private port forwarding…',
           disabled: !view || !snapshot || !sourceHost || blocked,
@@ -966,8 +1128,8 @@ export default function App({
           action: () => void prepareDeployment(),
         },
         {
-          label: 'Refresh saved sessions',
-          disabled: blocked || (!desktopAvailable && client === nativeClient),
+          label: 'Refresh profiles',
+          disabled: blocked || inventoryLoading || (!desktopAvailable && client === nativeClient),
           action: () => void loadSessions(),
         },
       ],
@@ -996,8 +1158,10 @@ export default function App({
         if (key === 'n') newConfiguration();
         else if (key === 'o') fileInput.current?.click();
         else if (key === 's') exportConfiguration();
-        else if (key === 'r' && canRead) void connect();
-        else if (key === 'f' && view) findNodes();
+        else if (key === 'r') {
+          if (dashboard) void refreshServers();
+          else if (canRead) void connect();
+        } else if (key === 'f' && view) findNodes();
         else if (key === '+' || key === '=') canvas.current?.zoomIn();
         else if (key === '-') canvas.current?.zoomOut();
         return;
@@ -1023,9 +1187,36 @@ export default function App({
     window.addEventListener('keydown', shortcut);
     return () => window.removeEventListener('keydown', shortcut);
   });
-  return (
-    <div className="remote-app">
-      <MenuBar menus={menus} brand="Wayrill Aquifer" />
+  let workspace;
+  if (dashboard) {
+    workspace = (
+      <main className="workspace">
+        <ServerDashboard
+          servers={servers}
+          sessions={sessions}
+          results={serverResults}
+          refresh={serverRefresh}
+          busy={blocked}
+          canRefresh={canRefreshServers}
+          connection={
+            inventoryLoading && !inventory ? 'loading' : sshConfigured ? 'ready' : 'unavailable'
+          }
+          error={error || serverList.error || inventoryError}
+          onImport={() => openCatalog()}
+          onSetup={() => setSetupOpen(true)}
+          onEdit={openCatalog}
+          onMove={moveServer}
+          onOpen={(target) => void connect(target)}
+          onControl={openStatus}
+          onRefresh={() => void refreshServers()}
+          onCancel={cancelServerRefresh}
+          onNew={newConfiguration}
+          onExample={() => loadExample()}
+        />
+      </main>
+    );
+  } else {
+    workspace = (
       <main className="workspace">
         <aside className="connection-panel" hidden={!navigationVisible}>
           <section>
@@ -1033,43 +1224,33 @@ export default function App({
               <Server size={17} />
               Server
             </h2>
-            <label className="field-label" htmlFor="saved-session">
-              WinSCP session
+            <label className="field-label" htmlFor="managed-server">
+              Saved server
             </label>
-            <div className="field-with-button">
-              <select
-                className="text-control"
-                id="saved-session"
-                value={session}
-                disabled={!!busy || setupBusy}
-                onChange={(event) => {
-                  void disconnect(event.target.value);
-                }}
-              >
-                <option value="" disabled>
-                  Select a saved session
+            <select
+              className="text-control"
+              id="managed-server"
+              value={serverId}
+              disabled={!!busy || setupBusy}
+              onChange={(event) => {
+                void disconnect(event.target.value);
+              }}
+            >
+              <option value="" disabled>
+                Select a server
+              </option>
+              {servers.map((item) => (
+                <option key={item.id} value={item.id}>
+                  {item.name}
                 </option>
-                {sessions.map((item) => (
-                  <option key={item.id} value={item.id}>
-                    {item.name}
-                  </option>
-                ))}
-              </select>
-              <button
-                className="icon-button"
-                aria-label="Refresh saved sessions"
-                title="Refresh saved sessions"
-                disabled={!!busy || setupBusy || (!desktopAvailable && client === nativeClient)}
-                onClick={() => {
-                  void loadSessions();
-                }}
-              >
-                <RefreshCw size={17} />
-              </button>
-            </div>
-            {activeSession && (
+              ))}
+            </select>
+            {activeServer && (
               <p className="connection-address">
-                {activeSession.user}@{activeSession.host}:{activeSession.port}
+                {sessionAddress(activeServer.link)}
+                {inventory &&
+                  !activeSession &&
+                  ` · ${activeProfile?.issue ?? profileRelinkMessage(activeServer.link)}`}
               </p>
             )}
             <button
@@ -1080,7 +1261,9 @@ export default function App({
               }}
             >
               <RefreshCw size={16} />
-              {snapshot && sourceSession === session ? 'Refresh from server' : 'Read server'}
+              {session && snapshot && sourceSession === session
+                ? 'Refresh from server'
+                : 'Read server'}
             </button>
             <button
               className="secondary-button status-open"
@@ -1097,9 +1280,9 @@ export default function App({
                 User library: {libraryError}
               </p>
             )}
-            {inventory?.compatibilityError && (
+            {inventoryError && (
               <p className="setup-warning" role="alert">
-                {inventory.compatibilityError}
+                {inventoryError}
               </p>
             )}
             {!desktopAvailable && client === nativeClient && (
@@ -1196,22 +1379,20 @@ export default function App({
             onAdd={addLibraryNode}
             disabled={!view || blocked}
           />
-          <input
-            className="text-control"
-            ref={fileInput}
-            type="file"
-            accept=".json,.jsonc,application/json"
-            hidden
-            onChange={(event) => {
-              const file = event.target.files?.[0];
-              if (file) void localFile(file);
-              event.target.value = '';
-            }}
-          />
         </aside>
         <section className="graph-workspace" aria-label="Remote configuration graph">
           <div className="graph-toolbar">
             <div className="toolbar-actions">
+              <button
+                className="secondary-button"
+                aria-label="Back to servers"
+                title="Back to servers"
+                disabled={blocked}
+                onClick={() => void disconnect()}
+              >
+                <ArrowLeft size={17} />
+                Servers
+              </button>
               <button
                 className="icon-button"
                 title={navigationVisible ? 'Hide navigation' : 'Show navigation'}
@@ -1260,8 +1441,12 @@ export default function App({
               </button>
             </div>
             <div className="graph-heading">
-              <strong>{snapshot ? sourceLabel : 'Remote configuration'}</strong>
-              <span title={snapshot?.path}>{snapshot?.path ?? 'Choose a server to begin'}</span>
+              <strong>
+                {snapshot ? sourceLabel : (activeServer?.name ?? 'Remote configuration')}
+              </strong>
+              <span title={snapshot?.path}>
+                {snapshot?.path ?? (activeServer ? sessionAddress(activeServer.link) : undefined)}
+              </span>
             </div>
             <div className="toolbar-actions">
               {(usersDirty || settingsDirty || documentDirty) && (
@@ -1352,23 +1537,22 @@ export default function App({
           ) : (
             <div className="empty-canvas">
               <Network size={54} />
-              <h1>{snapshot ? 'Source available for inspection' : 'Your server, as a graph'}</h1>
+              <h1>
+                {snapshot ? 'Source available for inspection' : 'Open a server configuration'}
+              </h1>
               <p>
                 {snapshot
                   ? 'This configuration could not be projected. Use Source JSON to inspect the complete file.'
-                  : 'Create a configuration or read one from your server.'}
+                  : 'Read the server’s configuration or enter a file path in the sidebar.'}
               </p>
-              {!snapshot && (
+              {!snapshot && !navigationVisible && (
                 <div className="empty-canvas-actions">
-                  <button className="primary-button" disabled={blocked} onClick={newConfiguration}>
-                    New configuration
-                  </button>
                   <button
                     className="secondary-button"
                     disabled={blocked}
-                    onClick={() => loadExample()}
+                    onClick={() => setNavigationVisible(true)}
                   >
-                    Explore an example
+                    Show navigation
                   </button>
                 </div>
               )}
@@ -1379,9 +1563,11 @@ export default function App({
               <div>
                 <RefreshCw className="spin" size={25} />
                 <strong>{busy}…</strong>
-                <button className="secondary-button" onClick={() => requests.controller?.abort()}>
-                  Cancel
-                </button>
+                {requests.controller && (
+                  <button className="secondary-button" onClick={() => requests.controller?.abort()}>
+                    Cancel
+                  </button>
+                )}
               </div>
             </div>
           )}
@@ -1564,6 +1750,23 @@ export default function App({
           </aside>
         )}
       </main>
+    );
+  }
+  return (
+    <div className="remote-app">
+      <MenuBar menus={menus} brand="Wayrill Aquifer" />
+      {workspace}
+      <input
+        ref={fileInput}
+        type="file"
+        accept=".json,.jsonc,application/json"
+        hidden
+        onChange={(event) => {
+          const file = event.target.files?.[0];
+          if (file) void localFile(file);
+          event.target.value = '';
+        }}
+      />
       <footer className="app-footer">
         <span>
           <ShieldCheck size={14} />
@@ -1638,64 +1841,70 @@ export default function App({
           onClose={() => setForwardingOpen(false)}
         />
       )}
-      {deploymentOpen && snapshot && compilation && activeSession && sourceSession === session && (
-        <ConfigDeploymentDialog
-          key={session}
-          client={client}
-          sessionId={session}
-          server={activeSession.name}
-          path={snapshot.path}
-          expectedSha256={snapshot.sha256}
-          configText={deploymentConfigText}
-          wayrillText={documentText}
-          wayrillPath={snapshot.companion?.path}
-          expectedWayrillSha256={snapshot.companion?.sha256 ?? null}
-          companionAvailable={!snapshot.companion?.error}
-          configChanged={!jsonEqual(compilation.config, sourceJson)}
-          services={
-            discovery?.files.find((file) => file.path === snapshot.path)?.services ??
-            status?.xray.services.map((service) => service.name) ?? ['xray.service']
-          }
-          changed={serverDraftChanged}
-          onApplied={(sha256, wayrillSha256, installed) => {
-            if (installed) {
-              const document = installed.companion?.text;
-              if (document !== undefined) {
-                const baseline = restoreRemoteDocument(installed.text, document);
-                setUsersBaseline(stable(baseline.users));
-              }
-              setDocumentBaseline(document ?? '');
-              setDocumentSynced(document !== undefined);
-              setSnapshot(installed);
-              cacheObserved(activeSession, installed);
-              return;
+      {deploymentOpen &&
+        snapshot &&
+        compilation &&
+        activeServer &&
+        activeSession &&
+        sourceSession === session && (
+          <ConfigDeploymentDialog
+            key={session}
+            client={client}
+            sessionId={session}
+            server={activeServer.name}
+            path={snapshot.path}
+            expectedSha256={snapshot.sha256}
+            configText={deploymentConfigText}
+            wayrillText={documentText}
+            wayrillPath={snapshot.companion?.path}
+            expectedWayrillSha256={snapshot.companion?.sha256 ?? null}
+            companionAvailable={!snapshot.companion?.error}
+            configChanged={!jsonEqual(compilation.config, sourceJson)}
+            services={
+              (discovery?.files.find((file) => file.path === snapshot.path)?.services ??
+                (statusTarget === serverId &&
+                  status?.xray.services.map((service) => service.name))) || ['xray.service']
             }
-            const text = deploymentConfigText;
-            const applied = {
-              path: snapshot.path,
-              nginx: snapshot.nginx,
-              text,
-              sha256,
-              bytes: new TextEncoder().encode(text).length,
-              companion: {
-                path:
-                  snapshot.companion?.path ??
-                  snapshot.path.replace(/\.[^/.]+$/, '') + '.wayrill.json',
-                text: documentText,
-                sha256: wayrillSha256,
-              },
-            };
-            setSnapshot(applied);
-            cacheObserved(activeSession, applied);
-            setDocumentBaseline(documentText);
-            setDocumentSynced(true);
-            setSettingsDirty(false);
-            setInlineDirty(false);
-            if (users) setUsersBaseline(stable(users));
-          }}
-          onClose={() => setDeploymentOpen(false)}
-        />
-      )}
+            changed={serverDraftChanged}
+            onApplied={(sha256, wayrillSha256, installed) => {
+              if (installed) {
+                const document = installed.companion?.text;
+                if (document !== undefined) {
+                  const baseline = restoreRemoteDocument(installed.text, document);
+                  setUsersBaseline(stable(baseline.users));
+                }
+                setDocumentBaseline(document ?? '');
+                setDocumentSynced(document !== undefined);
+                setSnapshot(installed);
+                cacheObserved(activeSession, installed);
+                return;
+              }
+              const text = deploymentConfigText;
+              const applied = {
+                path: snapshot.path,
+                nginx: snapshot.nginx,
+                text,
+                sha256,
+                bytes: new TextEncoder().encode(text).length,
+                companion: {
+                  path:
+                    snapshot.companion?.path ??
+                    snapshot.path.replace(/\.[^/.]+$/, '') + '.wayrill.json',
+                  text: documentText,
+                  sha256: wayrillSha256,
+                },
+              };
+              setSnapshot(applied);
+              cacheObserved(activeSession, applied);
+              setDocumentBaseline(documentText);
+              setDocumentSynced(true);
+              setSettingsDirty(false);
+              setInlineDirty(false);
+              if (users) setUsersBaseline(stable(users));
+            }}
+            onClose={() => setDeploymentOpen(false)}
+          />
+        )}
       {view && showStash && (
         <RemoteStash
           view={view}
@@ -1731,6 +1940,22 @@ export default function App({
             }
             setChainRoot(null);
           }}
+        />
+      )}
+      {catalog && (
+        <ServerCatalogDialog
+          server={catalog.server}
+          servers={servers}
+          profiles={sessions}
+          loading={inventoryLoading}
+          inventoryError={inventoryError}
+          onRefresh={() => void loadSessions()}
+          onSetup={() => setSetupOpen(true)}
+          onSave={(next) => {
+            commitServers(next);
+            setCatalog(null);
+          }}
+          onClose={() => setCatalog(null)}
         />
       )}
       {setupOpen && (
@@ -1809,17 +2034,17 @@ export default function App({
           onClose={() => setUsersDialog(null)}
         />
       )}
-      {statusOpen && (
+      {statusOpen && statusServer && (
         <ServerStatusDialog
-          key={session}
+          key={statusServer.id}
           status={status}
-          session={activeSession?.name ?? 'Remote server'}
-          sessionId={session}
+          session={statusServer.name}
+          sessionId={statusServer.link.id}
           client={client}
           busy={busy === 'Reading server status'}
           error={statusError}
           onRefresh={() => {
-            void refreshStatus();
+            void refreshStatus(statusServer);
           }}
           onCancel={cancelStatus}
           onClose={() => {

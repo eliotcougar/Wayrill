@@ -73,7 +73,7 @@ export default function WorkspaceDialog({
                 ['Ctrl+N', 'New configuration'],
                 ['Ctrl+O', 'Open Xray config'],
                 ['Ctrl+S', 'Export Xray configuration'],
-                ['Ctrl+R', 'Read server'],
+                ['Ctrl+R', 'Refresh all servers or read the open server'],
                 ['Ctrl+F', 'Search node library'],
                 ['F', 'Fit graph'],
                 ['Enter', 'Edit selected node'],
@@ -95,7 +95,7 @@ export default function WorkspaceDialog({
         ) : (
           <>
             <strong>Wayrill Aquifer {version}</strong>
-            <p>Configure Linux Xray servers as graphs using saved WinSCP sessions.</p>
+            <p>Configure Linux Xray servers as graphs using saved WinSCP or PuTTY profiles.</p>
             <p>
               Edit a local draft, then validate and apply it to its server, or export Xray JSON.
               Server status provides package and daemon actions.

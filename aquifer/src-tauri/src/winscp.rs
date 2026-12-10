@@ -3,6 +3,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
+    net::Ipv6Addr,
     path::{Path, PathBuf},
 };
 use windows_sys::Win32::{
@@ -25,7 +26,24 @@ use windows_sys::Win32::{
 };
 
 const REGISTRY: &str = "Software\\Martin Prikryl\\WinSCP 2\\Sessions";
+const PUTTY_REGISTRY: &str = "Software\\SimonTatham\\PuTTY\\Sessions";
 const MAX_INI: u64 = 16 * 1024 * 1024;
+
+#[derive(Debug, Serialize)]
+#[serde(tag = "source", rename_all = "lowercase")]
+enum SessionSource {
+    Winscp,
+    Putty {
+        #[serde(skip)]
+        auth: PuttyAuth,
+    },
+}
+
+#[derive(Debug)]
+struct PuttyAuth {
+    key: String,
+    try_agent: bool,
+}
 
 #[derive(Debug, Serialize)]
 pub struct SavedSession {
@@ -34,6 +52,10 @@ pub struct SavedSession {
     pub host: String,
     pub user: String,
     pub port: u32,
+    #[serde(flatten)]
+    source: SessionSource,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub issue: Option<&'static str>,
 }
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -56,12 +78,10 @@ struct Preferences {
 }
 #[derive(Clone, PartialEq, Eq)]
 pub struct Connection {
-    pub name: String,
+    id: String,
+    pub open_command: String,
     pub executable: PathBuf,
     pub ini: Option<PathBuf>,
-    pub host: String,
-    pub user: String,
-    pub port: u32,
 }
 
 fn wide(value: &str) -> Vec<u16> {
@@ -145,6 +165,9 @@ fn open_key(parent: HKEY, name: &str) -> Result<Key> {
     Ok(Key(key))
 }
 fn value(key: &Key, name: &str) -> Option<String> {
+    registry_text(key, name).map(|text| decode_registry(&text))
+}
+fn registry_text(key: &Key, name: &str) -> Option<String> {
     let mut bytes = 0;
     let mut kind = 0;
     let name = wide(name);
@@ -176,9 +199,7 @@ fn value(key: &Key, name: &str) -> Option<String> {
             return None;
         }
         let end = buffer.iter().position(|v| *v == 0).unwrap_or(buffer.len());
-        String::from_utf16(&buffer[..end])
-            .ok()
-            .map(|s| decode_registry(&s))
+        String::from_utf16(&buffer[..end]).ok()
     }
 }
 fn dword(key: &Key, name: &str) -> Option<u32> {
@@ -518,7 +539,18 @@ fn parse_ini(bytes: &[u8]) -> Result<Vec<Site>> {
     Ok(sections.into_values().collect())
 }
 fn registry_sites() -> Result<Vec<Site>> {
-    let root = open_key(HKEY_CURRENT_USER, REGISTRY)?;
+    registry_sessions(REGISTRY, |name, key| Site {
+        name,
+        host: value(key, "HostName"),
+        user: value(key, "UserName"),
+        port: dword(key, "PortNumber"),
+        protocol: dword(key, "FSProtocol"),
+        workspace: dword(key, "IsWorkspace") == Some(1),
+    })
+}
+
+fn registry_sessions<T>(path: &str, read: impl Fn(String, &Key) -> T) -> Result<Vec<T>> {
+    let root = open_key(HKEY_CURRENT_USER, path)?;
     let mut sites = Vec::new();
     for index in 0..4096 {
         let mut name = vec![0u16; 1024];
@@ -542,15 +574,9 @@ fn registry_sites() -> Result<Vec<Site>> {
             continue;
         }
         let raw = String::from_utf16_lossy(&name[..len as usize]);
-        let key = open_key(root.0, &raw)?;
-        sites.push(Site {
-            name: decode_registry(&raw),
-            host: value(&key, "HostName"),
-            user: value(&key, "UserName"),
-            port: dword(&key, "PortNumber"),
-            protocol: dword(&key, "FSProtocol"),
-            workspace: dword(&key, "IsWorkspace") == Some(1),
-        });
+        if let Ok(key) = open_key(root.0, &raw) {
+            sites.push(read(decode_registry(&raw), &key));
+        }
     }
     Ok(sites)
 }
@@ -597,11 +623,144 @@ fn sessions_from(sites: Vec<Site>, source: &str, executable: Option<&Path>) -> V
             host,
             user,
             port,
+            source: SessionSource::Winscp,
+            issue: None,
         });
     }
     sessions.sort_by_key(|s| s.name.to_lowercase());
     sessions
 }
+
+fn putty_host(host: &str) -> Option<String> {
+    let address = host
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(host);
+    if let Ok(ip) = address.parse::<Ipv6Addr>() {
+        return Some(format!("[{ip}]"));
+    }
+    (host.len() <= 253
+        && host.starts_with(|c: char| c.is_ascii_alphanumeric())
+        && host
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || b".-_".contains(&c)))
+    .then(|| host.to_owned())
+}
+
+fn script_value(value: &str) -> bool {
+    !value.chars().any(|c| c.is_control() || c == '"')
+}
+
+fn putty_session(
+    name: String,
+    host: String,
+    user: String,
+    port: u32,
+    auth: PuttyAuth,
+    advanced: bool,
+) -> SavedSession {
+    let issue = if advanced {
+        Some("Import this profile in WinSCP first to review its proxy or custom SSH settings.")
+    } else if putty_host(&host).is_none() || !(1..=65535).contains(&port) {
+        Some("Set a valid SSH host and port in PuTTY.")
+    } else if user.trim().is_empty() || !script_value(&user) || user.contains('%') {
+        Some("Set an auto-login username in PuTTY without quotes or percent signs.")
+    } else if !auth.key.is_empty()
+        && (!Path::new(&auth.key).is_absolute()
+            || !script_value(&auth.key)
+            || auth.key.contains('%'))
+    {
+        Some("Set an absolute private key file path in PuTTY.")
+    } else if auth.key.is_empty() && !auth.try_agent {
+        Some("Choose a private key file or enable Pageant in PuTTY.")
+    } else {
+        None
+    };
+    let identity = format!("putty\0{name}\0{host}\0{user}\0{port}");
+    SavedSession {
+        id: hex::encode(Sha256::digest(identity.as_bytes())),
+        name,
+        host,
+        user,
+        port,
+        source: SessionSource::Putty { auth },
+        issue,
+    }
+}
+
+fn putty_sessions() -> Vec<SavedSession> {
+    let mut sessions: Vec<_> = registry_sessions(PUTTY_REGISTRY, |name, key| {
+        let host = registry_text(key, "HostName").unwrap_or_default();
+        if name.eq_ignore_ascii_case("Default Settings")
+            || host.is_empty()
+            || registry_text(key, "Protocol").is_some_and(|s| !s.eq_ignore_ascii_case("ssh"))
+        {
+            return None;
+        }
+        let auth = PuttyAuth {
+            key: registry_text(key, "PublicKeyFile")
+                .filter(|s| !s.is_empty())
+                .map_or_else(String::new, |s| expand(&s).to_string_lossy().into_owned()),
+            try_agent: dword(key, "TryAgent").unwrap_or(1) != 0,
+        };
+        let advanced = dword(key, "ProxyMethod")
+            .or_else(|| dword(key, "ProxyType"))
+            .unwrap_or(0)
+            != 0
+            || ["SSHManualHostKeys", "LogHost", "DetachedCertificate"]
+                .iter()
+                .any(|setting| registry_text(key, setting).is_some_and(|s| !s.is_empty()))
+            || dword(key, "SshNoUserAuth").unwrap_or(0) != 0;
+        Some(putty_session(
+            name,
+            host.trim().to_owned(),
+            registry_text(key, "UserName").unwrap_or_default(),
+            dword(key, "PortNumber").unwrap_or(22),
+            auth,
+            advanced,
+        ))
+    })
+    .unwrap_or_default()
+    .into_iter()
+    .flatten()
+    .collect();
+    sessions.sort_by_key(|s| s.name.to_lowercase());
+    sessions
+}
+
+fn open_command(session: &SavedSession) -> Result<String> {
+    const OPTIONS: &str = "-timeout=15";
+    const SETTINGS: &str = "FSProtocol=2 PingType=1 PingIntervalSecs=30";
+    if let Some(issue) = session.issue {
+        return Err(RemoteError::new("SESSION", issue));
+    }
+    if let SessionSource::Putty { auth } = &session.source {
+        let host = putty_host(&session.host)
+            .ok_or_else(|| RemoteError::new("SESSION", "Invalid PuTTY host."))?;
+        let port = session.port;
+        let user = &session.user;
+        let key = if auth.key.is_empty() {
+            String::new()
+        } else {
+            format!("\"{}\"", auth.key)
+        };
+        let try_agent = u8::from(auth.try_agent);
+        // The URL uses the chosen SSH endpoint. Override WinSCP defaults that
+        // could otherwise change how a direct PuTTY profile connects.
+        return Ok(format!(
+            "open \"sftp://{host}:{port}/\" {OPTIONS} -username=\"{user}\" -password= -privatekey={key} -passphrase= -rawsettings {SETTINGS} ProxyMethod=0 Tunnel=0 TryAgent={try_agent} AgentFwd=0 SshNoUserAuth=0 AuthGSSAPI=0 LogicalHostName= Shell= SftpServer=",
+        ));
+    }
+    let name = &session.name;
+    if name.is_empty() || !script_value(name) || name.starts_with('-') {
+        return Err(RemoteError::new(
+            "SESSION",
+            "This saved session name cannot be used in a WinSCP script.",
+        ));
+    }
+    Ok(format!("open \"{name}\" {OPTIONS} -rawsettings {SETTINGS}"))
+}
+
 fn inspect(preferences: &Preferences) -> Result<Inventory> {
     let executable = detect_executable(preferences);
     let configs = ini_candidates(executable.as_deref(), preferences);
@@ -637,17 +796,12 @@ fn inspect(preferences: &Preferences) -> Result<Inventory> {
             .map_err(|_| RemoteError::new("WINSCP_INI", "Cannot read the selected WinSCP INI."))?;
         parse_ini(&bytes)?
     } else {
-        match registry_sites() {
-            Ok(sites) => sites,
-            Err(_) => {
-                warnings.push("No WinSCP session registry was found for this Windows user. Choose its INI file if WinSCP is portable.".into());
-                Vec::new()
-            }
-        }
+        registry_sites().unwrap_or_default()
     };
-    let sessions = sessions_from(sites, &source, executable.as_deref());
+    let mut sessions = sessions_from(sites, &source, executable.as_deref());
+    sessions.extend(putty_sessions());
     if sessions.is_empty() {
-        warnings.push("No saved SSH sessions were found in this source. Use the same Windows account as WinSCP, or choose its INI file.".into());
+        warnings.push("No saved SSH profiles found. Use the same Windows account as WinSCP or PuTTY, or select the WinSCP INI file.".into());
     }
     let version = executable.as_deref().and_then(file_version);
     let compatibility_error = executable.as_deref().and_then(|path| {
@@ -693,24 +847,13 @@ pub fn resolve(id: &str) -> Result<Connection> {
                 "The session source or details changed. Refresh the session list.",
             )
         })?;
-    if session.name.is_empty()
-        || session.name.chars().any(char::is_control)
-        || session.name.contains('"')
-        || session.name.starts_with('-')
-    {
-        return Err(RemoteError::new(
-            "SESSION",
-            "This saved session name cannot be used in a WinSCP script.",
-        ));
-    }
+    let open_command = open_command(&session)?;
     let executable = inventory
         .executable
         .ok_or_else(|| RemoteError::new("WINSCP_MISSING", "Locate WinSCP before connecting."))?;
     Ok(Connection {
-        name: session.name,
-        host: session.host,
-        user: session.user,
-        port: session.port,
+        id: session.id,
+        open_command,
         executable: PathBuf::from(executable),
         ini: if inventory.source == "Windows registry · current user" {
             None
@@ -804,6 +947,52 @@ pub fn choose(kind: &str, owner: usize) -> Result<Option<Inventory>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn putty_profile_opens_the_saved_endpoint_without_exposing_the_key_path() {
+        let profile = putty_session(
+            "Lab".into(),
+            "2001:db8::1".into(),
+            "δοκιμή".into(),
+            2222,
+            PuttyAuth {
+                key: r"C:\Keys\lab key.ppk".into(),
+                try_agent: false,
+            },
+            false,
+        );
+        let command = open_command(&profile).unwrap();
+        assert!(command.starts_with("open \"sftp://[2001:db8::1]:2222/\""));
+        assert!(command.contains("-username=\"δοκιμή\""));
+        assert!(command.contains(r#"-privatekey="C:\Keys\lab key.ppk""#));
+        assert!(command.contains("TryAgent=0"));
+        let json = serde_json::to_value(&profile).unwrap();
+        assert_eq!(json["source"], "putty");
+        assert!(!json.to_string().contains("lab key.ppk"));
+    }
+
+    #[test]
+    fn putty_import_rejects_advanced_profiles_and_invalid_command_values() {
+        for (host, user, advanced) in [
+            ("host.test", "alice", true),
+            ("host.test/path", "alice", false),
+            ("host.test", "alice\nclose", false),
+            ("host.test", "%IDENTITY%", false),
+        ] {
+            let profile = putty_session(
+                "Lab".into(),
+                host.into(),
+                user.into(),
+                22,
+                PuttyAuth {
+                    key: String::new(),
+                    try_agent: true,
+                },
+                advanced,
+            );
+            assert_eq!(open_command(&profile).unwrap_err().code, "SESSION");
+        }
+    }
     #[test]
     fn fixed_version_uses_bounded_bytes_without_alignment_assumptions() {
         let mut data = vec![0; 1 + std::mem::size_of::<VS_FIXEDFILEINFO>()];
@@ -878,7 +1067,14 @@ mod tests {
         };
         let inventory = inspect(&prefs).unwrap();
         assert_eq!(inventory.executable, Some(exe.display().to_string()));
-        assert_eq!(inventory.sessions.len(), 1);
+        assert_eq!(
+            inventory
+                .sessions
+                .iter()
+                .filter(|s| matches!(s.source, SessionSource::Winscp))
+                .count(),
+            1
+        );
         assert!(inventory
             .compatibility_error
             .unwrap()

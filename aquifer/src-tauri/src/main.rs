@@ -209,11 +209,18 @@ fn main() {
         let result = args.get(2).ok_or_else(worker_error).and_then(|session| {
             let state = Arc::new(remote::Operation::default());
             let inventory = winscp::inventory()?;
-            let chosen = inventory
-                .sessions
-                .iter()
-                .find(|s| s.id == *session || s.name == *session)
-                .ok_or_else(worker_error)?;
+            let mut named = inventory.sessions.iter().filter(|s| s.name == *session);
+            let chosen = inventory.sessions.iter().find(|s| s.id == *session);
+            let chosen = match (chosen, named.next(), named.next()) {
+                (Some(profile), _, _) | (None, Some(profile), None) => profile,
+                (None, Some(_), Some(_)) => {
+                    return Err(remote::RemoteError::new(
+                        "SESSION",
+                        "Multiple profiles have that name. Use the profile ID.",
+                    ));
+                }
+                _ => return Err(worker_error()),
+            };
             if args[1] == "--verify-status" {
                 let status = remote::server_status(state.acquire(None)?, &chosen.id)?;
                 return Ok(serde_json::json!({"passed": true, "status": status}));

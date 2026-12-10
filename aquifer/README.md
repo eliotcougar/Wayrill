@@ -1,11 +1,11 @@
-# Wayrill Aquifer 0.2.8
+# Wayrill Aquifer
 
 Aquifer manages Linux Xray servers over SSH using Wayrill graphs. It is part of the Wayrill source/bundle and can also be built and run separately as `wayrill-aquifer.exe`. It uses WebView2 and an installed WinSCP, without installing a local routing service, driver or VPN adapter. Install WinSCP separately, or extract its portable package with both `WinSCP.exe` and `WinSCP.com` in the same folder. Aquifer does not bundle or download WinSCP.
 
 ## Use
 
-1. Choose a saved WinSCP session. Settings → WinSCP setup selects a portable/custom executable or INI; credentials and host-key trust stay in WinSCP.
-2. Read server, or use File → New configuration. Discovery prefers xray.service and the standard config paths; other configurations remain selectable. File → Open supports local JSON/JSONC.
+1. On **Servers**, choose **Import servers**, then select **WinSCP** or **PuTTY**. Search by name or SSH address and check the profiles you want to manage. Drag cards by their grip or use the order buttons. Aquifer remembers the list and its order. Use **Settings → WinSCP setup** to select a portable executable or INI file.
+2. Choose **Open graph** on a server card. Discovery prefers `xray.service` and the standard config paths. Set a specific path in **Edit server** to open another file by default. **Refresh from server** rereads the file open in the graph. **File → Open Xray config…** supports local JSON/JSONC.
 3. The left node library adds nodes by click or drag. Simple outbounds/DNS servers edit in Properties; complex nodes use structured editors. Core settings controls native server options and the API. User sets connect to compatible inbound Users inputs.
 4. Stash contains outbounds, policy groups and proxy chains. Add to graph places hidden definitions; Locate on graph focuses existing cards.
 5. Check and server-side validation precede explicit Apply confirmation. Deployment backs up configuration and its companion and automatically restores them on failure. See [deployment](docs/CONFIG-DEPLOYMENT.md).
@@ -35,7 +35,25 @@ See the [Xray Nginx examples](https://github.com/XTLS/Xray-examples) and
 
 The Routing filter editor uses the same ordering controls as Wayrill. Drag a rule by its grip, or use Alt+Up/Down to reorder it; the first matching rule wins. Expand the domain or IP field for longer lists. The Outputs tab names and orders graph connections and selects their outbound or policy group. Changing a destination updates the rules using that output; deleting a used output asks before removing its rules. Display names and output order are saved in the companion file, keeping native Xray JSON free of editor metadata. Unmatched traffic continues to use Xray's first outbound.
 
-Server status provides Xray/service versions, reboot status, APT updates and confirmed maintenance actions. An existing root login is used directly; otherwise fixed administrative jobs use noninteractive sudo. Closing Aquifer does not cancel a submitted package/deployment job.
+**Refresh all** checks the saved servers for reboot requirements, replaced Xray
+executables, and installable updates from their cached APT indexes. **Server
+status** opens one server’s full status and maintenance controls. To refresh the
+APT indexes, use **Refresh package lists** in that dialog. An existing root
+login is used directly. Fixed administrative jobs otherwise use noninteractive
+sudo. Closing Aquifer does not cancel a submitted package or deployment job.
+
+Aquifer opens connections through WinSCP and reads the linked profile each time.
+PuTTY imports read SSH sessions saved by the current Windows user. Set an
+auto-login username and use Pageant or a configured private key file. Verify the
+server’s host key in WinSCP first. For a profile that uses a proxy, custom SSH
+settings, or authentication that needs an interactive prompt, set up and test a
+saved site in WinSCP, then import it from there. WinSCP can also
+[import PuTTY sites and cached host keys](https://winscp.net/eng/docs/ui_import).
+
+If you move or rename a profile or change its SSH address, choose **Relink
+profile** on the card and select the updated profile. The card keeps its name,
+order, and config path. Removing a card leaves the saved profile and remote
+configuration in place.
 
 ## Build from the Wayrill checkout
 
