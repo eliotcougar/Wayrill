@@ -43,6 +43,43 @@ pub struct ProcessSnapshot {
     observed_at: i64,
     image_buffer: Vec<u16>,
 }
+
+/// Timezone discovery can consume a recent complete native inventory from the
+/// TUN observer. It never owns the observer's native handles or policy state.
+#[derive(Default)]
+pub(crate) struct SharedInventory {
+    requested: std::sync::atomic::AtomicBool,
+    latest: std::sync::Mutex<Option<(std::time::Instant, std::sync::Arc<[ProcessInfo]>)>>,
+}
+
+impl SharedInventory {
+    pub(crate) fn publish(&self, observed_at: std::time::Instant, records: &[ProcessInfo]) {
+        use std::sync::atomic::Ordering;
+        if self.requested.swap(false, Ordering::AcqRel) {
+            // A process can exit during enumeration. Keep the final exit row
+            // so consumers do not recover an earlier live row for that PID.
+            let records = records.into();
+            let replaced = self.latest.lock().unwrap().replace((observed_at, records));
+            drop(replaced);
+        }
+    }
+
+    pub(crate) fn recent(&self) -> Option<std::sync::Arc<[ProcessInfo]>> {
+        self.requested
+            .store(true, std::sync::atomic::Ordering::Release);
+        self.latest
+            .lock()
+            .unwrap()
+            .as_ref()
+            .filter(|(observed_at, _)| observed_at.elapsed() <= std::time::Duration::from_secs(1))
+            .map(|(_, processes)| processes.clone())
+    }
+
+    pub(crate) fn clear(&self) {
+        let previous = self.latest.lock().unwrap().take();
+        drop(previous);
+    }
+}
 fn times(handle: &OwnedHandle) -> Result<(i64, i64)> {
     let (mut created, mut exited, mut kernel, mut user) = (
         FILETIME::default(),
@@ -195,6 +232,11 @@ pub fn normalize_image(image: &str) -> Option<String> {
     None
 }
 impl ProcessSnapshot {
+    pub(crate) fn retain_current(&mut self, is_current: impl Fn(ProcessKey) -> bool) {
+        self.processes
+            .retain(|_, tracked| is_current(tracked.info.key));
+    }
+
     pub fn live_key(&self, pid: u32) -> Option<ProcessKey> {
         let opened;
         let handle = match self.processes.get(&pid) {

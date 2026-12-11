@@ -1,6 +1,7 @@
 mod activation;
 mod activity;
 mod app_protection;
+mod attribution;
 mod browser_timezone;
 mod capture;
 mod diagnostics;
@@ -510,14 +511,20 @@ async fn run_service(
     };
     // Optional app presentation remains independent of routing activation and
     // recovery. Its actor never acquires the routing kernel lock.
-    let timezone = lock_state(&kernel)?.browser_timezone.clone();
+    let (timezone, attribution) = {
+        let state = lock_state(&kernel)?;
+        (
+            state.browser_timezone.clone(),
+            state.host_attribution.clone(),
+        )
+    };
     let timezone_root = std::env::current_exe()
         .map_err(|e| ApiError::io("Locate timezone adapter", e))?
         .parent()
         .unwrap()
         .to_path_buf();
     let _timezone = timezone
-        .start(timezone_root)
+        .start(timezone_root, attribution)
         .inspect_err(|error| {
             diagnostics::log("timezone", "warning", &error.message);
         })

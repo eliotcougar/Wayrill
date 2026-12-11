@@ -246,13 +246,13 @@ impl Manager {
         self.state.1.notify_one();
         Ok(records)
     }
-    pub fn start(&self, root: PathBuf) -> Result<Actor> {
+    pub fn start(&self, root: PathBuf, attribution: crate::attribution::Host) -> Result<Actor> {
         let manager = self.clone();
         let stop = Arc::new(AtomicBool::new(false));
         let stopped = stop.clone();
         let thread = thread::Builder::new()
             .name("application-timezones".into())
-            .spawn(move || reconcile::supervise(manager, root, stopped))
+            .spawn(move || reconcile::supervise(manager, root, stopped, attribution))
             .map_err(|e| ApiError::io("Start timezone supervisor", e))?;
         Ok(Actor {
             stop,

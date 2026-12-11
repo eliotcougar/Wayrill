@@ -7,11 +7,14 @@ use crate::{
     Error, Result,
 };
 use serde_json::{json, Value};
+use std::{fs::File, io::BufReader, os::windows::io::FromRawHandle, sync::Arc, thread};
 
 #[derive(Default)]
 pub struct Companion {
     applications: Option<TunApplications>,
-    timezones: crate::timezone::Scanner,
+    inventory: Arc<native::processes::SharedInventory>,
+    timezone_attached: bool,
+    standalone_timezone: crate::timezone::Scanner,
 }
 impl Companion {
     pub async fn command(
@@ -41,9 +44,10 @@ impl Companion {
                     serde_json::from_value(data["descriptors"].clone())?,
                 )?)?)
             }
-            "timezone.scan" => self
-                .timezones
-                .read(owner_sid(data)?, data["catalog"].as_bool().unwrap_or(false)),
+            "timezone.attach" => self.attach_timezone(data),
+            "timezone.scan" if self.applications.is_none() && !self.timezone_attached => {
+                scan_timezone(&mut self.standalone_timezone, data, &self.inventory)
+            }
             "policy.evaluate" => crate::policy::evaluate(data),
             "loopback.get" => {
                 let packages = native::packages::read(Some(owner_sid(data)?))?;
@@ -91,7 +95,7 @@ impl Companion {
                     return Err(Error::invalid("Attribution is already active."));
                 }
                 let input: TunInput = serde_json::from_value(data.clone())?;
-                let applications = TunApplications::start(input).await?;
+                let applications = TunApplications::start(input, self.inventory.clone()).await?;
                 let result = serde_json::to_value(applications.endpoint())?;
                 self.applications = Some(applications);
                 Ok(result)
@@ -115,7 +119,67 @@ impl Companion {
         }
         Ok(())
     }
+
+    fn attach_timezone(&mut self, data: &Value) -> Result<Value> {
+        #[derive(serde::Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct PipeHandles {
+            read: usize,
+            write: usize,
+        }
+        if self.timezone_attached {
+            return Err(Error::invalid("Timezone discovery is already attached."));
+        }
+        let PipeHandles { read, write } = serde_json::from_value(data.clone())?;
+        use windows_sys::Win32::Storage::FileSystem::{GetFileType, FILE_TYPE_PIPE};
+        // SAFETY: this command is private to the parent control pipe. Check
+        // that the parent supplied distinct pipe handles in our own table.
+        if read == write
+            || [read, write].into_iter().any(|handle| {
+                // SAFETY: GetFileType only queries the supplied handle value.
+                unsafe { GetFileType(handle as _) != FILE_TYPE_PIPE }
+            })
+        {
+            return Err(Error::invalid("Invalid timezone pipe handles."));
+        }
+        // SAFETY: the parent duplicates fresh pipe ends into this process for
+        // this one handoff. The new Files take sole ownership of those ends.
+        let (read, write) = unsafe {
+            (
+                File::from_raw_handle(read as _),
+                File::from_raw_handle(write as _),
+            )
+        };
+        let inventory = self.inventory.clone();
+        thread::Builder::new()
+            .name("Wayrill timezone discovery".into())
+            .spawn(move || {
+                let mut scanner = crate::timezone::Scanner::default();
+                let _ = crate::wire::serve(BufReader::new(read), write, |command, _| {
+                    if command.method != "timezone.scan" {
+                        return Err(Error::invalid("Unknown timezone discovery operation."));
+                    }
+                    scan_timezone(&mut scanner, command.data, &inventory)
+                });
+            })
+            .map_err(|error| Error::invalid(format!("Start timezone discovery: {error}")))?;
+        self.timezone_attached = true;
+        Ok(json!({}))
+    }
 }
+
+fn scan_timezone(
+    scanner: &mut crate::timezone::Scanner,
+    data: &Value,
+    inventory: &native::processes::SharedInventory,
+) -> Result<Value> {
+    scanner.read(
+        owner_sid(data)?,
+        data["catalog"].as_bool().unwrap_or(false),
+        inventory,
+    )
+}
+
 fn owner_sid(data: &Value) -> Result<&str> {
     data.get("ownerSid")
         .and_then(Value::as_str)

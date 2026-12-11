@@ -54,7 +54,7 @@ pub(super) fn compatible(key: &Value, next: &Value) -> bool {
 }
 
 pub(super) fn application_provider(
-    service: &Path,
+    host: &crate::attribution::Host,
     input: Option<Value>,
     options: Option<&sharing::Options>,
 ) -> Result<(Option<attribution::Provider>, Option<String>)> {
@@ -62,37 +62,49 @@ pub(super) fn application_provider(
     let mut endpoint = None;
     if let Some(input) = input {
         let nat_tag = input["natTag"].as_str().map(str::to_owned);
-        let root = service.join("attribution");
-        let mut provider = crate::capture::Worker::spawn_attribution(&root)?;
         let width = input["predicates"]
             .as_array()
             .ok_or_else(|| invalid("TUN application predicates are missing."))?
             .len()
             .div_ceil(4)
             .max(1);
-        let result = provider.call("applications.start", input.clone())?;
-        let port = result["port"]
-            .as_u64()
-            .filter(|p| (1..=65535).contains(p))
-            .ok_or_else(|| invalid("Invalid TUN metadata port."))?;
-        let secret = result["secret"]
-            .as_str()
-            .filter(|s| s.len() == 64 && s.bytes().all(|c| c.is_ascii_hexdigit()))
-            .ok_or_else(|| invalid("Invalid TUN metadata identity."))?;
-        if result["width"].as_u64() != Some(width as u64) {
-            return Err(invalid("TUN metadata width mismatch."));
-        }
-        endpoint = Some(format!("127.0.0.1:{port}:{secret}:{width}"));
-        if let Some(tag) = nat_tag {
-            if !matches!(tag.as_str(), "wr-n" | "wayrill-runtime-nat")
-                || result["natTag"].as_str() != Some(&tag)
-            {
-                return Err(invalid("Invalid NAT metadata scope."));
+        let provider = host.acquire()?;
+        let result = (|| {
+            let result = provider.route(
+                "applications.start",
+                input.clone(),
+                &std::sync::atomic::AtomicBool::new(false),
+            )?;
+            let port = result["port"]
+                .as_u64()
+                .filter(|p| (1..=65535).contains(p))
+                .ok_or_else(|| invalid("Invalid TUN metadata port."))?;
+            let secret = result["secret"]
+                .as_str()
+                .filter(|s| s.len() == 64 && s.bytes().all(|c| c.is_ascii_hexdigit()))
+                .ok_or_else(|| invalid("Invalid TUN metadata identity."))?;
+            if result["width"].as_u64() != Some(width as u64) {
+                return Err(invalid("TUN metadata width mismatch."));
             }
-            endpoint = endpoint.map(|endpoint| format!("{endpoint}:{tag}"));
-        }
+            let mut address = format!("127.0.0.1:{port}:{secret}:{width}");
+            if let Some(tag) = nat_tag {
+                if !matches!(tag.as_str(), "wr-n" | "wayrill-runtime-nat")
+                    || result["natTag"].as_str() != Some(&tag)
+                {
+                    return Err(invalid("Invalid NAT metadata scope."));
+                }
+                address.push(':');
+                address.push_str(&tag);
+            }
+            Ok((result, address))
+        })()
+        .inspect_err(|_| provider.stop_observer())?;
+        endpoint = Some(result.1);
         applications = Some(attribution::Provider::supervise(
-            root, provider, input, result,
+            host.clone(),
+            provider,
+            input,
+            result.0,
         )?);
     }
     if let Some(options) = options.filter(|options| options.ipv6) {
@@ -317,7 +329,11 @@ impl Manager {
             // Keep its authored checkpoint until replacement succeeds. A missing
             // provider invalidates reuse, including during candidate rollback.
             drop(self.applications.take());
-            application_provider(service, plan.applications.clone(), options.as_ref())?
+            application_provider(
+                &self.host_attribution,
+                plan.applications.clone(),
+                options.as_ref(),
+            )?
         };
         let control = crate::live::Control::for_worker(&plan.worker)?;
         let core = native::spawn_tun_with_token(

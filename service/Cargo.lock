@@ -1511,7 +1511,7 @@ dependencies = [
 
 [[package]]
 name = "wayrill-companion"
-version = "0.41.2"
+version = "0.41.3"
 dependencies = [
  "serde",
  "serde_json",
@@ -1524,7 +1524,7 @@ dependencies = [
 
 [[package]]
 name = "wayrill-diagnostics"
-version = "0.41.2"
+version = "0.41.3"
 dependencies = [
  "regex",
  "serde_json",
@@ -1532,7 +1532,7 @@ dependencies = [
 
 [[package]]
 name = "wayrill-ipc"
-version = "0.41.2"
+version = "0.41.3"
 dependencies = [
  "serde_json",
  "tokio",
@@ -1542,7 +1542,7 @@ dependencies = [
 
 [[package]]
 name = "wayrill-protocol"
-version = "0.41.2"
+version = "0.41.3"
 dependencies = [
  "serde",
  "serde_json",
@@ -1551,7 +1551,7 @@ dependencies = [
 
 [[package]]
 name = "wayrill-service"
-version = "0.41.2"
+version = "0.41.3"
 dependencies = [
  "aes-gcm",
  "base64 0.23.1",
@@ -1580,7 +1580,7 @@ dependencies = [
 
 [[package]]
 name = "wayrill-timezone"
-version = "0.41.2"
+version = "0.41.3"
 dependencies = [
  "serde",
  "serde_json",

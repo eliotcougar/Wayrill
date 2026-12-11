@@ -591,7 +591,10 @@ pub struct TunApplications {
     nat_cancellation: native::nat_sessions::Cancellation,
 }
 impl TunApplications {
-    pub async fn start(mut input: TunInput) -> Result<Self> {
+    pub(crate) async fn start(
+        mut input: TunInput,
+        inventory: Arc<native::processes::SharedInventory>,
+    ) -> Result<Self> {
         let binding = input.binding.take();
         let nat_tag = input.nat_tag.clone();
         let ambiguous_mask = input.ambiguous_mask.clone();
@@ -653,7 +656,7 @@ impl TunApplications {
             let run = || -> Result<()> {
                 source = Some(AttributionSource::default());
                 let source = source.as_mut().unwrap();
-                source.start_tun(worker_state.changed.clone())?;
+                source.start_tun(worker_state.changed.clone(), inventory)?;
                 observe_inventory(
                     &worker_state,
                     &mut worker_stop,

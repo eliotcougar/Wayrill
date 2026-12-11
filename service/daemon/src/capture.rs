@@ -4,8 +4,12 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
     collections::HashSet,
+    fs::File,
     io::{BufRead, BufReader, Write},
-    os::windows::{io::AsRawHandle, process::CommandExt},
+    os::windows::{
+        io::{AsRawHandle, FromRawHandle},
+        process::CommandExt,
+    },
     path::Path,
     process::{Child, Command, Stdio},
     sync::{
@@ -496,11 +500,56 @@ impl Worker {
     pub(crate) fn abort(mut self) {
         self.graceful_stop = false;
     }
-    pub(crate) fn stop_attribution(mut self) {
-        self.graceful_stop = false;
-        // The observer owns no packet routing. Ending the job can release its
-        // ETW lease even when the native inventory thread cannot unwind.
-        let _ = self.call_inner("stop", json!({}), None, Some(Duration::from_secs(1)));
+    pub(crate) fn stop_attribution(&mut self) -> Result<()> {
+        self.call_inner("stop", json!({}), None, Some(Duration::from_secs(1)))?;
+        Ok(())
+    }
+
+    pub(crate) fn timezone_pipes(&mut self) -> Result<(File, File)> {
+        use windows_sys::Win32::{
+            Foundation::{DuplicateHandle, DUPLICATE_SAME_ACCESS},
+            System::{Pipes::CreatePipe, Threading::GetCurrentProcess},
+        };
+        fn pipe() -> Result<(File, File)> {
+            let (mut read, mut write) = (std::ptr::null_mut(), std::ptr::null_mut());
+            // Default security attributes create non-inheritable handles.
+            if unsafe { CreatePipe(&mut read, &mut write, std::ptr::null(), 0) } == 0 {
+                return Err(crate::native::os_error("Create timezone pipe"));
+            }
+            Ok(unsafe { (File::from_raw_handle(read), File::from_raw_handle(write)) })
+        }
+        let (child_read, parent_write) = pipe()?;
+        let (parent_read, child_write) = pipe()?;
+        let duplicate = |file: &File| -> Result<usize> {
+            let mut handle = std::ptr::null_mut();
+            // Duplicate each end directly into this child only. A failed
+            // handoff is handled by terminating the newly spawned child.
+            if unsafe {
+                DuplicateHandle(
+                    GetCurrentProcess(),
+                    file.as_raw_handle(),
+                    self.child.as_raw_handle(),
+                    &mut handle,
+                    0,
+                    0,
+                    DUPLICATE_SAME_ACCESS,
+                )
+            } == 0
+            {
+                return Err(crate::native::os_error("Transfer timezone pipe"));
+            }
+            Ok(handle as usize)
+        };
+        let (read, write) = (duplicate(&child_read)?, duplicate(&child_write)?);
+        self.call("timezone.attach", json!({"read":read,"write":write}))?;
+        Ok((parent_read, parent_write))
+    }
+
+    pub(crate) fn running(&mut self) -> bool {
+        matches!(self.child.try_wait(), Ok(None))
+    }
+    pub(crate) fn usable(&mut self) -> bool {
+        self.synchronized && self.running()
     }
     pub(crate) fn call(&mut self, method: &str, data: Value) -> Result<Value> {
         self.call_inner(method, data, None, None)
@@ -561,6 +610,16 @@ impl Worker {
         let response = (|| {
             let started = Instant::now();
             let deadline = started + response_timeout;
+            // A Stop may arrive during a perfectly healthy poll. Give that
+            // read-only reply a short window to drain before aborting the job.
+            let mut wait = WorkerWait::new(
+                stop,
+                if method == "applications.status" {
+                    Duration::from_secs(1)
+                } else {
+                    Duration::ZERO
+                },
+            );
             self.input.try_send((self.sequence, frame)).map_err(|_| {
                 ApiError::new("CAPTURE_ERROR", "Capture request writer is unavailable.")
             })?;
@@ -568,14 +627,13 @@ impl Worker {
                 &self.written,
                 self.sequence,
                 started + response_timeout.min(Duration::from_secs(15)),
-                stop,
+                &mut wait,
             )?;
             let mut deadline = deadline;
             loop {
-                let response = wait_worker(
+                let response = wait.receive(
                     &self.output,
                     deadline,
-                    stop,
                     "Capture worker stopped responding; the mutation outcome must be reconciled.",
                 )??;
                 if let Some(progress) = worker_progress(&response, self.sequence, method)? {
@@ -655,12 +713,11 @@ fn wait_written(
     written: &mpsc::Receiver<(u64, Result<()>)>,
     sequence: u64,
     deadline: Instant,
-    stop: Option<&AtomicBool>,
+    wait: &mut WorkerWait<'_>,
 ) -> Result<()> {
-    let (id, result) = wait_worker(
+    let (id, result) = wait.receive(
         written,
         deadline,
-        stop,
         "Capture request write timed out or disconnected.",
     )?;
     if id != sequence {
@@ -671,29 +728,63 @@ fn wait_written(
     }
     result
 }
-fn wait_worker<T>(
+pub(crate) fn wait_worker<T>(
     receiver: &mpsc::Receiver<T>,
     deadline: Instant,
     stop: Option<&AtomicBool>,
     message: &str,
 ) -> Result<T> {
-    loop {
-        if stop.is_some_and(|signal| signal.load(Ordering::Acquire)) {
-            return Err(ApiError::new(
-                "CANCELLED",
-                "The attribution worker is being retired.",
-            ));
+    WorkerWait::new(stop, Duration::ZERO).receive(receiver, deadline, message)
+}
+
+struct WorkerWait<'a> {
+    stop: Option<&'a AtomicBool>,
+    grace: Duration,
+    stop_at: Option<Instant>,
+}
+
+impl<'a> WorkerWait<'a> {
+    fn new(stop: Option<&'a AtomicBool>, grace: Duration) -> Self {
+        Self {
+            stop,
+            grace,
+            stop_at: None,
         }
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        let wait = if stop.is_some() {
-            remaining.min(Duration::from_millis(50))
-        } else {
-            remaining
-        };
-        match receiver.recv_timeout(wait) {
-            Ok(value) => return Ok(value),
-            Err(mpsc::RecvTimeoutError::Timeout) if wait < remaining => continue,
-            Err(_) => return Err(ApiError::new("CAPTURE_ERROR", message)),
+    }
+
+    fn receive<T>(
+        &mut self,
+        receiver: &mpsc::Receiver<T>,
+        deadline: Instant,
+        message: &str,
+    ) -> Result<T> {
+        loop {
+            let now = Instant::now();
+            let mut end = deadline;
+            if self
+                .stop
+                .is_some_and(|signal| signal.load(Ordering::Acquire))
+            {
+                let stop_at = *self.stop_at.get_or_insert(now + self.grace);
+                if now >= stop_at {
+                    return Err(ApiError::new(
+                        "CANCELLED",
+                        "The attribution worker is being retired.",
+                    ));
+                }
+                end = end.min(stop_at);
+            }
+            let remaining = end.saturating_duration_since(now);
+            let wait = if self.stop.is_some() {
+                remaining.min(Duration::from_millis(50))
+            } else {
+                remaining
+            };
+            match receiver.recv_timeout(wait) {
+                Ok(value) => return Ok(value),
+                Err(mpsc::RecvTimeoutError::Timeout) if wait < remaining => continue,
+                Err(_) => return Err(ApiError::new("CAPTURE_ERROR", message)),
+            }
         }
     }
 }
@@ -781,12 +872,47 @@ mod tests {
     fn stalled_capture_writes_and_stale_acknowledgements_are_bounded() {
         let (sender, written) = mpsc::sync_channel(1);
         let start = Instant::now();
-        assert!(wait_written(&written, 1, start + Duration::from_millis(20), None).is_err());
+        let mut wait = WorkerWait::new(None, Duration::ZERO);
+        assert!(wait_written(&written, 1, start + Duration::from_millis(20), &mut wait).is_err());
         assert!(start.elapsed() < Duration::from_secs(1));
         sender.send((1, Ok(()))).unwrap();
-        assert!(wait_written(&written, 2, Instant::now() + Duration::from_secs(1), None).is_err());
+        assert!(wait_written(
+            &written,
+            2,
+            Instant::now() + Duration::from_secs(1),
+            &mut wait
+        )
+        .is_err());
         sender.send((3, Ok(()))).unwrap();
-        assert!(wait_written(&written, 3, Instant::now() + Duration::from_secs(1), None).is_ok());
+        assert!(wait_written(
+            &written,
+            3,
+            Instant::now() + Duration::from_secs(1),
+            &mut wait
+        )
+        .is_ok());
+    }
+    #[test]
+    fn cancelled_health_poll_can_drain_its_ack_and_reply_on_one_deadline() {
+        let stopped = AtomicBool::new(true);
+        let deadline = Instant::now() + Duration::from_secs(15);
+        let (acks, written) = mpsc::channel();
+        let (replies, read) = mpsc::channel();
+        acks.send((5, Ok(()))).unwrap();
+        replies
+            .send(json!({"id":5,"ok":true,"result":{"state":"running"}}))
+            .unwrap();
+        let mut wait = WorkerWait::new(Some(&stopped), Duration::from_secs(1));
+        wait_written(&written, 5, deadline, &mut wait).unwrap();
+        let stop_at = wait.stop_at.unwrap();
+        let response = wait.receive(&read, deadline, "No reply").unwrap();
+        validate_worker_response(&response, 5).unwrap();
+        assert_eq!(wait.stop_at, Some(stop_at));
+        wait.stop_at = Some(Instant::now());
+        assert_eq!(
+            wait.receive(&read, deadline, "No reply").unwrap_err().code,
+            "CANCELLED"
+        );
     }
     #[test]
     fn progress_is_typed_correlated_and_only_valid_for_native_sharing() {

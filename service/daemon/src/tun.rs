@@ -1876,6 +1876,7 @@ pub struct Manager {
     adapter_settings: Option<Value>,
     uplink: Option<String>,
     uplink_guard: Option<uplink_guard::Guard>,
+    host_attribution: crate::attribution::Host,
     applications: Option<attribution::Provider>,
     sharing: sharing::Manager,
     keeper: Option<keeper::Client>,
@@ -1885,7 +1886,11 @@ pub struct Manager {
     shared_worker: Option<Value>,
 }
 impl Manager {
-    pub fn new(data: &Path, worker_root: std::path::PathBuf) -> Result<Self> {
+    pub fn new(
+        data: &Path,
+        worker_root: std::path::PathBuf,
+        host_attribution: crate::attribution::Host,
+    ) -> Result<Self> {
         // Recovery can disable retained host capture. Contain private DNS
         // delivery before removing that protection, even after both owners died.
         // Missing hardware must leave recovery available without retiring any
@@ -1908,6 +1913,7 @@ impl Manager {
             adapter_settings: None,
             uplink: None,
             uplink_guard: None,
+            host_attribution,
             applications: None,
             sharing: sharing::Manager::new(data, worker_root)?,
             keeper: None,
@@ -2274,8 +2280,11 @@ impl Manager {
         plan.worker["inbounds"][0]["settings"]["name"] = json!(adapter.name);
         let token = scoped_token()?;
         let service = exe.parent().unwrap().parent().unwrap();
-        let (applications, endpoint) =
-            update::application_provider(service, plan.applications.take(), options.as_ref())?;
+        let (applications, endpoint) = update::application_provider(
+            &self.host_attribution,
+            plan.applications.take(),
+            options.as_ref(),
+        )?;
         let worker_exe = worker_executable(service)?;
         let control = crate::live::Control::for_worker(&plan.worker)?;
         let core = native::spawn_tun_with_token(
@@ -2603,8 +2612,12 @@ mod tests {
             }),
         )
         .unwrap();
-        let mut manager = Manager::new(&data, data.clone())
-            .expect("Missing hardware must not prevent the service from opening its recovery API");
+        let mut manager = Manager::new(
+            &data,
+            data.clone(),
+            crate::attribution::Host::new(data.clone()),
+        )
+        .expect("Missing hardware must not prevent the service from opening its recovery API");
         assert_eq!(
             manager.status()["adapterRecoveryError"]["code"],
             "TUN_UPLINK_UNAVAILABLE"

@@ -69,7 +69,9 @@ struct Reconciler {
     manager: Manager,
     root: PathBuf,
     stop: Arc<AtomicBool>,
-    worker: Option<crate::capture::Worker>,
+    attribution: crate::attribution::Host,
+    worker: Option<Arc<crate::attribution::Instance>>,
+    standalone: Option<crate::capture::Worker>,
     applied: BTreeMap<(u32, u64), Applied>,
     // Off still needs one full reconciliation of processes that could have
     // survived a policy change or service restart. Future launches are native.
@@ -80,12 +82,19 @@ struct Reconciler {
     detected: BTreeMap<String, Option<crate::timezone_startup::Target>>,
 }
 impl Reconciler {
-    fn new(manager: Manager, root: PathBuf, stop: Arc<AtomicBool>) -> Self {
+    fn new(
+        manager: Manager,
+        root: PathBuf,
+        stop: Arc<AtomicBool>,
+        attribution: crate::attribution::Host,
+    ) -> Self {
         Self {
             manager,
             root,
             stop,
+            attribution,
             worker: None,
+            standalone: None,
             applied: BTreeMap::new(),
             idle_revision: None,
             startup: BTreeMap::new(),
@@ -328,13 +337,13 @@ impl Reconciler {
         leased: bool,
         statuses: &mut BTreeMap<String, Value>,
     ) -> Result<()> {
-        let targets = &mut self.targets;
         let revision = records.values().map(|r| r.revision).max().unwrap_or(0);
         // Enabled policies always watch for new processes and image versions.
         // Once Off has been reconciled, discovery only serves an open editor.
         let enabled = records.values().any(|r| r.policy.mode != "off");
         if !leased && !enabled && (records.is_empty() || self.idle_revision == Some(revision)) {
             self.worker.take();
+            self.stop_standalone();
             let mut state = self
                 .manager
                 .state
@@ -345,15 +354,8 @@ impl Reconciler {
             state.error = None;
             return Ok(());
         }
-        if self.worker.is_none() {
-            self.worker = Some(crate::capture::Worker::spawn_attribution(
-                &self.root.join("attribution"),
-            )?);
-        }
-        let inventory = self.worker.as_mut().unwrap().call(
-            "timezone.scan",
-            json!({"ownerSid":self.manager.owner,"catalog":catalog}),
-        )?;
+        let inventory = self.scan_inventory(catalog)?;
+        let targets = &mut self.targets;
         let processes = inventory["processes"]
             .as_array()
             .cloned()
@@ -500,21 +502,69 @@ impl Reconciler {
         });
         Ok(())
     }
+
+    fn scan_inventory(&mut self, catalog: bool) -> Result<Value> {
+        if self.worker.as_ref().is_none_or(|worker| !worker.running()) {
+            self.worker = Some(self.attribution.acquire()?);
+        }
+        let shared =
+            self.worker
+                .as_ref()
+                .unwrap()
+                .scan_timezones(&self.manager.owner, catalog, &self.stop);
+        match shared {
+            Ok(inventory) => {
+                self.stop_standalone();
+                return Ok(inventory);
+            }
+            Err(error) if error.code == crate::attribution::TIMEZONE_LANE_UNAVAILABLE => {}
+            Err(error) => return Err(error),
+        }
+        if self
+            .standalone
+            .as_mut()
+            .is_none_or(|worker| !worker.usable())
+        {
+            self.stop_standalone();
+            self.standalone = Some(self.attribution.spawn_timezone_fallback()?);
+            crate::diagnostics::log(
+                "timezone",
+                "warning",
+                "Using an independent helper until the shared timezone channel recovers.",
+            );
+        }
+        self.standalone.as_mut().unwrap().call_until_stopped(
+            "timezone.scan",
+            json!({"ownerSid":self.manager.owner,"catalog":catalog}),
+            &self.stop,
+        )
+    }
+
+    fn stop_standalone(&mut self) {
+        if let Some(helper) = self.standalone.take() {
+            // This child only reads inventory and owns no routing or settings.
+            helper.abort();
+        }
+    }
 }
 fn is_current(manager: &Manager, stop: &AtomicBool, records: &Arc<Records>) -> Result<bool> {
     // Let a native operation already in progress finish. Before the next one,
     // check that the saved intent still matches the pass that planned it.
     Ok(!stop.load(Ordering::Acquire) && Arc::ptr_eq(records, &manager.records()?))
 }
-pub(super) fn supervise(manager: Manager, root: PathBuf, stop: Arc<AtomicBool>) {
-    let mut runtime = Reconciler::new(manager, root, stop);
+pub(super) fn supervise(
+    manager: Manager,
+    root: PathBuf,
+    stop: Arc<AtomicBool>,
+    attribution: crate::attribution::Host,
+) {
+    let mut runtime = Reconciler::new(manager, root, stop, attribution);
     while !runtime.stop.load(Ordering::Acquire) {
         if let Err(error) = runtime.step(
             Instant::now(),
             crate::timezone_startup::targets,
             Reconciler::processes,
         ) {
-            runtime.worker.take();
             let mut state = runtime
                 .manager
                 .state
@@ -607,7 +657,12 @@ mod tests {
             crate::tun::random_id().unwrap()
         ));
         let manager = Manager::new(path, "test-owner");
-        let mut reconciler = Reconciler::new(manager.clone(), PathBuf::new(), Arc::default());
+        let mut reconciler = Reconciler::new(
+            manager.clone(),
+            PathBuf::new(),
+            Arc::default(),
+            crate::attribution::Host::new(PathBuf::new()),
+        );
         let passes = Cell::new(0);
         let live =
             |_: &mut Reconciler, _: &Arc<Records>, _, _, statuses: &mut BTreeMap<String, Value>| {

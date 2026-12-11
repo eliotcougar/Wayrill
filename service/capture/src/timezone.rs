@@ -2,12 +2,12 @@
 //! Cached owner-scoped process discovery, shared with the attribution worker.
 use crate::{
     native::{self, owned_handle, read_wide},
-    process::ProcessKey,
+    process::{ProcessInfo, ProcessKey},
     Result,
 };
 use serde_json::{json, Value};
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{hash_map::Entry, HashMap, HashSet},
     os::windows::io::AsRawHandle,
     path::Path,
     ptr,
@@ -33,10 +33,11 @@ pub struct Scanner {
     hosts: HashMap<ProcessKey, Value>,
     owner: String,
 }
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct OwnedApplication {
     session: u32,
     package_application: bool,
+    package: Option<std::sync::Arc<str>>,
     role: Role,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -48,28 +49,48 @@ enum Role {
     WebView,
 }
 impl Scanner {
-    pub fn read(&mut self, owner: &str, catalog: bool) -> Result<Value> {
+    pub(crate) fn read(
+        &mut self,
+        owner: &str,
+        catalog: bool,
+        shared: &native::processes::SharedInventory,
+    ) -> Result<Value> {
         if self.owner != owner {
             self.sessions.clear();
             self.hosts.clear();
             self.owner = owner.into();
         }
-        let processes = self.snapshot.read(true)?;
+        let recent = shared.recent();
+        let borrowed = recent.is_some();
+        let processes: std::sync::Arc<[ProcessInfo]> = match recent {
+            Some(processes) => processes,
+            None => self.snapshot.read(false)?.into(),
+        };
         let by_pid = processes
             .iter()
             .map(|process| (process.key.pid, process))
             .collect::<HashMap<_, _>>();
+        let is_current = |key: ProcessKey| {
+            by_pid
+                .get(&key.pid)
+                .is_some_and(|process| process.key == key && process.exited.is_none())
+        };
+        if borrowed {
+            // The scanner may use shared snapshots for hours without another
+            // private read. Release handles to generations that have gone away.
+            self.snapshot.retain_current(is_current);
+        }
         let mut present = HashSet::new();
         let mut result = Vec::new();
-        for process in processes.iter().filter(|p| p.exited.is_none()) {
+        for process in processes
+            .iter()
+            .filter(|p| p.exited.is_none() && is_current(p.key))
+        {
             present.insert(process.key);
             let Some(path) = &process.path else {
                 continue;
             };
-            let session = *self
-                .sessions
-                .entry(process.key)
-                .or_insert_with(|| owner_session(process.key, owner, path));
+            let session = self.application(process.key, owner, path);
             if let Some(application) = session {
                 // Chromium sends timezone changes from its browser process to
                 // renderers. Electron's filename is app-specific; identify the
@@ -110,19 +131,16 @@ impl Scanner {
                         .filter(|p| p.exited.is_none() && p.key.started <= process.key.started)
                     {
                         if let Some(parent_path) = &parent.path {
-                            let host = *self
-                                .sessions
-                                .entry(parent.key)
-                                .or_insert_with(|| owner_session(parent.key, owner, parent_path));
+                            let host = self.application(parent.key, owner, parent_path);
                             if let Some(host) = host.filter(|h| h.session == application.session) {
                                 // Keep the proven host identity until the engine
                                 // exits, so Off still works if the host exits first.
-                                self.hosts.insert(process.key, json!({"path":parent_path,"package":parent.package.as_ref().filter(|_| host.package_application)}));
+                                self.hosts.insert(process.key, json!({"path":parent_path,"package":host.package.as_deref().filter(|_| host.package_application)}));
                             }
                         }
                     }
                 }
-                result.push(json!({"pid":process.key.pid,"created":process.key.started as u64,"path":path,"session":application.session,"package":process.package,"packageApplication":application.package_application,"host":self.hosts.get(&process.key),"nodeRuntime":application.role == Role::Node}));
+                result.push(json!({"pid":process.key.pid,"created":process.key.started as u64,"path":path,"session":application.session,"package":application.package.as_deref(),"packageApplication":application.package_application,"host":self.hosts.get(&process.key),"nodeRuntime":application.role == Role::Node}));
             }
         }
         self.sessions.retain(|key, _| present.contains(key));
@@ -140,12 +158,36 @@ impl Scanner {
         }
         Ok(value)
     }
+
+    fn application(
+        &mut self,
+        key: ProcessKey,
+        owner: &str,
+        path: &str,
+    ) -> Option<OwnedApplication> {
+        let application = match self.sessions.entry(key) {
+            Entry::Vacant(entry) => entry.insert(owner_session(key, owner, path)),
+            Entry::Occupied(entry) => {
+                let application = entry.into_mut();
+                if let Some(owned) = application.as_mut().filter(|owned| owned.package.is_none()) {
+                    // A failed package query is transient. Keep the proven
+                    // process role, but retry the missing package identity.
+                    owned.package = owned_interactive_process(key, owner)
+                        .and_then(|(_, process)| native::processes::package_family(&process))
+                        .map(std::sync::Arc::from);
+                }
+                application
+            }
+        };
+        application.clone()
+    }
 }
 fn owner_session(key: ProcessKey, owner: &str, path: &str) -> Option<OwnedApplication> {
     let (session, process) = owned_interactive_process(key, owner)?;
     Some(OwnedApplication {
         session,
         package_application: package_application(process.as_raw_handle(), path),
+        package: native::processes::package_family(&process).map(std::sync::Arc::from),
         role: arguments(process.as_raw_handle()).map_or(Role::Unknown, |args| role(path, &args)),
     })
 }
@@ -179,6 +221,7 @@ fn owned_interactive_process(
             &mut user,
         ) == 0
             || native::filetime(created) != key.started
+            || native::filetime(exited) != 0
         {
             return None;
         }

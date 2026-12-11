@@ -128,6 +128,7 @@ struct StopInput {
 }
 pub struct Kernel {
     pub(crate) browser_timezone: crate::browser_timezone::Manager,
+    pub(crate) host_attribution: crate::attribution::Host,
     protection: crate::app_protection::Manager,
     pool_loopback: crate::pool_device::Loopback,
     private_forwarding: crate::private_forwarding::Manager,
@@ -691,7 +692,9 @@ impl Kernel {
         } else {
             session.acknowledge()?;
         }
+        let host_attribution = crate::attribution::Host::new(base.join("attribution"));
         let mut kernel = Self {
+            host_attribution: host_attribution.clone(),
             browser_timezone: crate::browser_timezone::Manager::new(
                 data.join("browser-timezones.json"),
                 &owner,
@@ -741,7 +744,7 @@ impl Kernel {
             core: None,
             fake_dns: None,
             fake_dns_usage: None,
-            tun: crate::tun::Manager::new(&data, base.join("attribution"))?,
+            tun: crate::tun::Manager::new(&data, base.join("attribution"), host_attribution)?,
             observation: None,
             statistics,
             statistics_bridge: None,

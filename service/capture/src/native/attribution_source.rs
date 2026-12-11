@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-only
 use super::{
-    clock, owners, process_events::ProcessEvents, processes::ProcessSnapshot, service_catalog,
+    clock, owners,
+    process_events::ProcessEvents,
+    processes::{ProcessSnapshot, SharedInventory},
+    service_catalog,
 };
 use crate::{
     attribution::AttributionSnapshot,
@@ -34,6 +37,7 @@ pub(crate) fn inventory_retry(error: &Error, attempt: usize) -> Option<std::time
 pub struct AttributionSource {
     processes: ProcessSnapshot,
     tree: ProcessTree,
+    inventory: Option<Arc<SharedInventory>>,
 
     process_events: Option<ProcessEvents>,
     last_process_read: u64,
@@ -48,6 +52,7 @@ impl Default for AttributionSource {
         Self {
             processes: ProcessSnapshot::default(),
             tree: ProcessTree::new(None, []),
+            inventory: None,
 
             process_events: None,
             last_process_read: 0,
@@ -60,12 +65,17 @@ impl Default for AttributionSource {
     }
 }
 impl AttributionSource {
-    pub fn start_tun(&mut self, changed: Arc<Notify>) -> Result<()> {
+    pub(crate) fn start_tun(
+        &mut self,
+        changed: Arc<Notify>,
+        inventory: Arc<SharedInventory>,
+    ) -> Result<()> {
         if self.process_events.is_some() {
             return Err(Error::invalid("Attribution observation already active."));
         }
         super::observation::enable()?;
         self.process_events = Some(ProcessEvents::open(changed)?);
+        self.inventory = Some(inventory);
         self.last_process_read = 0;
         Ok(())
     }
@@ -122,6 +132,7 @@ impl AttributionSource {
             || reconcile
             || has_packages && !self.read_packages;
         if read_processes {
+            let observed_at = std::time::Instant::now();
             let inventory = match self.processes.read(has_packages) {
                 Ok(inventory) => inventory,
                 Err(error) => {
@@ -131,6 +142,9 @@ impl AttributionSource {
                     self.processes = ProcessSnapshot::default();
                     self.last_process_read = 0;
                     self.last_service_read = 0;
+                    if let Some(shared) = &self.inventory {
+                        shared.clear();
+                    }
 
                     if let Some(events) = events {
                         self.tree.ingest(events.items);
@@ -138,6 +152,9 @@ impl AttributionSource {
                     return Err(error);
                 }
             };
+            if let Some(shared) = &self.inventory {
+                shared.publish(observed_at, &inventory);
+            }
             updates.extend(inventory);
             self.last_process_read = read_at;
             self.read_packages = has_packages;
@@ -239,6 +256,9 @@ impl AttributionSource {
         )
     }
     pub fn close(&mut self) -> Result<()> {
+        if let Some(inventory) = self.inventory.take() {
+            inventory.clear();
+        }
         let processes = self
             .process_events
             .take()

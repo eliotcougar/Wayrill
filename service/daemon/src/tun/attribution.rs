@@ -1,10 +1,9 @@
 //! A failed observer must never retire the TUN adapter or its capture routes.
 //! Xray keeps rejecting new flows until the replacement proves their ownership
 //! over the same authenticated loopback endpoint.
-use crate::capture::Worker;
+use crate::attribution::{Host, Instance};
 use serde_json::{json, Value};
 use std::{
-    path::PathBuf,
     sync::{
         atomic::{AtomicBool, Ordering},
         mpsc, Arc, Mutex,
@@ -26,8 +25,8 @@ pub(super) struct Provider {
 
 impl Provider {
     pub(super) fn supervise(
-        root: PathBuf,
-        worker: Worker,
+        host: Host,
+        worker: Arc<Instance>,
         mut input: Value,
         binding: Value,
     ) -> Result<Self> {
@@ -37,6 +36,7 @@ impl Provider {
         let state = Arc::new(Mutex::new(None));
         let signal = cancelled.clone();
         let status = state.clone();
+        let cleanup = worker.clone();
         let thread = thread::Builder::new()
             .name("wayrill-tun-attribution".into())
             .spawn(move || {
@@ -46,7 +46,7 @@ impl Provider {
                 let mut recovering = false;
                 while matches!(wake.recv_timeout(if worker.is_some() { POLL } else { retry }), Err(mpsc::RecvTimeoutError::Timeout)) {
                     let failure = if let Some(active) = worker.as_mut() {
-                        match active.call_until_stopped("applications.status", json!({}), &signal) {
+                        match active.route("applications.status", json!({}), &signal) {
                             Ok(reply) if reply["state"] == "running" => {
                                 if healthy_since.elapsed() >= MAX_RETRY {
                                     retry = POLL;
@@ -57,14 +57,14 @@ impl Provider {
                             Err(error) => error,
                         }
                     } else {
-                        match Worker::spawn_attribution(&root).and_then(|mut candidate| {
-                            let actual = candidate.call_until_stopped("applications.start", input.clone(), &signal)?;
-                            if actual != binding {
-                                candidate.abort();
-                                return Err(ApiError::new(
-                                    "TUN_ATTRIBUTION_FAILED",
-                                    "The replacement observer did not retain its authenticated endpoint.",
-                                ));
+                        match host.acquire().and_then(|candidate| {
+                            let result = candidate.route("applications.start", input.clone(), &signal)
+                                .and_then(|actual| if actual == binding { Ok(()) } else {
+                                    Err(ApiError::new("TUN_ATTRIBUTION_FAILED", "The replacement observer did not retain its authenticated endpoint."))
+                                });
+                            if let Err(error) = result {
+                                candidate.stop_observer();
+                                return Err(error);
                             }
                             Ok(candidate)
                         }) {
@@ -95,14 +95,17 @@ impl Provider {
                     if let Some(old) = worker.take() {
                         // A stale native reader may be stuck in a system call.
                         // Retire its whole job before starting a new observer.
-                        old.abort();
+                        old.retire();
                     }
                 }
                 if let Some(last) = worker {
-                    last.stop_attribution();
+                    last.stop_observer();
                 }
             })
-            .map_err(|error| ApiError::io("Start TUN attribution supervisor", error))?;
+            .map_err(|error| {
+                cleanup.stop_observer();
+                ApiError::io("Start TUN attribution supervisor", error)
+            })?;
         Ok(Self {
             stop,
             cancelled,
