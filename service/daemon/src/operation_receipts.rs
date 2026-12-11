@@ -18,7 +18,10 @@ fn preparation_lifetime(method: &str) -> Duration {
     Duration::from_secs(
         if matches!(
             method,
-            "config.apply" | "config.applyAndStart" | "config.refreshOutbounds"
+            "config.apply"
+                | "config.applyAndStart"
+                | "config.rebuildRouting"
+                | "config.refreshOutbounds"
         ) {
             600
         } else {
@@ -35,6 +38,7 @@ pub fn tracks_routing(method: &str) -> bool {
             | "core.stop"
             | "config.apply"
             | "config.applyAndStart"
+            | "config.rebuildRouting"
             | "config.refreshOutbounds"
     )
 }

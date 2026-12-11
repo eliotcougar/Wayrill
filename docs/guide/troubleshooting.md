@@ -20,6 +20,23 @@ Check finds graph problems, Validate checks the generated configuration, outboun
 tests exercise a server path, and a real app request checks capture plus routing.
 A Windows “Internet available” indicator is not a substitute for these checks.
 
+## Rebuild after a failed recovery
+
+If Stop and Start cannot get past an interrupted activation or upgrade, open
+the working graph you want to use. In **Service → Run graph…**, choose
+**Rebuild routing…**. Wayrill validates the graph, backs up the old runtime
+state and recreates its capture adapters before starting that graph. Your
+editor graphs and Stash are kept.
+
+This repair interrupts connections and clears Wayrill's stale traffic-leak
+filters. If the replacement fails after teardown, routing stays stopped and the
+previous profile is available for a manual Start if it is valid. The same
+recovery applies if the service is interrupted while activating the replacement.
+Affected applications can connect directly during the repair. Use it from the
+local desktop if Wayrill carries your remote session. The selected
+graph still needs a usable uplink and working outbounds. If the service is
+offline, repair the Wayrill installation first so it can accept the graph.
+
 ## TUN is running, but sites do not open
 
 1. Open the TUN node and verify its **Uplink**. A named adapter must exist and

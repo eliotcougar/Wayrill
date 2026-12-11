@@ -761,6 +761,19 @@ impl Manager {
         }
         cleanup.finish()
     }
+    pub fn retire_incompatible_bindings(&mut self, config: &Value) -> Result<()> {
+        let mut cleanup = crate::lifecycle::Cleanup::default();
+        for (channel, lease) in self.leases()? {
+            if lease
+                .request
+                .as_ref()
+                .is_some_and(|request| build(request, &lease.applied, config).is_err())
+            {
+                cleanup.record(channel_name(channel), self.restore(channel));
+            }
+        }
+        cleanup.finish()
+    }
     pub fn reapply(&mut self, requests: &[Request], config: &Value) -> Result<()> {
         let leases = self.leases()?;
         for request in requests {

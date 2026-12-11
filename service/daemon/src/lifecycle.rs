@@ -72,6 +72,7 @@ pub enum SharingExit {
 pub enum Retirement {
     Shutdown(ServiceExit),
     Stop(SharingExit),
+    Rebuild,
     Replace(NetworkChange, SharingExit),
     Fault(Fault),
 }
@@ -81,7 +82,7 @@ impl Retirement {
             Self::Stop(sharing) => sharing,
             Self::Replace(_, SharingExit::Disable) => SharingExit::Disable,
             Self::Replace(_, _) => SharingExit::Suspend,
-            Self::Fault(_) | Self::Shutdown(_) => SharingExit::Suspend,
+            Self::Fault(_) | Self::Shutdown(_) | Self::Rebuild => SharingExit::Suspend,
         }
     }
     pub fn restore_settings(self) -> bool {
@@ -96,7 +97,13 @@ impl Retirement {
     pub fn release_fake_dns(self) -> bool {
         matches!(
             self,
-            Self::Stop(_) | Self::Shutdown(_) | Self::Fault(Fault::FakeDns)
+            Self::Stop(_) | Self::Rebuild | Self::Shutdown(_) | Self::Fault(Fault::FakeDns)
+        )
+    }
+    pub fn arm_app_protection(self) -> bool {
+        !matches!(
+            self,
+            Self::Stop(_) | Self::Rebuild | Self::Shutdown(ServiceExit::Stop)
         )
     }
 }

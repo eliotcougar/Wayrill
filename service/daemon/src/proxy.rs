@@ -809,6 +809,20 @@ impl ProxyManager {
         );
         cleanup.finish()
     }
+    pub fn retire_incompatible_bindings(&mut self, config: &Value) -> Result<()> {
+        let mut cleanup = crate::lifecycle::Cleanup::default();
+        if storage::read::<Lease>(&self.journal)?
+            .and_then(|lease| lease.binding)
+            .is_some_and(|request| Self::requested(&request, config).is_err())
+        {
+            cleanup.record("restore incompatible Windows proxy", self.restore());
+        }
+        cleanup.record(
+            "restore incompatible traffic settings",
+            self.extras.retire_incompatible_bindings(config),
+        );
+        cleanup.finish()
+    }
     pub fn reapply(
         &mut self,
         requests: &[crate::system_settings::Request],

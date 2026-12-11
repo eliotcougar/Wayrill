@@ -21,6 +21,7 @@ enum ActivationPlan {
 pub(super) enum ActivationKind {
     Apply,
     Restart,
+    Rebuild,
 }
 
 /// One immutable rollback authority owns all identities that must outlive a
@@ -126,7 +127,12 @@ impl<'a> KernelActivation<'a> {
     }
     fn finish_restore(&mut self) -> Result<()> {
         self.kernel.events.routing.revision(self.kernel.revision());
-        if let Some(previous) = &self.kernel.profile {
+        if let Some(previous) = self
+            .kernel
+            .profile
+            .as_ref()
+            .filter(|_| self.kind != ActivationKind::Rebuild)
+        {
             self.kernel
                 .proxy
                 .reapply(&self.capture_settings, &previous.config)?;
@@ -331,10 +337,15 @@ impl crate::activation::Activation for KernelActivation<'_> {
             &Checkpoint {
                 previous: self.previous.profile.clone(),
                 next_revision: advance_revision(self.kernel.revision())?,
+                restore_stopped: self.kind == ActivationKind::Rebuild,
             },
         )
     }
     fn stop(&mut self) -> Result<()> {
+        if self.kind == ActivationKind::Rebuild {
+            // The contingency already discarded the old runtime and adapters.
+            return Ok(());
+        }
         let ActivationPlan::Replace(network) = self.plan else {
             return Ok(());
         };
@@ -371,7 +382,7 @@ impl crate::activation::Activation for KernelActivation<'_> {
         Ok(())
     }
     fn apply(&mut self) -> Result<()> {
-        if self.kind != ActivationKind::Apply {
+        if self.kind == ActivationKind::Restart {
             return Ok(());
         }
         self.kernel.progress(crate::lifecycle::Stage::SaveProfile);
@@ -433,6 +444,13 @@ impl crate::activation::Activation for KernelActivation<'_> {
         let ActivationPlan::Replace(network) = self.plan else {
             unreachable!("in-place activation returned above")
         };
+        if self.kind == ActivationKind::Rebuild {
+            return self.kernel.start_core_without_app_barrier(
+                self.bootstrap_hosts.take(),
+                None,
+                network,
+            );
+        }
         self.kernel.start_core_with_runtime(
             self.bootstrap_hosts.take(),
             self.retained_adapter.take(),
@@ -570,7 +588,11 @@ impl crate::activation::Activation for KernelActivation<'_> {
         };
         let stop = self
             .kernel
-            .retire_core(Retirement::Replace(network, sharing));
+            .retire_core(if self.kind == ActivationKind::Rebuild {
+                Retirement::Stop(SharingExit::Suspend)
+            } else {
+                Retirement::Replace(network, sharing)
+            });
         self.kernel.fake_dns = self.previous.fake_dns.clone();
         let restored = (|| {
             self.restore_profile()?;

@@ -653,15 +653,20 @@ pub(crate) fn spawn_with_token(
         generation,
         TunOptions {
             metadata: None,
-            fakedns: None,
+            dns: DnsIpc::default(),
             reuse_settings: false,
             assets: exe.parent().unwrap(),
         },
     )
 }
+#[derive(Default)]
+pub(crate) struct DnsIpc<'a> {
+    pub fakedns: Option<&'a str>,
+    pub resolver_auth: Option<&'a str>,
+}
 pub(crate) struct TunOptions<'a> {
     pub metadata: Option<&'a str>,
-    pub fakedns: Option<&'a str>,
+    pub dns: DnsIpc<'a>,
     pub reuse_settings: bool,
     pub assets: &'a Path,
 }
@@ -676,7 +681,10 @@ pub(crate) fn spawn_tun_with_token(
 ) -> Result<CoreProcess> {
     let TunOptions {
         metadata,
-        fakedns,
+        dns: DnsIpc {
+            fakedns,
+            resolver_auth,
+        },
         reuse_settings,
         assets,
     } = options;
@@ -779,11 +787,12 @@ pub(crate) fn spawn_tun_with_token(
             })
             .unwrap_or_default();
         let mut environment: Vec<u16> = format!(
-            "SystemRoot={system_root}\0XRAY_LOCATION_ASSET={}\0WAYRILL_TUN_METADATA={}\0WAYRILL_TUN_REUSE_SETTINGS={}\0WAYRILL_FAKEDNS={}\0WAYRILL_REAL_DNS={real_dns}\0\0",
+            "SystemRoot={system_root}\0XRAY_LOCATION_ASSET={}\0WAYRILL_TUN_METADATA={}\0WAYRILL_TUN_REUSE_SETTINGS={}\0WAYRILL_FAKEDNS={}\0WAYRILL_RESOLVER_AUTH={}\0WAYRILL_REAL_DNS={real_dns}\0\0",
             assets.display(),
             metadata.unwrap_or(""),
             if reuse_settings { "1" } else { "0" },
-            fakedns.unwrap_or("")
+            fakedns.unwrap_or(""),
+            resolver_auth.unwrap_or("")
         )
         .encode_utf16()
         .collect();
@@ -895,14 +904,14 @@ pub fn spawn_core(
         },
         events,
         generation,
-        None,
+        DnsIpc::default(),
     )
 }
-pub fn spawn_core_with_fakedns(
+pub fn spawn_core_with_dns(
     exe: &Path,
     identity: CoreIdentity<'_>,
     config: &Value,
-    fakedns: Option<&str>,
+    dns: DnsIpc<'_>,
     events: Option<Arc<Events>>,
     generation: u64,
 ) -> Result<CoreProcess> {
@@ -913,7 +922,7 @@ pub fn spawn_core_with_fakedns(
         "run -format json -config stdin:",
         events,
         generation,
-        fakedns,
+        dns,
     )
 }
 fn spawn_verified_core(
@@ -923,7 +932,7 @@ fn spawn_verified_core(
     arguments: &str,
     events: Option<Arc<Events>>,
     generation: u64,
-    fakedns: Option<&str>,
+    dns: DnsIpc<'_>,
 ) -> Result<CoreProcess> {
     crate::sockets::validate_udp_buffers(config)?;
     verify_hash(exe, XRAY_SHA)?;
@@ -936,7 +945,7 @@ fn spawn_verified_core(
         generation,
         TunOptions {
             metadata: None,
-            fakedns,
+            dns,
             reuse_settings: false,
             assets: exe.parent().unwrap(),
         },

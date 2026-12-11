@@ -95,6 +95,7 @@ pub(crate) fn requires_foreground(method: &str) -> bool {
             "config.validate"
                 | "config.apply"
                 | "config.applyAndStart"
+                | "config.rebuildRouting"
                 | "config.refreshOutbounds"
                 | "core.start"
                 | "core.restart"

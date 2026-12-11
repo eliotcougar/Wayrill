@@ -165,6 +165,26 @@ it('keeps Stop available when an invalid graph is being edited', async () => {
   await act(() => button('Stop').click());
   expect(runtime.run).toHaveBeenLastCalledWith('core.stop', {});
 });
+
+it('requires confirmation and rebuilds the selected graph even when it matches the applied graph', async () => {
+  const runtime = fixture();
+  runtime.capabilities = [...runtime.capabilities, 'config.rebuildRouting'];
+  const confirm = vi.spyOn(window, 'confirm').mockReturnValueOnce(false).mockReturnValueOnce(true);
+  try {
+    await act(() => root.render(<Harness runtime={runtime} showPanel showCheck={false} />));
+    const rebuild = button('Rebuild routing…');
+    await act(() => rebuild.click());
+    expect(runtime.run).not.toHaveBeenCalled();
+    await act(() => rebuild.click());
+    expect(runtime.run).toHaveBeenCalledExactlyOnceWith(
+      'config.rebuildRouting',
+      { config: compiled.config, resources: compiled.resources, expectedRevision: 3 },
+      undefined,
+    );
+  } finally {
+    confirm.mockRestore();
+  }
+});
 it('does not reuse an applied profile when only its capture scope differs', async () => {
   const runtime = fixture();
   runtime.snapshot!.core.state = 'running';

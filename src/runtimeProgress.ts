@@ -43,6 +43,7 @@ export function runtimeOperation(method: string): RuntimeOperation | undefined {
       'core.start': 'start',
       'core.restart': 'restart',
       'config.applyAndStart': 'apply',
+      'config.rebuildRouting': 'apply',
       'config.apply': 'apply',
       'config.refreshOutbounds': 'apply',
       'core.stop': 'stop',

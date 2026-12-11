@@ -79,6 +79,7 @@ struct Start {
     host_index: Option<u32>,
     host_ipv6: bool,
     fake_dns: Option<String>,
+    resolver_auth: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -96,6 +97,8 @@ struct ReplaceWorker {
     worker: Value,
     #[serde(rename = "fakeDns")]
     fake_dns: Option<String>,
+    #[serde(rename = "resolverAuth")]
+    resolver_auth: Option<String>,
 }
 
 /// Every completion carries an observation, independent of whether the command
@@ -437,11 +440,11 @@ impl Client {
         worker: Value,
         options: &sharing::Options,
         generation: u64,
-        fake_dns: Option<&str>,
+        dns: native::DnsIpc<'_>,
     ) -> Result<()> {
         self.call(
             "replaceWorker",
-            json!({"worker":worker,"options":options,"fakeDns":fake_dns}),
+            json!({"worker":worker,"options":options,"fakeDns":dns.fakedns,"resolverAuth":dns.resolver_auth}),
         )?;
         self.generation = generation;
         Ok(())
@@ -508,7 +511,7 @@ impl Runtime {
             return Err(failure("Sharing capture already exists."));
         }
         validate_worker(&start.worker)?;
-        validate_fake_dns(start.fake_dns.as_deref())?;
+        validate_dns_ipc(start.fake_dns.as_deref(), start.resolver_auth.as_deref())?;
         if !sharing::valid_options(&start.options) {
             return Err(failure("Invalid sharing selection."));
         }
@@ -560,7 +563,10 @@ impl Runtime {
             0,
             native::TunOptions {
                 metadata: None,
-                fakedns: start.fake_dns.as_deref(),
+                dns: native::DnsIpc {
+                    fakedns: start.fake_dns.as_deref(),
+                    resolver_auth: start.resolver_auth.as_deref(),
+                },
                 reuse_settings: reused,
                 assets: exe.parent().unwrap(),
             },
@@ -628,7 +634,7 @@ impl Runtime {
     }
     fn replace_worker(&mut self, next: ReplaceWorker) -> Result<Value> {
         validate_worker(&next.worker)?;
-        validate_fake_dns(next.fake_dns.as_deref())?;
+        validate_dns_ipc(next.fake_dns.as_deref(), next.resolver_auth.as_deref())?;
         if !same_sharing(self.options.as_ref(), &next.options) {
             return Err(failure(
                 "Worker replacement cannot change Windows sharing topology.",
@@ -683,7 +689,10 @@ impl Runtime {
             0,
             native::TunOptions {
                 metadata: None,
-                fakedns: next.fake_dns.as_deref(),
+                dns: native::DnsIpc {
+                    fakedns: next.fake_dns.as_deref(),
+                    resolver_auth: next.resolver_auth.as_deref(),
+                },
                 reuse_settings: true,
                 assets: &self.root.join("xray"),
             },
@@ -992,9 +1001,14 @@ fn valid_logging(log: &Value) -> bool {
     }
     *log == expected
 }
-fn validate_fake_dns(endpoint: Option<&str>) -> Result<()> {
+fn validate_dns_ipc(endpoint: Option<&str>, resolver_auth: Option<&str>) -> Result<()> {
     if endpoint.is_some_and(|endpoint| !crate::fakedns::valid_endpoint(endpoint)) {
         return Err(failure("Invalid sharing FakeDNS endpoint."));
+    }
+    if resolver_auth
+        .is_some_and(|value| value.len() != 64 || !value.bytes().all(|b| b.is_ascii_hexdigit()))
+    {
+        return Err(failure("Invalid sharing resolver authorization."));
     }
     Ok(())
 }

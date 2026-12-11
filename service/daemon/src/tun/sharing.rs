@@ -1553,6 +1553,38 @@ impl Manager {
         let _transaction = super::keeper::mutation_lock()?;
         super::sharing_guard::set_paused(self.data(), paused)
     }
+    pub(super) fn prepare_rebuild(&mut self, keeper_running: bool) -> Result<()> {
+        let _transaction = super::keeper::mutation_lock()?;
+        let result = super::sharing_guard::cancel_release(self.data())
+            .and_then(|()| super::sharing_guard::set_paused(self.data(), true));
+        if result.is_err() && !keeper_running {
+            // A disappeared private adapter or unreadable barrier record can
+            // orphan a WFP filter. Prove there is no managed or native sharing.
+            let _lease = super::keeper::keeper_lease()?.ok_or_else(super::keeper::busy)?;
+            return self.clear_rebuild_barrier();
+        }
+        result
+    }
+    pub(super) fn finish_rebuild(&mut self) -> Result<()> {
+        let _lease = super::keeper::keeper_lease()?.ok_or_else(super::keeper::busy)?;
+        let _transaction = super::keeper::mutation_lock()?;
+        self.clear_rebuild_barrier()
+    }
+    fn clear_rebuild_barrier(&mut self) -> Result<()> {
+        if self
+            .path
+            .try_exists()
+            .map_err(|e| ApiError::io("Inspect sharing lease", e))?
+            || (super::sharing_guard::active(self.data()) && !self.read()?.roles().is_empty())
+        {
+            return Err(error("ICS_RECOVERY", "Turn off the existing Windows sharing or finish its recovery before rebuilding routing."));
+        }
+        super::sharing_guard::clear_retired(self.data())?;
+        self.last_error = None;
+        self.recovery_until = None;
+        self.idle.invalidate();
+        Ok(())
+    }
     fn recover_inner(&mut self) -> Result<()> {
         if !super::sharing_guard::active(self.data()) {
             if let Some(j) = &self.journal {

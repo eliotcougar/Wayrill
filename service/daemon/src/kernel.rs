@@ -66,7 +66,7 @@ struct Profile {
     config: Value,
     #[serde(default)]
     display_names: DisplayNames,
-    #[serde(default)]
+    #[serde(default, serialize_with = "serialize_saved_capture")]
     capture: Option<Plan>,
 }
 #[derive(Deserialize)]
@@ -109,6 +109,8 @@ struct ActivateInput {
 struct Checkpoint<P = Profile> {
     previous: Option<P>,
     next_revision: u64,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    restore_stopped: bool,
 }
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -182,7 +184,7 @@ fn advance_revision(revision: u64) -> Result<u64> {
         )
     })
 }
-fn stored_profile(mut value: Value) -> Result<Profile> {
+fn authenticate_saved_profile(value: &Value) -> Result<()> {
     let stored_hash = if value["capture"].is_null() {
         config_hash(&value["config"])
     } else {
@@ -194,6 +196,15 @@ fn stored_profile(mut value: Value) -> Result<Profile> {
             "Protected profile hash mismatch.",
         ));
     }
+    Ok(())
+}
+
+fn stored_profile(value: Value) -> Result<Profile> {
+    authenticate_saved_profile(&value)?;
+    decode_saved_profile(value)
+}
+
+fn decode_saved_profile(mut value: Value) -> Result<Profile> {
     let retired = capture::retire_unsupported_inputs(&mut value);
     if !retired.is_empty()
         && value["config"]["inbounds"]
@@ -214,6 +225,13 @@ fn stored_profile(mut value: Value) -> Result<Profile> {
             .retain(|tag, _| !retired.contains(tag));
     }
     profile.hash = profile_hash(&profile.config, profile.capture.as_ref());
+    Ok(profile)
+}
+
+fn validate_saved_profile(profile: Profile) -> Result<Profile> {
+    normalize_config(profile.config.clone())?;
+    profile.display_names.validate(&profile.config)?;
+    capture::validate(profile.capture.as_ref(), &profile.config)?;
     Ok(profile)
 }
 // Keep the API available when only the saved runtime profile is damaged. The
@@ -250,7 +268,8 @@ fn load_profile(path: &std::path::Path, owner: &str) -> Result<LoadedProfile> {
                 format!("Unreadable protected profile: {error}"),
             )
         })
-        .and_then(stored_profile);
+        .and_then(stored_profile)
+        .and_then(validate_saved_profile);
     match loaded {
         Ok(profile) => Ok((Some(profile), revision, None)),
         Err(error) => Ok((None, revision, Some(preserve_profile(path, &bytes, error)?))),
@@ -309,12 +328,18 @@ fn recover_checkpoint(
     profile_path: &std::path::Path,
     owner: &str,
     current_revision: u64,
+    stop: impl FnOnce() -> Result<()>,
 ) -> Result<Option<LoadedProfile>> {
     let checkpoint_path = profile_path.with_file_name("activation-rollback.json");
     let revision_path = profile_path.with_file_name("revision-floor.json");
     let Some(checkpoint) = storage::read::<Checkpoint<Value>>(&checkpoint_path)? else {
         return Ok(None);
     };
+    if checkpoint.restore_stopped {
+        // A rebuild may have persisted Running for the candidate just before
+        // the interruption. Cancel that intent before restoring the old graph.
+        stop()?;
+    }
     let revision = advance_revision(current_revision.max(checkpoint.next_revision))?;
     let (profile, recovery) = if let Some(mut saved) = checkpoint.previous {
         if saved["ownerSid"].as_str() != Some(owner) {
@@ -323,17 +348,15 @@ fn recover_checkpoint(
                 "Activation checkpoint does not match its owner.",
             ));
         }
-        match stored_profile(saved.clone()) {
+        authenticate_saved_profile(&saved)?;
+        match decode_saved_profile(saved.clone()).and_then(validate_saved_profile) {
             Ok(mut previous) => {
-                normalize_config(previous.config.clone())?;
-                previous.display_names.validate(&previous.config)?;
-                capture::validate(previous.capture.as_ref(), &previous.config)?;
                 previous.revision = revision;
                 storage::write(profile_path, &previous)?;
                 (Some(previous), None)
             }
-            Err(error) if error.code == "CAPTURE_RETIRED" => {
-                // Finish rollback without reviving an unsupported listener.
+            Err(error) => {
+                // Finish rollback without applying an incompatible profile.
                 // Preserve the authenticated checkpoint profile and keep it on
                 // disk so the next service start reports the same recovery.
                 let original = serde_json::to_vec(&saved)
@@ -343,7 +366,6 @@ fn recover_checkpoint(
                 storage::write(profile_path, &saved)?;
                 (None, Some(recovery))
             }
-            Err(error) => return Err(error),
         }
     } else {
         storage::write(&revision_path, &revision)?;
@@ -354,9 +376,66 @@ fn recover_checkpoint(
     storage::remove(&checkpoint_path)?;
     Ok(Some((profile, revision, recovery)))
 }
+fn saved_capture(plan: &Plan) -> Value {
+    // Capture plan v2 predates WinDivert retirement. Keep its inert fields on
+    // disk so previous installers can resume a TUN-only applied profile.
+    let mut saved = json!(plan);
+    saved["interfaces"] = json!({"monitorNewInterfaces":false,"interfaces":[]});
+    saved["bypassLocalTraffic"] = json!(false);
+    for input in saved["inputs"].as_array_mut().unwrap() {
+        input["selectors"] = json!([]);
+        input["ports"] = json!("");
+        input["networks"] = json!(["tcp", "udp"]);
+    }
+    saved
+}
+
+fn serialize_saved_capture<S: serde::Serializer>(
+    plan: &Option<Plan>,
+    serializer: S,
+) -> std::result::Result<S::Ok, S::Error> {
+    plan.as_ref().map(saved_capture).serialize(serializer)
+}
+
+fn preserve_rollback_format(path: &std::path::Path, profile: &Profile) -> Result<()> {
+    let Some(capture) = profile
+        .capture
+        .as_ref()
+        .filter(|capture| capture.version == 2)
+    else {
+        return Ok(());
+    };
+    let Some(mut saved) = storage::read::<Value>(path)? else {
+        return Ok(());
+    };
+    // Only migrate the compact TUN representation. Existing v2 records and
+    // profiles that were projected to retire unsupported capture stay intact.
+    if saved["capture"].get("interfaces").is_some()
+        || saved["config"] != profile.config
+        || saved["ownerSid"] != profile.owner_sid
+        || saved["revision"] != profile.revision
+        || saved["capture"] != json!(capture)
+        || saved["hash"]
+            != config_hash(&json!({"config":saved["config"],"capture":saved["capture"]}))
+    {
+        return Ok(());
+    }
+    saved["capture"] = saved_capture(capture);
+    saved["hash"] = json!(profile.hash);
+    storage::write(path, &saved)
+}
+
+fn try_preserve_rollback_format(path: &std::path::Path, profile: Option<&Profile>) {
+    if let Some(profile) = profile {
+        if let Err(error) = preserve_rollback_format(path, profile) {
+            crate::diagnostics::log("installer", "warning", &error.message);
+        }
+    }
+}
+
 fn profile_hash(config: &Value, capture: Option<&Plan>) -> String {
     if let Some(plan) = capture {
-        config_hash(&json!({"config":config,"capture":plan}))
+        config_hash(&json!({"config":config,"capture":saved_capture(plan)}))
     } else {
         config_hash(config)
     }
@@ -567,40 +646,44 @@ impl Kernel {
         let mut empty_revision = storage::read::<u64>(&revision_path)?
             .unwrap_or(0)
             .max(saved_revision);
-        if let Some(recovered) = recover_checkpoint(&profile_path, &owner, empty_revision)? {
-            (profile, empty_revision, profile_recovery) = recovered;
-            events.publish(
-                "config.recovered",
-                json!({"revision":profile.as_ref().map(|p|p.revision),"coreStopped":true}),
-            );
-        }
-        if profile.as_ref().is_some_and(|p| p.owner_sid != owner) {
-            return Err(ApiError::new(
-                "OWNER_MISMATCH",
-                "The protected profile belongs to another installation owner.",
-            ));
-        }
-        if let Some(p) = &profile {
-            if profile_hash(&p.config, p.capture.as_ref()) != p.hash {
-                return Err(ApiError::new(
-                    "STATE_INTEGRITY",
-                    "Protected profile hash mismatch.",
+        let mut recovery =
+            crate::recovery::Supervisor::new(&owner, data.join("routing-intent.json"))?;
+        let mut interrupted_rebuild = false;
+        match recover_checkpoint(&profile_path, &owner, empty_revision, || {
+            interrupted_rebuild = true;
+            recovery.stop()
+        }) {
+            Ok(Some(recovered)) => {
+                (profile, empty_revision, profile_recovery) = recovered;
+                events.publish(
+                    "config.recovered",
+                    json!({"revision":profile.as_ref().map(|p|p.revision),"coreStopped":true}),
+                );
+            }
+            Ok(None) => {}
+            Err(error) => {
+                profile_recovery = Some(ApiError::new(
+                    "ACTIVATION_RECOVERY_FAILED",
+                    format!(
+                        "{} Correct the recovery issue or rebuild routing from a saved graph.",
+                        error.message
+                    ),
                 ));
             }
-            normalize_config(p.config.clone())?;
-            p.display_names.validate(&p.config)?;
-            capture::validate(p.capture.as_ref(), &p.config)?;
+        }
+        if !crate::upgrade::pending(&profile_path) {
+            try_preserve_rollback_format(&profile_path, profile.as_ref());
         }
         let service_exe =
             std::env::current_exe().map_err(|e| ApiError::io("Find service executable", e))?;
         let statistics = Traffic::new(&owner, data.join("traffic-totals.json"))?;
         let startup = crate::startup::Startup::new(&owner, data.join("startup.json"))?;
-        let mut recovery =
-            crate::recovery::Supervisor::new(&owner, data.join("routing-intent.json"))?;
         let session = crate::startup::session::Session::open()?;
         // A new Windows boot is explicit saved auto-start authorization. A
         // service crash/restart or installer handoff cannot re-arm a user Stop.
-        if startup.requests_boot_start(session.is_new, crate::upgrade::pending(&profile_path)) {
+        if !interrupted_rebuild
+            && startup.requests_boot_start(session.is_new, crate::upgrade::pending(&profile_path))
+        {
             recovery.begin_boot();
             // A temporarily unreadable intent leaves the boot unobserved and
             // enters the same retry loop as other recovery work.
@@ -735,7 +818,7 @@ impl Kernel {
         json!({"appProtection":self.protection.summary(),"serviceVersion":env!("CARGO_PKG_VERSION"),"apiVersion":1,"instanceId":self.events.instance_id,"ownerSid":self.owner,"uptimeSeconds":self.started.elapsed().as_secs(),"config":{"present":self.profile.is_some(),"revision":self.revision(),"sha256":self.profile.as_ref().map(|p|&p.hash),"recoveryError":self.profile_recovery},"startup":self.startup.snapshot(self.recovery.boot_waiting()),"lifecycle":self.lifecycle,"recovery":self.recovery.snapshot(),"core":{"userSid":self.core.as_ref().map(|c|&c.user_sid),"state":self.core_state,"failureSource":self.health_fault,"pid":self.core.as_ref().map(|c|c.pid),"generation":self.generation,"version":crate::native::XRAY_VERSION,"lastError":self.last_error},"tun":self.tun.status(),"fakeDns":self.fake_dns_status(),"network":self.network.snapshot(),"tunAdapters":self.tun.adapter_preferences().ok(),"systemProxy":self.proxy.status(),"systemCapture":self.proxy.extras.summary(),"userSettings":{"waitingForUser":self.proxy.user_deferred(),"lastError":self.user_settings_error.as_ref().filter(|_|self.proxy.user_deferred())},"traffic":self.statistics.snapshot(),"observation":self.observation.as_ref().filter(|(generation, time, _)| *generation == self.generation && self.core_state == CoreState::Running && time.elapsed() < Duration::from_secs(10)).map(|(_, _, value)| value),"resources":self.resource_status()})
     }
     pub(crate) fn hello(&self) -> Value {
-        json!({"serviceVersion":env!("CARGO_PKG_VERSION"),"apiVersion":1,"instanceId":self.events.instance_id,"capabilities":["service.sync","subscriptions.service","subscriptions.replace","pool.managed","service.startup","resources.management","resources.browse","xray.lifecycle","routing.commandReceipts","xray.routingLive","routing.diagnostics","config.refreshOutbounds","windows.tun","windows.tun.adapters","windows.tun.applications","windows.tun.fakedns","windows.tun.nat","windows.tun.sharing","windows.ics.graph","xray.observatory","xray.statistics","xray.routingLog","routing.activity","companion.routes","xray.statistics.pages","xray.statistics.sorting","xray.statistics.reset","outbounds.testing","outbounds.interfaces","xray.nativeImport","xray.protocols","config.validate","config.apply","config.applyAndStart","config.displayNames","events.replay","windows.catalog","windows.loopback","system.capture","system.capture.diagnostics","system.capture.scope"],"notImplemented":["firewallRules","coreAutoUpdate","fullGraphCompilation"],"protocols":{"inbound":wayrill_protocol::INBOUND_PROTOCOLS,"outbound":wayrill_protocol::OUTBOUND_PROTOCOLS,"adapterRuntime":true},"maxFrameBytes":wayrill_protocol::MAX_FRAME,"maxConfigBytes":wayrill_protocol::MAX_CONFIG,"maxOutbounds":wayrill_protocol::MAX_OUTBOUNDS,"maxRoutingRules":wayrill_protocol::MAX_ROUTING_RULES})
+        json!({"serviceVersion":env!("CARGO_PKG_VERSION"),"apiVersion":1,"instanceId":self.events.instance_id,"capabilities":["service.sync","subscriptions.service","subscriptions.replace","pool.managed","service.startup","resources.management","resources.browse","xray.lifecycle","routing.commandReceipts","xray.routingLive","routing.diagnostics","config.refreshOutbounds","windows.tun","windows.tun.adapters","windows.tun.applications","windows.tun.fakedns","windows.tun.nat","windows.tun.sharing","windows.ics.graph","xray.observatory","xray.statistics","xray.routingLog","routing.activity","companion.routes","xray.statistics.pages","xray.statistics.sorting","xray.statistics.reset","outbounds.testing","outbounds.interfaces","xray.nativeImport","xray.protocols","config.validate","config.apply","config.applyAndStart","config.rebuildRouting","config.displayNames","events.replay","windows.catalog","windows.loopback","system.capture","system.capture.diagnostics","system.capture.scope"],"notImplemented":["firewallRules","coreAutoUpdate","fullGraphCompilation"],"protocols":{"inbound":wayrill_protocol::INBOUND_PROTOCOLS,"outbound":wayrill_protocol::OUTBOUND_PROTOCOLS,"adapterRuntime":true},"maxFrameBytes":wayrill_protocol::MAX_FRAME,"maxConfigBytes":wayrill_protocol::MAX_CONFIG,"maxOutbounds":wayrill_protocol::MAX_OUTBOUNDS,"maxRoutingRules":wayrill_protocol::MAX_ROUTING_RULES})
     }
     fn config_view(&self) -> Value {
         json!({"revision":self.revision(),"config":self.profile.as_ref().map(|p|&p.config),"capture":self.profile.as_ref().and_then(|p|p.capture.as_ref()),"displayNames":self.profile.as_ref().map(|p|&p.display_names)})
@@ -801,7 +884,9 @@ impl Kernel {
     fn handle_observed(&mut self, method: &str, input: Value) -> Result<Value> {
         use crate::lifecycle::Operation;
         let operation = match method {
-            "config.applyAndStart" | "config.refreshOutbounds" => Some(Operation::Apply),
+            "config.applyAndStart" | "config.refreshOutbounds" | "config.rebuildRouting" => {
+                Some(Operation::Apply)
+            }
             "core.start" => Some(Operation::Start),
             "core.restart" => Some(Operation::Restart),
             "core.stop" | "core.stopForUpgrade" => Some(Operation::Stop),
@@ -815,7 +900,14 @@ impl Kernel {
             self.end_progress();
             // The reply must include the terminal state, not a snapshot taken
             // inside the operation while its progress was still active.
-            return result.map(|_| self.snapshot());
+            return result.map(|_| {
+                let mut reply = self.snapshot();
+                if method == "core.stopForUpgrade" {
+                    // Older installers require this retirement acknowledgement.
+                    reply["capture"] = json!({"state":"stopped"});
+                }
+                reply
+            });
         }
         result
     }
@@ -833,7 +925,10 @@ impl Kernel {
         }
         if self.protection.upgrading()
             && crate::operation_gate::requires_foreground(method)
-            && !matches!(method, "core.stop" | "core.stopForUpgrade")
+            && !matches!(
+                method,
+                "core.stop" | "core.stopForUpgrade" | "config.rebuildRouting"
+            )
         {
             return Err(ApiError::new("UPGRADE_IN_PROGRESS", "Wayrill is being updated. Routing and app protection are held for the replacement service."));
         }
@@ -1354,7 +1449,7 @@ impl Kernel {
                 self.changed("config.applied");
                 Ok(self.snapshot())
             }
-            "config.applyAndStart" | "config.refreshOutbounds" => {
+            "config.applyAndStart" | "config.refreshOutbounds" | "config.rebuildRouting" => {
                 let mut p: ActivateInput = params(input)?;
                 if let Some(token) = p.source_graph_token.take() {
                     if p.source_graph.is_some() {
@@ -1388,7 +1483,11 @@ impl Kernel {
                         return Err(ApiError::new("OUTBOUND_REFRESH_SCOPE","Apply other graph changes explicitly before refreshing running outbounds."));
                     }
                 }
-                self.activate(p, ActivationKind::Apply)?;
+                if method == "config.rebuildRouting" {
+                    self.rebuild_routing(p)?;
+                } else {
+                    self.activate(p, ActivationKind::Apply)?;
+                }
                 Ok(self.snapshot())
             }
             "core.start" | "core.restart" => {
@@ -1589,7 +1688,8 @@ impl Kernel {
         };
         let id = raw["transactionId"].as_str().unwrap_or("").to_owned();
         self.begin_progress(crate::lifecycle::Operation::Start);
-        let mut retired_while_stopped = false;
+        let mut profile_needs_replacement = false;
+        let mut profile_rejected_while_stopped = false;
         let mut result = (|| {
             // Keep the handoff until every scope is restored. Its version/CAS
             // checks remain authoritative across failed starts and service exits.
@@ -1605,15 +1705,14 @@ impl Kernel {
                 self.recovery.stop()?;
             }
             if let Some(error) = &self.profile_recovery {
-                if error.code == "CAPTURE_RETIRED" {
-                    if let Some(run) = run {
-                        if !self.recovery.wants_running() {
-                            self.recovery.request(run)?;
-                        }
-                    } else {
-                        retired_while_stopped = !self.recovery.retain_assignments();
+                if let Some(run) = run {
+                    if !self.recovery.wants_running() {
+                        self.recovery.request(run)?;
                     }
+                } else {
+                    profile_rejected_while_stopped = !self.recovery.retain_assignments();
                 }
+                profile_needs_replacement = true;
                 return Err(error.clone());
             }
             self.tun.finish_retirement()?;
@@ -1657,11 +1756,11 @@ impl Kernel {
             }
             Ok::<(), ApiError>(())
         })();
-        let mut retired_capture = false;
+        let mut retired = false;
         if let Err(error) = &mut result {
-            // A retired profile still needs replacement, but an upgrade of
+            // An incompatible profile needs replacement, but an upgrade of
             // already stopped routing must not start blocking protected apps.
-            let retirement = if retired_while_stopped {
+            let retirement = if profile_rejected_while_stopped {
                 Retirement::Stop(SharingExit::Suspend)
             } else {
                 Retirement::Fault(Fault::Core)
@@ -1671,7 +1770,7 @@ impl Kernel {
                     .message
                     .push_str(&format!(" Recovery remains pending: {}", recovery.message));
             } else {
-                retired_capture = error.code == "CAPTURE_RETIRED";
+                retired = true;
             }
             self.recovery.fail(error.clone(), Instant::now());
             self.last_error = Some(error.clone());
@@ -1691,7 +1790,7 @@ impl Kernel {
             core: self.core_state,
             revision: self.revision(),
         };
-        let phase = if receipt.ok || retired_capture {
+        let phase = if receipt.ok || (profile_needs_replacement && retired) {
             Progress::Completed { result: receipt }
         } else {
             self.upgrade_retry_at = Some(Instant::now() + Duration::from_secs(30));
@@ -1709,6 +1808,11 @@ impl Kernel {
             match phase {
                 Progress::Completed { result } => {
                     self.last_error = result.error.clone();
+                    // The pending handoff authenticates the original file bytes.
+                    // The committed receipt makes it safe to update the format.
+                    if result.ok {
+                        try_preserve_rollback_format(&self.profile_path, self.profile.as_ref());
+                    }
                     self.events.publish("upgrade.completed", json!(result));
                 }
                 Progress::Retrying { result, .. } => {
@@ -2009,6 +2113,134 @@ impl Kernel {
         self.recovery.healthy(Instant::now())?;
         Ok(())
     }
+    fn rebuild_routing(&mut self, mut input: ActivateInput) -> Result<()> {
+        use std::{fs, os::windows::fs::OpenOptionsExt};
+
+        if input.expected_revision != self.revision() {
+            return Err(ApiError::new(
+                "REVISION_CONFLICT",
+                "The applied graph changed. Refresh before rebuilding routing.",
+            ));
+        }
+        self.progress(crate::lifecycle::Stage::Validate);
+        input.config = normalize_config(input.config)?;
+        input.display_names.validate(&input.config)?;
+        capture::validate(input.capture.as_ref(), &input.config)?;
+        crate::tun::validate(&input.config)?;
+        let projection = self.resources.project(&input.config)?;
+        validate_core(&self.exe, self.identity(), &projection.config)?;
+
+        let data = self.profile_path.parent().unwrap().to_path_buf();
+        let installer_busy = || {
+            ApiError::new(
+                "INSTALLER_BUSY",
+                "Finish Wayrill installation or installer recovery before rebuilding routing.",
+            )
+        };
+        let _installer = fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .share_mode(0)
+            .open(data.join("installer-recovery.lock"))
+            .map_err(|e| {
+                if e.raw_os_error() == Some(32) {
+                    installer_busy()
+                } else {
+                    ApiError::io("Lock installer recovery", e)
+                }
+            })?;
+        if data
+            .join("installer-recovery/state.json")
+            .try_exists()
+            .map_err(|e| ApiError::io("Check installer recovery", e))?
+        {
+            return Err(installer_busy());
+        }
+        let checkpoint = data.join("activation-rollback.json");
+        let mut revision_floor = self.revision();
+        let backup = data.join(format!("routing-recovery-{}", crate::tun::random_id()?));
+        fs::create_dir(&backup)
+            .map_err(|e| ApiError::io("Create protected routing recovery backup", e))?;
+        for name in [
+            "profile.json",
+            "revision-floor.json",
+            "activation-rollback.json",
+            "upgrade-resume.json",
+            "routing-intent.json",
+            "tun-sharing-barrier.json",
+            "tun-sharing-lease.json",
+            "app-protection.json",
+        ] {
+            match fs::read(data.join(name)) {
+                Ok(bytes) => {
+                    if matches!(name, "profile.json" | "activation-rollback.json") {
+                        if let Ok(record) = serde_json::from_slice::<Value>(&bytes) {
+                            let revision = if name == "profile.json" {
+                                &record["revision"]
+                            } else {
+                                &record["nextRevision"]
+                            };
+                            revision_floor =
+                                revision_floor.max(revision.as_u64().unwrap_or_default());
+                        }
+                    }
+                    storage::write_bytes(&backup.join(name), &bytes)?;
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(ApiError::io("Back up protected routing state", error)),
+            }
+        }
+        advance_revision(advance_revision(revision_floor)?)?;
+        self.events.receipts.stop_pending_routing();
+        self.subscriptions.stop_replacements();
+        self.network.cancel();
+        self.recovery.stop()?;
+        storage::remove(&crate::upgrade::path(&self.profile_path))?;
+        self.upgrade_retry_at = None;
+        let result = (|| {
+            // Keep native sharing suspended. The selected graph installs its
+            // own forwarding boundary if it uses ICS TUN.
+            self.retire_core(Retirement::Rebuild)?;
+            self.proxy.retire_incompatible_bindings(&input.config)?;
+            if let Some(profile) = &mut self.profile {
+                if profile.revision < revision_floor {
+                    let mut previous = profile.clone();
+                    previous.revision = revision_floor;
+                    storage::write(&self.profile_path, &previous)?;
+                    *profile = previous;
+                }
+            } else {
+                storage::write(&data.join("revision-floor.json"), &revision_floor)?;
+            }
+            self.empty_revision = revision_floor;
+            storage::remove(&checkpoint)?;
+            if self.profile.is_some()
+                && self
+                    .profile_recovery
+                    .as_ref()
+                    .is_some_and(|error| error.code == "ACTIVATION_RECOVERY_FAILED")
+            {
+                self.profile_recovery = None;
+            }
+            // Keep the applied profile until the replacement passes preflight.
+            // A failed rebuild must leave it stopped and available to the owner.
+            input.expected_revision = revision_floor;
+            self.activate(input, ActivationKind::Rebuild)
+        })();
+        result.map_err(|error| {
+            if self.core.is_none() {
+                Cleanup::after_failure(
+                    error,
+                    "restore Windows proxy settings",
+                    self.proxy.restore_all(),
+                )
+            } else {
+                error
+            }
+        })
+    }
     fn start_core(&mut self) -> Result<()> {
         if self.core.is_some() {
             return Ok(());
@@ -2050,6 +2282,14 @@ impl Kernel {
     ) -> Result<()> {
         self.protection
             .arm(crate::app_protection::Phase::Recovery)?;
+        self.start_core_without_app_barrier(bootstrap_hosts, retained, mode)
+    }
+    fn start_core_without_app_barrier(
+        &mut self,
+        bootstrap_hosts: Option<Value>,
+        retained: Option<crate::tun::RetainedAdapter>,
+        mode: RestartMode,
+    ) -> Result<()> {
         let mut retained = retained;
         let result = retry_private_listener(|attempt| {
             if attempt > 0 {
@@ -2195,11 +2435,14 @@ impl Kernel {
         self.changed("core.state");
         let result = (|| {
             self.progress(crate::lifecycle::Stage::StartCore);
-            let core = crate::native::spawn_core_with_fakedns(
+            let core = crate::native::spawn_core_with_dns(
                 &self.exe,
                 self.identity(),
                 &bridge.config,
-                fake_dns.as_ref().map(|p| p.endpoint()),
+                crate::native::DnsIpc {
+                    fakedns: fake_dns.as_ref().map(|p| p.endpoint()),
+                    resolver_auth: tun_plan.as_ref().and_then(crate::tun::Plan::resolver_auth),
+                },
                 Some(self.events.clone()),
                 self.generation,
             )?;
@@ -2341,8 +2584,11 @@ impl Kernel {
         self.recover_activation_checkpoint()
     }
     fn recover_activation_checkpoint(&mut self) -> Result<()> {
+        let revision = self.revision();
         if let Some(recovered) =
-            recover_checkpoint(&self.profile_path, &self.owner, self.revision())?
+            recover_checkpoint(&self.profile_path, &self.owner, revision, || {
+                self.recovery.stop()
+            })?
         {
             (self.profile, self.empty_revision, self.profile_recovery) = recovered;
             self.changed("config.recovered");
@@ -2350,16 +2596,15 @@ impl Kernel {
         Ok(())
     }
     fn retire_core(&mut self, intent: Retirement) -> Result<()> {
-        if !matches!(
-            intent,
-            Retirement::Stop(_) | Retirement::Shutdown(crate::lifecycle::ServiceExit::Stop)
-        ) {
+        if intent.arm_app_protection() {
             if self.protection.enabled() {
                 self.progress(crate::lifecycle::Stage::ProtectApps);
             }
             self.protection.arm(crate::app_protection::Phase::Restart)?;
         }
-        self.tun.pause_sharing()?;
+        if intent != Retirement::Rebuild {
+            self.tun.pause_sharing()?;
+        }
         self.events.routing.stop();
         self.core_state = CoreState::Stopping;
         let tun_result = if !intent.retain_network() {
@@ -2368,7 +2613,11 @@ impl Kernel {
             } else if self.tun.status()["pid"].as_u64().is_some() {
                 self.progress(crate::lifecycle::Stage::RetireTun);
             }
-            self.tun.retire(intent.sharing())
+            if intent == Retirement::Rebuild {
+                self.tun.retire_for_rebuild()
+            } else {
+                self.tun.retire(intent.sharing())
+            }
         } else {
             Ok(())
         };
@@ -2405,10 +2654,11 @@ impl Kernel {
 
         cleanup.record("core retirement", core_result);
         cleanup.record("Windows settings restoration", proxy_result);
-        if matches!(
-            intent,
-            Retirement::Stop(_) | Retirement::Shutdown(crate::lifecycle::ServiceExit::Stop)
-        ) && !self.protection.upgrading()
+        if intent == Retirement::Rebuild
+            || matches!(
+                intent,
+                Retirement::Stop(_) | Retirement::Shutdown(crate::lifecycle::ServiceExit::Stop)
+            ) && !self.protection.upgrading()
         {
             cleanup.record("release app protection", self.protection.release());
         }
@@ -2998,6 +3248,7 @@ mod tests {
             &Checkpoint {
                 previous: Some(previous.clone()),
                 next_revision: 9,
+                restore_stopped: false,
             },
         )
         .unwrap();
@@ -3007,9 +3258,11 @@ mod tests {
             "RECOVERY_REQUIRED"
         );
         assert_eq!(std::fs::read(&checkpoint).unwrap(), saved);
-        let (profile, floor, error) = recover_checkpoint(&path, "test-owner", 12)
-            .unwrap()
-            .unwrap();
+        let (profile, floor, error) = recover_checkpoint(&path, "test-owner", 12, || {
+            panic!("ordinary rollback must preserve routing intent")
+        })
+        .unwrap()
+        .unwrap();
         let restored = profile.unwrap();
         assert_eq!(floor, 13);
         assert!(error.is_none());
@@ -3018,6 +3271,41 @@ mod tests {
         assert_eq!(restored.hash, previous.hash);
         assert!(!checkpoint.exists());
         assert!(require_recovered(&path).is_ok());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
+    fn interrupted_rebuild_restores_the_saved_graph_without_resuming_it() {
+        let (root, previous) = checkpoint_fixture();
+        let path = root.join("profile.json");
+        let intent = root.join("routing-intent.json");
+        let checkpoint = root.join("activation-rollback.json");
+        let mut recovery = crate::recovery::Supervisor::new("test-owner", intent.clone()).unwrap();
+        recovery.healthy(Instant::now()).unwrap();
+        storage::write(
+            &checkpoint,
+            &Checkpoint {
+                previous: Some(previous.clone()),
+                next_revision: 9,
+                restore_stopped: true,
+            },
+        )
+        .unwrap();
+        assert!(recover_checkpoint(&path, "test-owner", 9, || {
+            Err(ApiError::new("TEST", "could not write stopped intent"))
+        })
+        .is_err());
+        assert!(checkpoint.exists());
+        let (profile, revision, error) =
+            recover_checkpoint(&path, "test-owner", 9, || recovery.stop())
+                .unwrap()
+                .unwrap();
+        assert_eq!(profile.unwrap().hash, previous.hash);
+        assert_eq!(revision, 10);
+        assert!(error.is_none());
+        assert!(!checkpoint.exists());
+        assert!(!crate::recovery::Supervisor::new("test-owner", intent)
+            .unwrap()
+            .wants_running());
         std::fs::remove_dir_all(root).unwrap();
     }
     #[test]
@@ -3030,10 +3318,11 @@ mod tests {
             &Checkpoint::<Profile> {
                 previous: None,
                 next_revision: 11,
+                restore_stopped: false,
             },
         )
         .unwrap();
-        let (profile, floor, error) = recover_checkpoint(&path, "test-owner", 15)
+        let (profile, floor, error) = recover_checkpoint(&path, "test-owner", 15, || Ok(()))
             .unwrap()
             .unwrap();
         assert!(profile.is_none());
@@ -3044,7 +3333,7 @@ mod tests {
             storage::read::<u64>(&root.join("revision-floor.json")).unwrap(),
             Some(16)
         );
-        assert!(recover_checkpoint(&path, "test-owner", 16)
+        assert!(recover_checkpoint(&path, "test-owner", 16, || Ok(()))
             .unwrap()
             .is_none());
         std::fs::remove_dir_all(root).unwrap();
@@ -3057,13 +3346,14 @@ mod tests {
         let mut broken = serde_json::to_value(Checkpoint {
             previous: Some(previous.clone()),
             next_revision: 9,
+            restore_stopped: false,
         })
         .unwrap();
         broken["previous"]["config"]["outbounds"][0]["protocol"] = json!("blackhole");
         storage::write(&checkpoint, &broken).unwrap();
         let bytes = std::fs::read(&checkpoint).unwrap();
         assert_eq!(
-            recover_checkpoint(&path, "test-owner", previous.revision)
+            recover_checkpoint(&path, "test-owner", previous.revision, || Ok(()))
                 .err()
                 .unwrap()
                 .code,
@@ -3119,9 +3409,18 @@ mod tests {
             normalized["displayNames"]["inbound"],
             json!({"tun":"Host TUN"})
         );
-        for obsolete in ["selectors", "ports", "networks"] {
-            assert!(normalized["capture"]["inputs"][0].get(obsolete).is_none());
-        }
+        assert_eq!(normalized["capture"]["inputs"][0]["selectors"], json!([]));
+        assert_eq!(normalized["capture"]["inputs"][0]["ports"], "");
+        assert_eq!(
+            normalized["capture"]["inputs"][0]["networks"],
+            json!(["tcp", "udp"])
+        );
+        assert_eq!(normalized["capture"]["interfaces"]["interfaces"], json!([]));
+        assert_eq!(normalized["capture"]["bypassLocalTraffic"], false);
+        assert_eq!(
+            normalized["hash"],
+            config_hash(&json!({"config":normalized["config"],"capture":normalized["capture"]}))
+        );
         assert_eq!(
             crate::system_settings::inputs(&profile.config),
             vec![json!({"tag":"proxy","port":10808,"http":true,"socks":true})]
@@ -3166,6 +3465,32 @@ mod tests {
                 ipv6
             );
         }
+    }
+
+    #[test]
+    fn compact_tun_profile_is_saved_in_the_rollback_format_once() {
+        let root = std::env::temp_dir().join(format!(
+            "wayrill-tun-profile-{}",
+            crate::tun::random_id().unwrap()
+        ));
+        std::fs::create_dir(&root).unwrap();
+        let path = root.join("profile.json");
+        let config = json!({"inbounds":[{"tag":"host","protocol":"tun"}],"outbounds":[{"tag":"direct","protocol":"freedom"}]});
+        let capture = json!({"version":2,"inputs":[{"source":"tun","tag":"host","predicates":[],"masks":["0"]}]});
+        let original = json!({"ownerSid":"test-owner","revision":7,"config":config,"capture":capture,"hash":config_hash(&json!({"config":config,"capture":capture}))});
+        storage::write(&path, &original).unwrap();
+        let (profile, _, _) = load_profile(&path, "test-owner").unwrap();
+        let profile = profile.unwrap();
+        preserve_rollback_format(&path, &profile).unwrap();
+        let saved: Value = storage::read(&path).unwrap().unwrap();
+        assert_eq!(saved["config"], original["config"]);
+        assert_eq!(saved["revision"], 7);
+        assert_eq!(saved["capture"]["inputs"][0]["selectors"], json!([]));
+        assert_eq!(stored_profile(saved).unwrap().hash, profile.hash);
+        let first = std::fs::read(&path).unwrap();
+        preserve_rollback_format(&path, &profile).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), first);
+        std::fs::remove_dir_all(root).unwrap();
     }
     #[test]
     fn protected_profile_integrity_still_rejects_capture_and_config_tampering() {
@@ -3213,7 +3538,7 @@ mod tests {
         assert_eq!(std::fs::read(&path).unwrap(), original);
 
         storage::write(&checkpoint, &json!({"previous":saved,"nextRevision":12})).unwrap();
-        let (profile, revision, error) = recover_checkpoint(&path, "test-owner", 12)
+        let (profile, revision, error) = recover_checkpoint(&path, "test-owner", 12, || Ok(()))
             .unwrap()
             .unwrap();
         assert!(profile.is_none());
@@ -3260,7 +3585,9 @@ mod tests {
             load_profile(&path, "another-owner").err().unwrap().code,
             "OWNER_MISMATCH"
         );
-        storage::write(&path, &old_shared_profile()).unwrap();
+        let config = direct_example();
+        let repaired = json!({"ownerSid":"test-owner","revision":8,"hash":config_hash(&config),"config":config});
+        storage::write(&path, &repaired).unwrap();
         let (loaded, _, recovery) = load_profile(&path, "test-owner").unwrap();
         assert!(loaded.is_some());
         assert!(recovery.is_none());
@@ -3268,6 +3595,42 @@ mod tests {
         let (loaded, _, recovery) = load_profile(&path, "test-owner").unwrap();
         assert!(loaded.is_none());
         assert_eq!(recovery.unwrap().code, "STATE_INTEGRITY");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn unsupported_capture_version_leaves_the_service_repairable() {
+        let (root, _) = checkpoint_fixture();
+        let path = root.join("profile.json");
+        let mut saved = old_shared_profile();
+        saved["capture"]["version"] = json!(3);
+        saved["hash"] = json!(config_hash(
+            &json!({"config":saved["config"],"capture":saved["capture"]})
+        ));
+        storage::write(&path, &saved).unwrap();
+        let bytes = std::fs::read(&path).unwrap();
+        let (profile, revision, error) = load_profile(&path, "test-owner").unwrap();
+        assert!(profile.is_none());
+        assert_eq!(revision, 7);
+        assert!(error
+            .unwrap()
+            .message
+            .contains("capture plan capacity/version"));
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+
+        let checkpoint = root.join("activation-rollback.json");
+        storage::write(&checkpoint, &json!({"previous":saved,"nextRevision":12})).unwrap();
+        let (profile, revision, error) = recover_checkpoint(&path, "test-owner", 12, || Ok(()))
+            .unwrap()
+            .unwrap();
+        assert!(profile.is_none());
+        assert_eq!(revision, 13);
+        assert!(error
+            .unwrap()
+            .message
+            .contains("capture plan capacity/version"));
+        assert!(!checkpoint.exists());
+        assert!(load_profile(&path, "test-owner").unwrap().2.is_some());
         std::fs::remove_dir_all(root).unwrap();
     }
     #[test]

@@ -123,14 +123,12 @@ export default function createGraphRuntimeActions(
         ? 'Wait for the current operation.'
         : '';
   const validateReason = serviceUnavailable || draftUnavailable;
-  const applyReason =
+  const startReason =
     (syncingPool && 'Loading the applied Pool graph…') ||
     validateReason ||
-    (!activationAvailable
-      ? 'Update the service to enable this action.'
-      : !adapterAvailable
-        ? 'The service cannot run this adapter input.'
-        : '');
+    (!adapterAvailable ? 'The service cannot run this adapter input.' : '');
+  const applyReason =
+    startReason || (!activationAvailable ? 'Update the service to enable this action.' : '');
   const setupOutbounds = graph.nodes.filter(
     (node) =>
       node.data.kind === 'vless-outbound' &&
@@ -144,6 +142,8 @@ export default function createGraphRuntimeActions(
     : '';
   const canValidate = !validateReason,
     canApply = !applyReason && !setupReason;
+  const rebuildReason = startReason || setupReason;
+  const rebuildAvailable = runtime.capabilities.includes('config.rebuildRouting');
   async function validate() {
     if (!canValidate || !compiled) return false;
     const result = await runtime.run('config.validate', {
@@ -161,6 +161,20 @@ export default function createGraphRuntimeActions(
       });
       return result !== routingCommandSuperseded;
     }
+    return applyDraft('config.applyAndStart');
+  }
+  async function rebuild() {
+    if (!rebuildAvailable || rebuildReason || !compiled || !snapshot) return false;
+    if (
+      !window.confirm(
+        `Rebuild routing from “${graph.name}”? Wayrill will recreate its capture adapters and clear its old traffic-leak protections. Connections will be interrupted and affected apps may connect directly during the rebuild.`,
+      )
+    )
+      return false;
+    return applyDraft('config.rebuildRouting');
+  }
+  async function applyDraft(method: 'config.applyAndStart' | 'config.rebuildRouting') {
+    if (!compiled || !snapshot) return false;
     if (graph.poolId) {
       const { text } = await readSubscriptionDocument('applied');
       if (
@@ -176,7 +190,7 @@ export default function createGraphRuntimeActions(
         return false;
     }
     const result = await runtime.run(
-      'config.applyAndStart',
+      method,
       {
         config: compiled.config,
         ...(compiled.resources ? { resources: compiled.resources } : {}),
@@ -219,6 +233,9 @@ export default function createGraphRuntimeActions(
     setupOutbounds,
     validate,
     activate,
+    rebuild,
+    rebuildAvailable,
+    rebuildReason,
     stop,
     captureAvailable,
 

@@ -417,6 +417,19 @@ function RuntimePanelView({
                       {actions.activationLabel}
                     </button>
                     {!progress && !stopInFooter && stopButton}
+                    {actions.rebuildAvailable && (
+                      <button
+                        className="secondary-button"
+                        disabled={!!actions.rebuildReason}
+                        title={
+                          actions.rebuildReason ||
+                          'Clear saved runtime recovery and start this graph from scratch'
+                        }
+                        onClick={() => void actions.rebuild().catch(() => {})}
+                      >
+                        Rebuild routing…
+                      </button>
+                    )}
                     <button
                       className="secondary-button"
                       disabled={!desktop || busy}

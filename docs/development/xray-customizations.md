@@ -278,9 +278,14 @@ in generated routing rules.
 
 The runtime-only `wayrill-dns://` server and authenticated native resolver
 handler carry address-family options, `FakeEnable`, TTL and DNS response codes
-between cores. The handler is selected only on generated native-resolver inbound
-tags (`wdr-n-` followed by an unpadded Base64url identity) and requires local
-authenticated access. Frame sizes, concurrency and query time are bounded.
+between the main core and the TUN worker, including with ordinary DNS. Each
+activation uses a new resolver credential. The worker owns DNS selection and
+fallback. The bridge allows up to eight seconds for listener startup and budgets
+for the configured resolver attempts, bounded by two minutes per request. The
+handler is selected only on generated
+resolver inbound tags (`wdr-n-` followed by an unpadded Base64url identity) and
+requires local authenticated access. Frame sizes, concurrency and query time are
+bounded.
 The private TCP connection carries one request. A caller disconnect cancels the
 native lookup, and expiry or shutdown releases the socket even if the request
 frame is incomplete.

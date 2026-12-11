@@ -159,6 +159,7 @@ async fn service_request(method: String, params: Value) -> Result<Value, ApiErro
             || method == "core.stop"
             || method == "core.restart"
             || method == "config.applyAndStart"
+            || method == "config.rebuildRouting"
             || method == "config.refreshOutbounds")
     {
         wayrill_ipc::windows::refresh_environment();
@@ -167,6 +168,7 @@ async fn service_request(method: String, params: Value) -> Result<Value, ApiErro
         || method == "core.stop"
         || method == "core.restart"
         || method == "config.applyAndStart"
+        || method == "config.rebuildRouting"
         || method == "config.refreshOutbounds"
     {
         wayrill_ipc::windows::refresh_proxy_cache();

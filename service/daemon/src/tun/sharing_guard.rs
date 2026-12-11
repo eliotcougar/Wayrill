@@ -128,6 +128,18 @@ pub(super) fn finish_release(data: &Path) -> Result<()> {
     }
     Ok(())
 }
+pub(super) fn cancel_release(data: &Path) -> Result<()> {
+    if let Some(mut guard) = load(data)? {
+        if guard.release.take().is_some() {
+            storage::write(&path(data), &guard)?;
+        }
+    }
+    Ok(())
+}
+pub(super) fn clear_retired(data: &Path) -> Result<()> {
+    replace(None)?;
+    storage::remove(&path(data))
+}
 fn error(message: impl Into<String>) -> ApiError {
     ApiError::new("ICS_PROTECTION", message)
 }

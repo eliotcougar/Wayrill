@@ -5,7 +5,11 @@ use wayrill_protocol::{ApiError, Message, Request, Result, API_VERSION, MAX_FRAM
 fn request_timeout(method: &str) -> u64 {
     match method {
         // Includes adapter readiness, ICS handoff and recovery. Progress renews the wait.
-        "config.applyAndStart" | "config.refreshOutbounds" | "core.start" | "core.restart" => 480,
+        "config.applyAndStart"
+        | "config.rebuildRouting"
+        | "config.refreshOutbounds"
+        | "core.start"
+        | "core.restart" => 480,
         "core.stop" | "core.stopForUpgrade" | "tun.sharing.restore" | "tun.sharing.keep" => 180,
         "config.validate" | "config.apply" | "startup.set" | "tun.adapters.remove" => 90,
         _ => 45,

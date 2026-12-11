@@ -3,10 +3,10 @@
   "core": {
     "version": "26.11.9",
     "sourceCommit": "676eaf66f8f05d4d558ee7a74b4736623d3feeb9",
-    "executableSha256": "e10b72528ce5a28bfd644f05c8fc724eb5b495a9453fcddb0dbce0f5f4c22acb",
+    "executableSha256": "9d94e94d04b6d0d08d957684efee1f5872b33c249be7ca790e121fe862260c0e",
     "platform": "windows/amd64"
   },
-  "auditSha256": "e8f13b2b32fe0ad81fa38428cb2892c310823e00815095fef1ce4bd82e143c5f",
+  "auditSha256": "752eeab7cf7f021c9a915bf9844b141e0f12b4dc572df1f7e3f65c0f9146c361",
   "schemaSha256": "5fb833259c95549dc7dad1404eff2b9f9c3e109c9a7ef5060321c1e5bf93ee4f",
   "externalSources": {
     "https://raw.githubusercontent.com/apernet/quic-go/184d081eef3e/config.go": "e94680d15f3e9c0ab514f8490729da1e1edbc24b55884d3cf2e01f682cd78925",

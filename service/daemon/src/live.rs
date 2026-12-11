@@ -121,7 +121,7 @@ impl Control {
             0,
             native::TunOptions {
                 metadata: None,
-                fakedns: None,
+                dns: native::DnsIpc::default(),
                 reuse_settings: false,
                 assets: exe.parent().unwrap(),
             },

@@ -540,7 +540,7 @@ fn query_core(
         0,
         native::TunOptions {
             metadata: None,
-            fakedns: None,
+            dns: native::DnsIpc::default(),
             reuse_settings: false,
             assets,
         },

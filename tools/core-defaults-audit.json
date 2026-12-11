@@ -2,7 +2,7 @@
   "version": 1,
   "coreVersion": "26.11.9",
   "sourceCommit": "676eaf66f8f05d4d558ee7a74b4736623d3feeb9",
-  "executableSha256": "e10b72528ce5a28bfd644f05c8fc724eb5b495a9453fcddb0dbce0f5f4c22acb",
+  "executableSha256": "9d94e94d04b6d0d08d957684efee1f5872b33c249be7ca790e121fe862260c0e",
   "platform": "windows/amd64",
   "auditedFiles": {
     "app/dispatcher/default.go": "8f79d2a5a12b4f51746f8947d8cf26cbdce635ab5e1a40e00bbfdc600e541622",
@@ -13,7 +13,7 @@
     "app/dns/dns.go": "6e3205d8afc9945eeaafbb1413175fe15fc470b2f65a714791206461737f56ad",
     "app/dns/dnscommon.go": "4ce03d62549f48d42f7c0b3c7a569e7bece05cb830cae6084ce3886770e4cef5",
     "app/dns/fakedns/fake.go": "0af055fd1c969d65613929fdebdbcc0274f704c6e3c7b759bacf5feb2bab96e1",
-    "app/dns/fakedns/wayrill_resolver.go": "3b223cb20243c32b0c5573ca45ba32ac522bc88f1f17df91d762d13d3f235120",
+    "app/dns/fakedns/wayrill_resolver.go": "ddea050f2bea0758bda8cdde02e13daccfe6d3e2e5ee78938d384ec1d8f401a5",
     "app/dns/fakedns/wayrill_shared.go": "1953ac76bfe8dd1d2eac5dc97a812724563c325ec42c466b7208d0fa1014e0f4",
     "app/dns/hosts.go": "5c4d3285a8c4085476a288e9c5ef52d02b6533c2af2dec6511982dd728053102",
     "app/dns/lua.go": "1dde45763889b6f5f969ac4a875d36065e4ac850b7507a10756a341345e7cdb0",

@@ -282,12 +282,7 @@ impl Manager {
         plan.release_relay();
         let options = plan.sharing_options.take();
         if plan.shared_source {
-            self.replace_shared(
-                plan.worker,
-                options.as_ref(),
-                generation,
-                plan.fake_dns.as_deref(),
-            )?;
+            self.replace_shared(plan, options.as_ref(), generation)?;
             return Ok(());
         }
         let adapter = self
@@ -334,7 +329,10 @@ impl Manager {
             generation,
             native::TunOptions {
                 metadata: metadata.as_deref(),
-                fakedns: plan.fake_dns.as_deref(),
+                dns: native::DnsIpc {
+                    fakedns: plan.fake_dns.as_deref(),
+                    resolver_auth: plan.resolver_auth(),
+                },
                 reuse_settings: true,
                 assets: exe.parent().unwrap(),
             },
@@ -360,32 +358,29 @@ impl Manager {
         // fail: rollback must never reuse a replaced provider's old secret.
         // Shared IPv6 uses the same host LUID and return routes throughout.
         if let Some(shared) = plan.shared.take() {
-            self.replace_shared(
-                shared.worker,
-                options.as_ref(),
-                generation,
-                shared.fake_dns.as_deref(),
-            )?;
+            self.replace_shared(*shared, options.as_ref(), generation)?;
         }
         Ok(())
     }
 
     fn replace_shared(
         &mut self,
-        worker: Value,
+        plan: Plan,
         options: Option<&sharing::Options>,
         generation: u64,
-        fake_dns: Option<&str>,
     ) -> Result<()> {
-        let shared_worker = worker.clone();
+        let shared_worker = plan.worker.clone();
         self.keeper
             .as_mut()
             .ok_or_else(|| invalid("The sharing keeper is missing."))?
             .replace_worker(
-                worker,
+                plan.worker,
                 options.ok_or_else(|| invalid("Sharing selection is missing."))?,
                 generation,
-                fake_dns,
+                native::DnsIpc {
+                    fakedns: plan.fake_dns.as_deref(),
+                    resolver_auth: plan.resolver_auth.as_deref(),
+                },
             )?;
         self.shared_worker = Some(shared_worker);
         Ok(())

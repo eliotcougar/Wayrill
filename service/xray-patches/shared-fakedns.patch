@@ -1671,7 +1671,7 @@ index 0000000..ec94dd1
 +)
 +
 +func TestWayrillResolverCancellationReleasesUnreadClient(t *testing.T) {
-+	t.Setenv("WAYRILL_FAKEDNS", "127.0.0.1:1:"+strings.Repeat("a", 64))
++	t.Setenv("WAYRILL_RESOLVER_AUTH", strings.Repeat("a", 64))
 +	remote, local := net.Pipe()
 +	defer remote.Close()
 +	defer local.Close()
@@ -1983,7 +1983,7 @@ new file mode 100644
 index 0000000..d291c3c
 --- /dev/null
 +++ b/app/dns/fakedns/wayrill_resolver.go
-@@ -0,0 +1,190 @@
+@@ -0,0 +1,234 @@
 +package fakedns
 +
 +// The private resolver bridge preserves native DNS lookup options. Ordinary DNS
@@ -1993,6 +1993,7 @@ index 0000000..d291c3c
 +	"bufio"
 +	"context"
 +	"crypto/subtle"
++	"encoding/hex"
 +	"encoding/json"
 +	"fmt"
 +	stdnet "net"
@@ -2000,6 +2001,7 @@ index 0000000..d291c3c
 +	"net/url"
 +	"os"
 +	"strings"
++	"sync/atomic"
 +	"time"
 +
 +	"github.com/xtls/xray-core/common/buf"
@@ -2025,10 +2027,24 @@ index 0000000..d291c3c
 +type WayrillResolver struct {
 +	address, secret string
 +	slots           chan struct{}
++	started         atomic.Bool
++}
++
++const (
++	wayrillResolverStartup = 8 * time.Second
++	wayrillResolverLimit   = 2 * time.Minute
++)
++
++func resolverSecret() (string, error) {
++	secret := os.Getenv("WAYRILL_RESOLVER_AUTH")
++	if _, err := hex.DecodeString(secret); len(secret) != 64 || err != nil {
++		return "", fmt.Errorf("invalid private resolver credential")
++	}
++	return secret, nil
 +}
 +
 +func NewWayrillResolver(u *url.URL) (*WayrillResolver, error) {
-+	_, secret, err := wayrillEndpoint(os.Getenv("WAYRILL_FAKEDNS"))
++	secret, err := resolverSecret()
 +	if err != nil {
 +		return nil, err
 +	}
@@ -2036,7 +2052,7 @@ index 0000000..d291c3c
 +	if err != nil || a.Addr() != netip.MustParseAddr("127.0.0.1") || a.Port() == 0 || u.Path != "" || u.RawQuery != "" || u.Fragment != "" || u.User != nil {
 +		return nil, fmt.Errorf("invalid private resolver endpoint")
 +	}
-+	return &WayrillResolver{a.String(), secret, make(chan struct{}, 32)}, nil
++	return &WayrillResolver{address: a.String(), secret: secret, slots: make(chan struct{}, 32)}, nil
 +}
 +func (*WayrillResolver) Name() string         { return "Wayrill native resolver" }
 +func (*WayrillResolver) IsDisableCache() bool { return true }
@@ -2044,7 +2060,7 @@ index 0000000..d291c3c
 +	if !wayrillDomain(domain) {
 +		return nil, 0, fmt.Errorf("invalid resolver domain")
 +	}
-+	ctx, cancel := context.WithTimeout(ctx, 8*time.Second)
++	ctx, cancel := context.WithTimeout(ctx, wayrillResolverLimit)
 +	defer cancel()
 +	select {
 +	case r.slots <- struct{}{}:
@@ -2052,7 +2068,7 @@ index 0000000..d291c3c
 +	case <-ctx.Done():
 +		return nil, 0, ctx.Err()
 +	}
-+	c, err := (&stdnet.Dialer{}).DialContext(ctx, "tcp4", r.address)
++	c, err := r.dial(ctx)
 +	if err != nil {
 +		return nil, 0, err
 +	}
@@ -2074,6 +2090,7 @@ index 0000000..d291c3c
 +	if err = wayrillDecode(data, &answer); err != nil {
 +		return nil, 0, err
 +	}
++	r.started.Store(true)
 +	if answer.RCode != 0 {
 +		return nil, answer.TTL, dns.RCodeError(answer.RCode)
 +	}
@@ -2094,15 +2111,37 @@ index 0000000..d291c3c
 +	return ips, answer.TTL, nil
 +}
 +
++func (r *WayrillResolver) dial(ctx context.Context) (stdnet.Conn, error) {
++	ctx, cancel := context.WithTimeout(ctx, wayrillResolverStartup)
++	defer cancel()
++	for {
++		conn, err := (&stdnet.Dialer{}).DialContext(ctx, "tcp4", r.address)
++		if err == nil {
++			return conn, nil
++		}
++		if r.started.Load() {
++			return nil, err
++		}
++		// The main core has to open its routing relays before the worker starts.
++		select {
++		case <-ctx.Done():
++			return nil, ctx.Err()
++		case <-time.After(100 * time.Millisecond):
++		}
++	}
++}
++
 +type wayrillContextClient interface {
 +	LookupIPContext(context.Context, string, dns.IPOption) ([]net.IP, uint32, error)
 +}
 +
-+var wayrillResolverSlots = make(chan struct{}, 32)
++// The main core and sharing worker can each have 32 lookups in flight
++// against the host resolver.
++var wayrillResolverSlots = make(chan struct{}, 64)
 +
 +func WayrillHandleResolver(ctx context.Context, link *transport.Link, client dns.Client) (bool, error) {
 +	inbound := session.InboundFromContext(ctx)
-+	if os.Getenv("WAYRILL_FAKEDNS") == "" || inbound == nil || !strings.HasPrefix(inbound.Tag, "wdr-n-") {
++	if inbound == nil || !strings.HasPrefix(inbound.Tag, "wdr-n-") {
 +		return false, nil
 +	}
 +	// This handler is reachable only through the service-generated loopback
@@ -2111,7 +2150,7 @@ index 0000000..d291c3c
 +	if conn == nil || inbound.Source.Network != net.Network_TCP || !inbound.Source.IsValid() || !inbound.Source.Address.Family().IsIP() || !inbound.Source.Address.IP().IsLoopback() {
 +		return true, fmt.Errorf("private resolver requires a loopback TCP connection")
 +	}
-+	_, secret, err := wayrillEndpoint(os.Getenv("WAYRILL_FAKEDNS"))
++	secret, err := resolverSecret()
 +	if err != nil {
 +		return true, err
 +	}
@@ -2125,16 +2164,21 @@ index 0000000..d291c3c
 +	if !ok {
 +		return true, fmt.Errorf("private resolver requires cancellable native DNS")
 +	}
-+	ctx, cancel := context.WithTimeout(ctx, 8*time.Second)
++	ctx, cancel := context.WithTimeout(ctx, wayrillResolverLimit)
 +	defer cancel()
 +	stop := context.AfterFunc(ctx, func() { conn.Close() })
 +	defer stop()
 +	reader := &buf.BufferedReader{Reader: link.Reader}
 +	defer reader.Close()
 +	frame := bufio.NewReaderSize(reader, 2048)
++	authentication := time.AfterFunc(wayrillResolverStartup, func() { conn.Close() })
++	defer authentication.Stop()
 +	data, err := frame.ReadSlice('\n')
 +	if err != nil {
 +		return true, err
++	}
++	if !authentication.Stop() {
++		return true, context.DeadlineExceeded
 +	}
 +	var request wayrillLookup
 +	if wayrillDecode(data, &request) != nil || subtle.ConstantTimeCompare([]byte(request.Auth), []byte(secret)) != 1 || !wayrillDomain(request.Domain) || !request.Option.IPv4Enable && !request.Option.IPv6Enable {
@@ -2231,7 +2275,7 @@ index 0000000..249ac07
 +	return c.LookupIP(domain, option)
 +}
 +func TestWayrillResolverPreservesNativeLookupOptions(t *testing.T) {
-+	t.Setenv("WAYRILL_FAKEDNS", "127.0.0.1:1:"+strings.Repeat("a", 64))
++	t.Setenv("WAYRILL_RESOLVER_AUTH", strings.Repeat("a", 64))
 +	l, e := net.Listen("tcp4", "127.0.0.1:0")
 +	if e != nil {
 +		t.Fatal(e)
@@ -2295,7 +2339,7 @@ index 0000000..249ac07
 +
 +func TestWayrillResolverCancelsNativeLookupWhenCallerDisconnects(t *testing.T) {
 +	secret := strings.Repeat("a", 64)
-+	t.Setenv("WAYRILL_FAKEDNS", "127.0.0.1:1:"+secret)
++	t.Setenv("WAYRILL_RESOLVER_AUTH", secret)
 +	remote, local := net.Pipe()
 +	defer remote.Close()
 +	defer local.Close()

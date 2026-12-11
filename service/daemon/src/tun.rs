@@ -1277,6 +1277,7 @@ pub struct Plan {
     uplink: String,
     reservation: Option<TcpListener>,
     dns_reservation: Option<TcpListener>,
+    resolver_auth: Option<String>,
     applications: Option<Value>,
     shared: Option<Box<Plan>>,
     shared_source: bool,
@@ -1285,6 +1286,9 @@ pub struct Plan {
     network_key: Value,
 }
 impl Plan {
+    pub(crate) fn resolver_auth(&self) -> Option<&str> {
+        self.resolver_auth.as_deref()
+    }
     pub(crate) fn set_fake_dns(&mut self, endpoint: Option<&str>) {
         self.fake_dns = endpoint.map(str::to_owned);
         if let Some(shared) = &mut self.shared {
@@ -1450,6 +1454,8 @@ pub fn prepare_with_applications(
             }
         }
         if let Some(primary) = &mut plan {
+            // With both captures, the shared worker queries the host's resolver.
+            shared.resolver_auth.clone_from(&primary.resolver_auth);
             if options.ipv6 {
                 primary.routing_aliases =
                     shared_ipv6_worker(&mut primary.worker, &shared.worker, &options.private_id)?;
@@ -1469,6 +1475,34 @@ pub fn prepare_with_applications(
 }
 const POLICY_RELAY_TAG_PREFIX: &str = "wtr-p-";
 const POLICY_RELAY_PASSWORD_PREFIX: &str = "wayrill-relay/";
+
+fn resolver_bridge(dns: &Value, port: u16) -> Value {
+    // The bridge occupies one Xray nameserver entry, but its worker can try
+    // several configured servers. Allow their combined budget plus startup time.
+    let timeout = dns["servers"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|server| {
+            server["timeoutMs"]
+                .as_u64()
+                .filter(|timeout| *timeout > 0)
+                .unwrap_or(4_000)
+        })
+        .fold(8_000u64, u64::saturating_add)
+        .min(120_000);
+    let mut bridge = json!({
+        "servers":[{"address":format!("wayrill-dns://127.0.0.1:{port}"),"timeoutMs":timeout}]
+    });
+    // Bootstrap hosts also serve the restricted core's own proxy transports.
+    // The worker owns the authored selection, scripts, and fallback policy.
+    for key in ["hosts", "queryStrategy"] {
+        if let Some(value) = dns.get(key) {
+            bridge[key] = value.clone();
+        }
+    }
+    bridge
+}
 
 fn prepare_source(
     config: &Value,
@@ -1631,14 +1665,16 @@ fn prepare_source(
         worker["fakedns"] = pools.clone();
     }
     let mut dns_reservation = None;
+    let mut resolver_auth = None;
     if bridge_dns {
-        let reserved_dns = crate::sockets::reserve_loopback(&worker)?;
+        // The worker has no other socket inbound yet. Exclude the main core's
+        // planned listeners, including ones Windows has not bound yet.
+        let reserved_dns = crate::sockets::reserve_loopback(&main)?;
         let dns_port = reserved_dns
             .local_addr()
             .map_err(|e| ApiError::io("Read TUN resolver", e))?
             .port();
-        let native = config.get("fakedns").is_some_and(|p| !p.is_null());
-        let dns_tag = format!("wdr-{}{}", if native { "n-" } else { "" }, random_tag_id()?);
+        let dns_tag = format!("wdr-n-{}", random_tag_id()?);
         let dns_out = format!("wdo-{}", random_tag_id()?);
         worker["inbounds"].as_array_mut().unwrap().push(json!({"tag":dns_tag,"protocol":"dokodemo-door","listen":"127.0.0.1","port":dns_port,"settings":{"address":"1.1.1.1","port":53,"network":"tcp"}}));
         worker["outbounds"]
@@ -1651,11 +1687,9 @@ fn prepare_source(
         );
         // The full resolver lives in the scoped worker. The main core uses its local
         // TCP resolver bridge, so +local transports cannot recurse into TUN routes.
-        let scheme = if native { "wayrill-dns" } else { "tcp+local" };
-        main["dns"]["servers"] = json!([format!("{scheme}://127.0.0.1:{dns_port}")]);
-        main["dns"]["disableFallback"] = json!(false);
-        main["dns"]["disableFallbackIfMatch"] = json!(false);
+        main["dns"] = resolver_bridge(&main["dns"], dns_port);
         dns_reservation = Some(reserved_dns);
+        resolver_auth = Some(random_id()? + &random_id()?);
     }
     let name = adapter_name(&input["settings"], shared_source)?.to_owned();
     Ok(Plan {
@@ -1667,6 +1701,7 @@ fn prepare_source(
         uplink,
         reservation: Some(reservation),
         dns_reservation,
+        resolver_auth,
         applications: Some(application_input),
         shared: None,
         shared_source,
@@ -2252,7 +2287,10 @@ impl Manager {
             generation,
             native::TunOptions {
                 metadata: endpoint.as_deref(),
-                fakedns: plan.fake_dns.as_deref(),
+                dns: native::DnsIpc {
+                    fakedns: plan.fake_dns.as_deref(),
+                    resolver_auth: plan.resolver_auth(),
+                },
                 reuse_settings: reused,
                 assets: exe.parent().unwrap(),
             },
@@ -2376,7 +2414,7 @@ impl Manager {
         let shared_worker = plan.worker.clone();
         self.keeper.as_mut().unwrap().call(
             "start",
-            json!({"options":options,"worker":plan.worker,"hostIndex":host_index,"hostIpv6":host_ipv6,"fakeDns":plan.fake_dns}),
+            json!({"options":options,"worker":plan.worker,"hostIndex":host_index,"hostIpv6":host_ipv6,"fakeDns":plan.fake_dns,"resolverAuth":plan.resolver_auth}),
         )?;
         self.shared_worker = Some(shared_worker);
         if self.uplink.is_none() {
@@ -2421,6 +2459,20 @@ impl Manager {
         if self.keeper.is_some() {
             self.sharing.pause(false)?;
         }
+        Ok(())
+    }
+    pub fn retire_for_rebuild(&mut self) -> Result<()> {
+        use crate::lifecycle::SharingExit;
+        self.sharing.prepare_rebuild(self.keeper.is_some())?;
+        self.retire(SharingExit::Suspend)?;
+        self.sharing.finish_rebuild()?;
+        if self.adapters.has(adapters::Kind::Host)? || self.adapters.has(adapters::Kind::Ics)? {
+            let ids = self.adapters.ids()?;
+            adapters::assert_unshared(&ids, &self.sharing_inspect()?)?;
+            self.adapters.disable(adapters::Kind::Host, None)?;
+            self.adapters.remove_all()?;
+        }
+        self.adapter_recovery_error = None;
         Ok(())
     }
     pub fn retire(&mut self, sharing: crate::lifecycle::SharingExit) -> Result<()> {
@@ -2858,15 +2910,18 @@ mod tests {
     #[test]
     fn native_resolver_settings_live_in_worker_and_main_only_uses_local_bridge() {
         let mut c = config();
-        c["dns"] = json!({"tag":"resolver","disableFallback":true,"servers":[{"address":"tcp+local://192.0.2.53:53","domains":["full:inside.example"]}]});
+        c["dns"] = json!({"tag":"resolver","disableFallback":true,"queryStrategy":"UseIPv4","hosts":{"example.net":"192.0.2.4"},"servers":[{"address":"tcp+local://192.0.2.53:53","domains":["full:inside.example"],"timeoutMs":4500},"1.1.1.1"]});
         let plan = prepare(&c).unwrap().unwrap();
-        assert_eq!(plan.worker["dns"]["servers"], c["dns"]["servers"]);
-        assert_eq!(plan.worker["dns"]["disableFallback"], true);
-        assert!(plan.main["dns"]["servers"][0]
+        assert_eq!(plan.worker["dns"], c["dns"]);
+        let bridge = &plan.main["dns"];
+        assert!(bridge["servers"][0]["address"]
             .as_str()
             .unwrap()
-            .starts_with("tcp+local://127.0.0.1:"));
-        assert_eq!(plan.main["dns"]["disableFallback"], false);
+            .starts_with("wayrill-dns://127.0.0.1:"));
+        assert_eq!(bridge["servers"][0]["timeoutMs"], 16_500);
+        assert_eq!(bridge["hosts"], c["dns"]["hosts"]);
+        assert!(bridge.get("disableFallback").is_none());
+        assert_eq!(bridge["queryStrategy"], c["dns"]["queryStrategy"]);
         c["dns"]["servers"] = json!(["localhost"]);
         assert!(validate(&c).is_err());
     }

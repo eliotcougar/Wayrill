@@ -2,7 +2,7 @@
   "xray": {
     "version": "26.11.9",
     "prerelease": false,
-    "executableSha256": "E10B72528CE5A28BFD644F05C8FC724EB5B495A9453FCDDB0DBCE0F5F4C22ACB",
+    "executableSha256": "9D94E94D04B6D0D08D957684EFEE1F5872B33C249BE7CA790E121FE862260C0E",
     "license": "MPL-2.0",
     "release": "https://github.com/XTLS/Xray-core/releases/tag/v26.11.9",
     "sourceCommit": "676eaf66f8f05d4d558ee7a74b4736623d3feeb9",
@@ -11,7 +11,7 @@
       "tag": "Wayrill-socket-defaults",
       "goVersion": "1.27.3",
       "fakeDnsPatch": "service/xray-patches/shared-fakedns.patch",
-      "fakeDnsPatchSha256": "2838FAED0F47421B56933B5A5B2F62C1C90482826E1DD8FD040E7419A9DAC6F0",
+      "fakeDnsPatchSha256": "260D2F888223BD574BB17F187D2971BE6C033CE8EBD5ABB3699FFA625EB6273A",
       "relayTelemetryPatch": "service/xray-patches/relay-telemetry.patch",
       "relayTelemetryPatchSha256": "865C6AD73FFF01F5C8B54D88E3FD5F0E88B8A490F4668973A376E1A2E12BEDA1",
       "utlsHandshakePatch": "service/xray-patches/utls-handshake-timeout.patch",

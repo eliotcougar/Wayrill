@@ -82,6 +82,8 @@ function commandNotice(method: string, snapshot: ServiceSnapshot | null): string
     return 'The submitted configuration passed Xray validation. The running configuration was not changed.';
   if (!snapshot) return 'Command completed. Refresh to check the current runtime state.';
   if (method === 'config.refreshOutbounds') return 'Running outbounds updated.';
+  if (method === 'config.rebuildRouting')
+    return `Routing rebuilt from the selected graph. Applied revision ${snapshot.config.revision}.`;
   if (method === 'config.applyAndStart')
     return `Apply completed. Service reported revision ${snapshot.config.revision}; Xray: ${snapshot.core.state}.`;
   if (method === 'core.start' || method === 'core.restart')
