@@ -61,13 +61,11 @@ export class Capture {
   /** Restoring a cached document does not emit a main-frame webRequest.
    * @param {Navigation} navigation */
   committed(navigation) {
-    if (navigation.frameId !== 0 || navigation.tabId < 0) return;
+    if (navigation.frameId !== 0 || navigation.tabId < 0) return false;
     const host = hostname(navigation.url);
-    if (!host) {
-      this.pages.delete(navigation.tabId);
-      return;
-    }
+    if (!host) return this.pages.delete(navigation.tabId);
     let page = this.pages.get(navigation.tabId);
+    if (page && page.documentId === navigation.documentId && page.host === host) return false;
     if (
       !page ||
       (page.documentId
@@ -77,6 +75,7 @@ export class Capture {
       page = this.start(navigation.tabId, navigation.timeStamp);
     page.documentId = navigation.documentId;
     page.host = host;
+    return true;
   }
   /** @param {Request} request */
   before(request) {

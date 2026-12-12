@@ -23,28 +23,28 @@ const ready = Promise.all([api.storage.session.get('pages'), api.tabs.query({})]
 // or overwriting the next navigation after a service-worker restart.
 let lane = ready;
 let writes = Promise.resolve();
-/** @type {ReturnType<typeof setTimeout>|undefined} */
-let flushTimer;
-/** @param {() => void} action */
+let scheduled = false;
+
+async function checkpoint() {
+  // Keep the slot reserved while waiting behind a slow write. Changes during
+  // that wait are already part of the snapshot we are about to take.
+  scheduled = false;
+  try {
+    await api.storage.session.set({ pages: [...capture.pages.values()] });
+    storageError = '';
+  } catch {
+    storageError = 'Session storage is unavailable. Capture may reset when the extension sleeps.';
+  }
+}
+/** @param {() => boolean | import('./capture.js').Page | null} action */
 function change(action) {
   lane = lane
     .then(() => {
-      action();
-      if (!flushTimer) {
-        flushTimer = setTimeout(() => {
-          flushTimer = undefined;
-          writes = writes
-            .then(async () => {
-              await lane;
-              await api.storage.session.set({ pages: [...capture.pages.values()] });
-              storageError = '';
-            })
-            .catch(() => {
-              storageError =
-                'Session storage is unavailable. Capture may reset when the extension sleeps.';
-            });
-        }, 250);
-      }
+      if (!action() || scheduled) return;
+      scheduled = true;
+      setTimeout(() => {
+        writes = writes.then(checkpoint);
+      }, 250);
     })
     .catch(() => {
       storageError = 'Capture failed. Reload this page to start again.';
@@ -54,37 +54,25 @@ function change(action) {
 const filter = { urls: ['<all_urls>'] };
 // An unpacked upgrade can start new code before its cached manifest is reloaded.
 api.webNavigation.onCommitted.addListener((navigation) => {
-  change(() => {
-    capture.committed(navigation);
-  });
+  change(() => capture.committed(navigation));
 });
 api.webRequest.onBeforeRequest.addListener((request) => {
   if (request.tabId < 0) return;
-  change(() => {
-    capture.before(request);
-  });
+  change(() => capture.before(request));
 }, filter);
 api.webRequest.onCompleted.addListener((request) => {
   if (request.tabId < 0) return;
-  change(() => {
-    capture.finish(request, false);
-  });
+  change(() => capture.finish(request, false));
 }, filter);
 api.webRequest.onErrorOccurred.addListener((request) => {
   if (request.tabId < 0) return;
-  change(() => {
-    capture.finish(request, true);
-  });
+  change(() => capture.finish(request, true));
 }, filter);
 api.tabs.onRemoved.addListener((tabId) => {
-  change(() => {
-    capture.pages.delete(tabId);
-  });
+  change(() => capture.pages.delete(tabId));
 });
 api.tabs.onReplaced?.addListener((_added, removed) => {
-  change(() => {
-    capture.pages.delete(removed);
-  });
+  change(() => capture.pages.delete(removed));
 });
 api.runtime.onMessage.addListener((message, sender, respond) => {
   if (

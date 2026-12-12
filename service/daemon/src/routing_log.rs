@@ -330,7 +330,7 @@ struct Row {
     connection_id: Option<String>,
     transport: &'static str,
     source: &'static str,
-    shared: bool,
+    companion: Option<(Arc<str>, u16)>,
     application_match: Option<ApplicationMatch>,
     event: Option<Arc<(u32, String)>>,
     weight: usize,
@@ -340,9 +340,23 @@ impl Row {
         self.selection.get().map_or(&self.outbound, |s| &s.outbound)
     }
 
-    fn blocked(&self) -> bool {
-        self.selection.get().map_or(self.blocked, |s| s.blocked)
+    fn companion_path(&self) -> impl Iterator<Item = CompanionHop<'_>> {
+        self.trail.iter().take(8).map(|hop| CompanionHop {
+            filter_id: &hop.filter_id,
+            rule_id: hop.rule_id.as_deref(),
+            rule: &hop.rule,
+            output: &hop.output,
+        })
     }
+}
+
+#[derive(Serialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+struct CompanionHop<'a> {
+    filter_id: &'a str,
+    rule_id: Option<&'a str>,
+    rule: &'a str,
+    output: &'a str,
 }
 
 struct Selection {
@@ -404,8 +418,8 @@ struct State {
     // Retain one last host decision per destination independently of log churn.
     // Shared clients must neither replace nor evict this Companion history.
     // Both stores have explicit row and byte bounds.
-    known: BTreeMap<String, Arc<Row>>,
-    known_order: BTreeMap<u64, String>,
+    known: BTreeMap<Arc<str>, Arc<Row>>,
+    known_order: BTreeMap<u64, Arc<str>>,
     known_bytes: usize,
     seen: HashSet<Arc<(u32, String)>>,
     relays: RelayObservations,
@@ -560,7 +574,20 @@ impl Log {
         } else {
             0
         };
+        let companion = if route.shared || source == "ICS TUN" {
+            None
+        } else {
+            decision
+                .destination
+                .rsplit_once(':')
+                .and_then(|(host, port)| {
+                    let port = port.parse::<u16>().ok()?;
+                    let host = wayrill_protocol::companion::normalize_host(host).ok()?;
+                    Some((Arc::<str>::from(host), port))
+                })
+        };
         let weight = decision.destination.len()
+            + companion.as_ref().map_or(0, |(host, _)| host.len())
             + outbound.len()
             + balancer.as_ref().map_or(0, String::len)
             // Reserve room for a member name arriving after this row.
@@ -588,7 +615,7 @@ impl Log {
                 .map(|id| format!("{generation}/{origin}/{id}")),
             transport: decision.transport,
             source,
-            shared: route.shared || source == "ICS TUN",
+            companion,
             application_match,
             event,
             weight,
@@ -604,19 +631,13 @@ impl Log {
                 .relays
                 .record(id, RelayObservation::Rule(Arc::downgrade(&row)));
         }
-        if let Some(host) = row.destination.rsplit_once(':').and_then(|(host, port)| {
-            if row.shared {
-                return None;
-            }
-            port.parse::<u16>().ok()?;
-            wayrill_protocol::companion::normalize_host(host).ok()
-        }) {
+        if let Some((host, _)) = &row.companion {
             if let Some(old) = state.known.insert(host.clone(), row.clone()) {
                 state.known_bytes -= old.weight;
                 state.known_order.remove(&old.id);
             }
             state.known_bytes += row.weight;
-            state.known_order.insert(row.id, host);
+            state.known_order.insert(row.id, host.clone());
             while state.known.len() > CAPACITY || state.known_bytes > BYTES {
                 let Some((_, host)) = state.known_order.pop_first() else {
                     break;
@@ -739,83 +760,84 @@ impl Log {
     /// Keep last known decisions in a bounded per-destination history, including Block.
     /// Each match carries its own revision/generation, even after Stop or activation.
     pub fn companion(&self, hosts: &BTreeSet<String>, instance: &str, now: u64) -> Value {
-        use wayrill_protocol::companion::normalize_host;
         let state = self.state.lock().unwrap();
-        let session = state.session.as_ref();
-        let mut results: BTreeMap<&str, Vec<Value>> =
-            hosts.iter().map(|s| (s.as_str(), Vec::new())).collect();
-        let mut truncated = BTreeSet::new();
-        let mut bytes = 0;
-        let mut epochs = BTreeMap::new();
-        for row in state
-            .rows
+        let session = state.session.as_ref().map(|s| (s.generation, s.revision));
+        let collecting = state.collecting;
+        let rows: Vec<_> = state.rows.iter().rev().cloned().collect();
+        // Entries still in the ring are already present in newest-first order.
+        let mut older: Vec<_> = hosts
             .iter()
-            .rev()
-            .chain(
-                state
-                    .known_order
-                    .values()
-                    .rev()
-                    .filter_map(|host| state.known.get(host)),
-            )
-            .filter(|row| !row.shared)
-        {
-            let Some((host, port)) = row.destination.rsplit_once(':') else {
+            .filter_map(|host| state.known.get(host.as_str()))
+            .filter(|row| row.id <= state.expired_through)
+            .cloned()
+            .collect();
+        drop(state);
+        older.sort_unstable_by_key(|row| std::cmp::Reverse(row.id));
+
+        #[derive(Default)]
+        struct Matches<'a> {
+            epoch: Option<(u64, u64)>,
+            routes: Vec<(&'a Row, &'a str, bool, u16)>,
+            values: Vec<Value>,
+            truncated: bool,
+        }
+        let mut results: BTreeMap<_, _> = hosts
+            .iter()
+            .map(|s| (s.as_str(), Matches::default()))
+            .collect();
+        let mut bytes = 0;
+        for row in rows.iter().chain(&older) {
+            let Some((host, port)) = &row.companion else {
                 continue;
             };
-            let Ok(host) = normalize_host(host) else {
-                continue;
-            };
-            let Some(matches) = results.get_mut(host.as_str()) else {
-                continue;
-            };
-            let Ok(port) = port.parse::<u16>() else {
+            let Some(matches) = results.get_mut(host.as_ref()) else {
                 continue;
             };
             // A newer observed revision replaces the old route set for this
             // host. Do not mix an old Block with a new Direct observation.
-            let epoch = epochs
-                .entry(host.clone())
-                .or_insert((row.generation, row.revision));
+            let epoch = matches.epoch.get_or_insert((row.generation, row.revision));
             if *epoch != (row.generation, row.revision) {
                 continue;
             }
-            let path = Value::Array(row
-                .trail
-                .iter()
-                .take(8)
-                .map(|hop| json!({"filterId":hop.filter_id,"ruleId":hop.rule_id,"rule":hop.rule,"output":hop.output}))
-                .collect());
-            let action = if row.blocked() { "block" } else { "route" };
-            if matches.iter().any(|m| {
-                m["outbound"] == row.outbound()
-                    && m["port"] == port
-                    && m["transport"] == row.transport
-                    && m["path"] == path
-                    && m["action"] == action
+            // A late selection must supply both the action and the member together.
+            let (outbound, blocked) = row
+                .selection
+                .get()
+                .map_or((row.outbound.as_str(), row.blocked), |s| {
+                    (s.outbound.as_str(), s.blocked)
+                });
+            if matches.routes.iter().any(|(other, name, block, p)| {
+                *name == outbound
+                    && p == port
+                    && *block == blocked
+                    && other.transport == row.transport
+                    && (Arc::ptr_eq(&other.trail, &row.trail)
+                        || other.companion_path().eq(row.companion_path()))
             }) {
                 continue;
             }
-            if matches.len() == 3 {
-                truncated.insert(host);
+            if matches.routes.len() == 3 {
+                matches.truncated = true;
                 continue;
             }
-            let value = json!({"outbound":row.outbound(),"port":port,"transport":row.transport,
+            let action = if blocked { "block" } else { "route" };
+            let value = json!({"outbound":outbound,"port":port,"transport":row.transport,
                     "timestampMs":row.timestamp,"generation":row.generation,"revision":row.revision,
                     "action":action,
-                    "source":row.source,"path":path,"pathTruncated":row.trail.len()>8});
+                    "source":row.source,"path":row.companion_path().collect::<Vec<_>>(),"pathTruncated":row.trail.len()>8});
             let size = serde_json::to_vec(&value).map_or(usize::MAX, |v| v.len());
             if size > 768 * 1024 - bytes {
-                truncated.insert(host);
+                matches.truncated = true;
                 continue;
             }
             bytes += size;
-            matches.push(value);
+            matches.routes.push((row, outbound, blocked, *port));
+            matches.values.push(value);
         }
         let hosts: Vec<_> = results.into_iter().map(|(host, matches)|
-            json!({"host":host,"matches":matches,"truncated":truncated.contains(host)})).collect();
-        json!({"instanceId":instance,"generation":session.map(|s|s.generation),"revision":session.map(|s|s.revision),
-            "state":if state.collecting {"collecting"} else if session.is_some() {"stopped"} else {"unconfigured"},
+            json!({"host":host,"matches":matches.values,"truncated":matches.truncated})).collect();
+        json!({"instanceId":instance,"generation":session.map(|s|s.0),"revision":session.map(|s|s.1),
+            "state":if collecting {"collecting"} else if session.is_some() {"stopped"} else {"unconfigured"},
             "timestampMs":now,"capacity":CAPACITY,"hosts":hosts})
     }
 }
