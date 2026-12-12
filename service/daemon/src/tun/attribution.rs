@@ -15,6 +15,7 @@ use wayrill_protocol::{ApiError, Result};
 
 const POLL: Duration = Duration::from_secs(2);
 const MAX_RETRY: Duration = Duration::from_secs(30);
+const STABLE: Duration = Duration::from_secs(30);
 
 pub(super) struct Provider {
     stop: mpsc::Sender<()>,
@@ -41,15 +42,15 @@ impl Provider {
             .name("wayrill-tun-attribution".into())
             .spawn(move || {
                 let mut worker = Some(worker);
-                let mut retry = POLL;
+                let mut retry = Duration::ZERO;
                 let mut healthy_since = Instant::now();
                 let mut recovering = false;
                 while matches!(wake.recv_timeout(if worker.is_some() { POLL } else { retry }), Err(mpsc::RecvTimeoutError::Timeout)) {
                     let failure = if let Some(active) = worker.as_mut() {
                         match active.route("applications.status", json!({}), &signal) {
                             Ok(reply) if reply["state"] == "running" => {
-                                if healthy_since.elapsed() >= MAX_RETRY {
-                                    retry = POLL;
+                                if healthy_since.elapsed() >= STABLE {
+                                    retry = Duration::ZERO;
                                 }
                                 continue;
                             }
@@ -76,15 +77,15 @@ impl Provider {
                                 crate::diagnostics::log("attribution", "info", "TUN attribution recovered on its existing capture routes.");
                                 continue;
                             }
-                            Err(error) => {
-                                retry = (retry * 2).min(MAX_RETRY);
-                                error
-                            }
+                            Err(error) => error,
                         }
                     };
                     if signal.load(Ordering::Acquire) {
                         break;
                     }
+                    // A successful start alone does not prove stability. Count
+                    // early exits and failed starts in the same retry sequence.
+                    retry = (retry * 2).clamp(POLL, MAX_RETRY);
                     if !recovering {
                         crate::diagnostics::log("attribution", "warn", &format!(
                             "Rebuilding TUN attribution while capture stays in place: {}", failure.message
