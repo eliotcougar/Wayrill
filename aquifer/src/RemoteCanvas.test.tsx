@@ -120,7 +120,7 @@ it('persists completed drags and keyboard moves, avoiding writes during a drag',
   });
 });
 
-it('fits a new graph only after node measurement and saves the resulting viewport', async () => {
+it('keeps the initial fit clean and saves subsequent viewport changes', async () => {
   const onLayout = vi.fn();
   await act(async () =>
     root.render(
@@ -141,7 +141,9 @@ it('fits a new graph only after node measurement and saves the resulting viewpor
   );
   expect(flow.fitView).toHaveBeenCalledOnce();
   await act(async () => rendered.current!.onMoveEnd(null, { x: 23, y: 40, zoom: 0.5 }));
-  expect(onLayout).toHaveBeenLastCalledWith({ viewport: { x: 23, y: 40, zoom: 0.5 } });
+  expect(onLayout).not.toHaveBeenCalled();
+  await act(async () => rendered.current!.onMoveEnd(null, { x: 15, y: 10, zoom: 1 }));
+  expect(onLayout).toHaveBeenLastCalledWith({ viewport: { x: 15, y: 10, zoom: 1 } });
 });
 
 it('offers worker recovery without changing the saved layout or graph', async () => {

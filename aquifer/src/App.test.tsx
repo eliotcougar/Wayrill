@@ -2,6 +2,8 @@
 import { act } from 'react';
 import { createHash, webcrypto } from 'node:crypto';
 import { createRoot, type Root } from 'react-dom/client';
+import { emit } from '@tauri-apps/api/event';
+import { clearMocks, mockIPC } from '@tauri-apps/api/mocks';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import App from './App';
 import { demoConfig } from './demo';
@@ -1021,6 +1023,58 @@ it('keeps User set bindings correct when Core settings removes an API listener b
   expect(result.inbounds[0].tag).toBe('public-vless');
   expect(result.inbounds[0].settings.clients).toHaveLength(2);
   expect(result.api).toBeUndefined();
+});
+it('refuses installer exit for nested drafts and releases the guard on discard', async ({
+  onTestFinished,
+}) => {
+  vi.stubGlobal('isTauri', true);
+  const reply = vi.fn();
+  mockIPC(
+    (command, args) => {
+      if (command === 'installer_exit_reply') reply(args);
+      return false;
+    },
+    { shouldMockEvents: true },
+  );
+  onTestFinished(clearMocks);
+  const requestExit = async (safe: boolean) => {
+    reply.mockClear();
+    await emit('wayrill-installer-exit');
+    expect(reply).toHaveBeenCalledExactlyOnceWith({ safe });
+  };
+  await act(async () =>
+    root.render(<App key="desktop" client={client} credentialStore={credentialStore} />),
+  );
+  await act(async () => button('Read server').click());
+  await requestExit(true);
+  await menuAction('Server', 'Private port forwarding…');
+  await act(async () => button('Add service').click());
+  await requestExit(false);
+  expect(button('Remove Service 1')).toBeDefined();
+  await act(async () => button('Cancel').click());
+  await requestExit(true);
+
+  await act(async () => button('Stash').click());
+  await act(async () => button('Add outbound').click());
+  await act(async () => {
+    const picker = host.querySelector<HTMLSelectElement>('dialog.app-dialog select')!;
+    picker.value = 'outbound:freedom';
+    picker.dispatchEvent(new Event('change', { bubbles: true }));
+  });
+  await act(async () => button('Continue').click());
+  await inputValue('Outbound tag', 'unsaved');
+  await requestExit(false);
+  expect(host.querySelector<HTMLInputElement>('[aria-label="Outbound tag"]')?.value).toBe(
+    'unsaved',
+  );
+  const confirm = vi.spyOn(window, 'confirm').mockReturnValue(true);
+  await act(async () =>
+    host
+      .querySelector<HTMLButtonElement>('.remote-settings-dialog footer button[type="button"]')!
+      .click(),
+  );
+  confirm.mockRestore();
+  await requestExit(true);
 });
 it('locates an existing outbound from Stash without duplicating or changing its definition', async () => {
   await act(async () => button('Read server').click());

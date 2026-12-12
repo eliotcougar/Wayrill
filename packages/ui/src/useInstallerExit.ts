@@ -1,9 +1,25 @@
 import { invoke, isTauri } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
-import { useEffect, useEffectEvent } from 'react';
+import { useEffect, useEffectEvent, useLayoutEffect } from 'react';
+
+// Each WebView has one installer handoff. Nested editors can own drafts
+// before the document knows about them, including during the same commit.
+let blockers = 0;
+
+export function useInstallerExitBlocker(active = true) {
+  useLayoutEffect(() => {
+    if (!active) return;
+    blockers++;
+    return () => {
+      blockers--;
+    };
+  }, [active]);
+}
 
 export function useInstallerExit(canClose: () => boolean) {
-  const reply = useEffectEvent(() => invoke('installer_exit_reply', { safe: canClose() }));
+  const reply = useEffectEvent(() =>
+    invoke('installer_exit_reply', { safe: blockers === 0 && canClose() }),
+  );
 
   useEffect(() => {
     if (!isTauri()) return;

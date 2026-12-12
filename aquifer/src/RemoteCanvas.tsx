@@ -68,7 +68,9 @@ function RoutedCanvas({
   const flow = useReactFlow<ViewNode>();
   const focusNode = useInternalNode<ViewNode>(focusId);
   const { paths, blocked, error, retry } = useEdgeRouting();
-  const viewReady = useRef(!!layout.viewport);
+  const initialView = useRef<'waiting' | 'fitting' | 'ready'>(
+    layout.viewport ? 'ready' : 'waiting',
+  );
   const nodesInitialized = useNodesInitialized();
   useImperativeHandle(
     ref,
@@ -140,8 +142,10 @@ function RoutedCanvas({
     [layout.positions, onLayout],
   );
   useEffect(() => {
-    if (viewReady.current || !nodesInitialized) return;
-    viewReady.current = true;
+    if (initialView.current !== 'waiting' || !nodesInitialized) return;
+    // The initial fit emits a move event too. Opening a clean document
+    // must not create a saved viewport or prevent an installer handoff.
+    initialView.current = 'fitting';
     void flow.fitView({ padding: 0.15, maxZoom: 1 });
   }, [flow, nodesInitialized]);
   return (
@@ -169,8 +173,11 @@ function RoutedCanvas({
           nodeTypes={nodeTypes}
           edgeTypes={edgeTypes}
           onNodesChange={onNodesChange}
-          onMoveEnd={(_, viewport) => {
-            if (viewReady.current) onLayout({ viewport });
+          onMoveEnd={(event, viewport) => {
+            if (initialView.current === 'waiting' && !event) return;
+            const automaticFit = initialView.current === 'fitting' && !event;
+            initialView.current = 'ready';
+            if (!automaticFit) onLayout({ viewport });
           }}
           defaultViewport={layout.viewport}
           onNodeClick={(_, n) => onSelect(n.id)}

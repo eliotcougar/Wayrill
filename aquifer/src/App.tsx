@@ -245,7 +245,6 @@ export default function App({
       !busy &&
       !setupBusy &&
       !catalog &&
-      !settingsId &&
       !usersDialog &&
       chainRoot === null &&
       !deploymentOpen &&

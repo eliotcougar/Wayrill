@@ -1,4 +1,5 @@
 import { EditorTabList, useEditorTabs } from '@wayrill/ui/EditorTabs';
+import { useInstallerExitBlocker } from '@wayrill/ui/useInstallerExit';
 import { useEffect, useId, useRef, useState } from 'react';
 import { jsonEqual, jsonRecord, jsonText, parseXrayJson } from './graph/xrayJson';
 import { errorMessage } from './remoteClient';
@@ -48,6 +49,8 @@ export default function RemoteSettings({
   onSave: (value: unknown, listeners?: ApiListener[], outputs?: RoutingOutput[]) => void;
   onClose: () => void;
 }) {
+  // Also covers newly created Stash outbounds with no document node yet.
+  useInstallerExitBlocker();
   const dialog = useRef<HTMLDialogElement>(null);
   const form = useRef<HTMLFormElement>(null);
   const body = useRef<HTMLDivElement>(null);

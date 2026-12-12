@@ -1,6 +1,8 @@
 import { useEffect, useRef, useState } from 'react';
 import { Copy, Plus, Trash2, X } from 'lucide-react';
 import { maxPrivateServices } from '@wayrill/core/privateForwarding';
+import { useInstallerExitBlocker } from '@wayrill/ui/useInstallerExit';
+import { jsonEqual } from './graph/xrayJson';
 import {
   parsePrivateForwarding,
   privateForwardingInbounds,
@@ -30,12 +32,14 @@ export default function PrivateForwardingDialog({
 }) {
   const dialog = useRef<HTMLDialogElement>(null);
   const inbounds = privateForwardingInbounds(config);
-  const [draft, setDraft] = useState<PrivateForwarding>(
+  const [baseline] = useState<PrivateForwarding>(
     () => initial ?? { inboundTag: inbounds[0]?.tag ?? '', publishers: [], viewers: [] },
   );
+  const [draft, setDraft] = useState(baseline);
   const [message, setMessage] = useState('');
   const [error, setError] = useState('');
   const [copying, setCopying] = useState(false);
+  useInstallerExitBlocker(copying || !jsonEqual(draft, baseline));
   const hasProfiles = Boolean(draft.publishers.length || draft.viewers.length);
   const inbound = inbounds.find((item) => item.tag === draft.inboundTag);
   const route =
