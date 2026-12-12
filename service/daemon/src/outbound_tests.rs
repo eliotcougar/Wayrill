@@ -211,11 +211,31 @@ struct State {
     reservation: Option<crate::operation_gate::Foreground>,
 }
 impl State {
-    fn finish_target(&mut self, id: String, name: Option<&String>, result: Result<TestResult>) {
+    fn finish_target(
+        &mut self,
+        mode: Mode,
+        id: String,
+        name: Option<&String>,
+        result: Result<TestResult>,
+    ) {
         self.previews.remove(&id);
         let mut result = match result {
             Ok(result) => result,
             Err(error) if error.code == TEST_CANCELLED => return,
+            // Health probes return completed HTTP failures as measurements.
+            // A local setup failure cannot authorize deleting a Stash entry.
+            Err(error) if mode == Mode::Health => {
+                self.error.get_or_insert_with(|| {
+                    ApiError::new(
+                        "HEALTH_PROBE",
+                        format!(
+                            "Could not run the local subscription test. {}",
+                            error.message
+                        ),
+                    )
+                });
+                return;
+            }
             Err(error) => failed(id, &error.message),
         };
         result.name = name.cloned();
@@ -230,7 +250,7 @@ impl Drop for Completion {
         state.phase = JobPhase::Finished;
         state.previews.clear();
         state.reservation = None;
-        if state.planned && std::thread::panicking() {
+        if std::thread::panicking() {
             state.error = Some(ApiError::new(
                 "TEST_WORKER",
                 "The outbound test job ended unexpectedly.",
@@ -299,8 +319,10 @@ impl Manager {
         if !s.previews.is_empty() {
             snapshot["previews"] = json!(s.previews.values().collect::<Vec<_>>());
         }
-        if s.planned {
+        if s.planned || s.error.is_some() {
             snapshot["error"] = json!(s.error);
+        }
+        if s.planned {
             if let Some(plan) = &s.plan {
                 snapshot["planReady"] = json!(true);
                 snapshot["totalRows"] = json!(plan.rows.len());
@@ -565,7 +587,7 @@ impl Manager {
                             });
                             let result =
                                 checked.unwrap_or_else(|_| Err(invalid("Outbound test failed.")));
-                            state.lock().unwrap().finish_target(id, name, result);
+                            state.lock().unwrap().finish_target(mode, id, name, result);
                         };
                         // A failed thread allocation must not panic the job
                         // coordinator and leave busy=true indefinitely.
@@ -1028,14 +1050,21 @@ fn run(target: &Target, probe: &Probe<'_>, preview: impl Fn(&TestResult)) -> Res
         }
         Mode::Health => {
             let client = Client::new(port, &password)?;
-            client.run(
+            let response = client.run(
                 stop,
                 client.initial_response(test, Instant::now() + HTTP_RESPONSE_TIMEOUT),
-            )?;
-            return Ok(TestResult {
-                error: None,
-                ..failed(target.id.clone(), "")
-            });
+            );
+            return match response {
+                Ok(_) => Ok(TestResult {
+                    error: None,
+                    ..failed(target.id.clone(), "")
+                }),
+                Err(error) if error.code == TEST_CANCELLED => Err(error),
+                Err(_) if core.exit_code()?.is_some() => {
+                    Err(invalid("The local test core exited during the probe."))
+                }
+                Err(error) => Ok(failed(target.id.clone(), &error.message)),
+            };
         }
         Mode::Latency => {}
     }
@@ -1274,17 +1303,37 @@ mod tests {
     use std::io::Read;
 
     #[test]
+    fn health_setup_failure_is_a_job_error_and_never_a_dead_target() {
+        let mut manager = Manager::new();
+        let input = json!({"testUrl":"http://127.0.0.1:18880/health","countryUrl":"",
+        "targets":[{"id":"a","outboundTag":"direct","config":{"outbounds":[
+            {"tag":"direct","protocol":"freedom"}
+        ]}}]});
+        let missing = std::env::temp_dir()
+            .join(crate::tun::random_id().unwrap())
+            .join("xray.exe");
+        let job = manager.start_health(input, missing, None).unwrap();
+        manager.worker.take().unwrap().join().unwrap();
+        let result = manager
+            .status("outbounds.testGet", json!({"job":job["job"]}), None)
+            .unwrap();
+        assert_eq!(result["error"]["code"], "HEALTH_PROBE");
+        assert_eq!(result["results"], json!([]));
+        assert_eq!(result["cancelled"], false);
+    }
+    #[test]
     fn cancelling_a_target_discards_its_preview_without_losing_completed_results() {
         let mut state = State::default();
         let mut measured = failed("preview".into(), "");
         measured.latency_ms = Some(42);
         state.previews.insert(measured.id.clone(), measured);
         state.finish_target(
+            Mode::Latency,
             "other".into(),
             None,
             Err(invalid("A completed probe failed.")),
         );
-        state.finish_target("preview".into(), None, Err(cancelled()));
+        state.finish_target(Mode::Latency, "preview".into(), None, Err(cancelled()));
         assert!(state.previews.is_empty());
         assert_eq!(state.results.len(), 1);
         assert_eq!(state.results[0].id, "other");

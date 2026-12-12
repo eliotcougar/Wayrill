@@ -286,10 +286,12 @@ function GraphEditor({ layer, simulation }: AppProps) {
     ]),
   );
   const [poolTest, setPoolTest] = useState<{ graph: GraphState; stash: Stash }>();
+  const executionGraph = useExecutionGraph(editor.graph);
+  const serviceInstance = runtime.connected ? (runtime.snapshot?.instanceId ?? null) : null;
   const subscriptionMaintenance = useSubscriptionMaintenance(
     stash,
-    editor.graph,
-    stash.ready && editor.storageReady && runtime.connected,
+    executionGraph,
+    stash.ready && editor.storageReady ? serviceInstance : null,
     outboundTests.busy,
     outboundTests.settings.value.testUrl,
     JSON.stringify([
@@ -301,7 +303,7 @@ function GraphEditor({ layer, simulation }: AppProps) {
   );
   const resourceScheduleError = useResourceSync(
     editor.storageReady ? editor.graph : null,
-    runtime.connected ? (runtime.snapshot?.instanceId ?? null) : null,
+    serviceInstance,
   );
   const [trafficOpen, setTrafficOpen] = useState(false);
   const [stashOpen, setStashOpen] = useState(false);
@@ -498,7 +500,6 @@ function GraphEditor({ layer, simulation }: AppProps) {
         : !isNativeXrayKind(item.kind) && item.kind !== 'inbound-placeholder',
   );
   const selectedCount = editor.selectedNodes.length + editor.selectedEdges.length;
-  const executionGraph = useExecutionGraph(editor.graph);
   const analysis = useGraphAnalysis(executionGraph, true, layer ? 'nodes' : 'runtime');
   const issues = analysis.issues;
   const errors = issues.filter((issue) => issue.severity === 'error').length;

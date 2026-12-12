@@ -1,13 +1,14 @@
-import { createContext, useCallback, useEffect, useRef, useState } from 'react';
+import { createContext, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   desktopServiceAvailable,
   errorText,
   mutationOutcomeUnknown,
   serviceCall,
+  type ServiceError,
 } from '../serviceClient';
 import { protectedWrite } from '../protectedStorage';
 import { serializeStash } from './import';
-import { serializeGraph } from '../graph/model';
+import { toDocument } from '../graph/model';
 import {
   readSubscriptionProgress,
   refreshServiceStash,
@@ -19,21 +20,42 @@ import type { GraphState } from '../graph/types';
 import type useStash from './useStash';
 
 export type MaintenanceStatus = SubscriptionStatus['statuses'][string];
+
+// The service needs a parseable graph for Stash references and test settings.
+// Keep layout in the editor's saved document only.
+function maintenanceDraft(graph: GraphState) {
+  const draft = toDocument(graph);
+  delete draft.viewport;
+  for (const node of draft.nodes) node.position = { x: 0, y: 0 };
+  return JSON.stringify(draft);
+}
+
 export default function useSubscriptionMaintenance(
   store: Pick<ReturnType<typeof useStash>, 'get' | 'getBase'>,
   graph: GraphState,
-  ready: boolean,
+  instanceId: string | null,
   paused: boolean,
   testUrl: string,
   egress = '',
   serviceStatus: SubscriptionStatus | null = null,
 ) {
   const [statuses, setStatuses] = useState<Record<string, MaintenanceStatus>>({});
+  const [contextError, setContextError] = useState('');
   const [foregroundBusy, setForegroundBusy] = useState(false);
-  const current = useRef({ store, ready, graph, testUrl });
-  current.current = { store, ready, graph, testUrl };
+  const ready = !!instanceId;
+  const current = useRef({ store, ready });
+  current.current = { store, ready };
   const foreground = useRef({ count: 0, done: Promise.resolve() });
-  const testContext = JSON.stringify([graph.defaults, egress]);
+  const testContext = useMemo(
+    () => JSON.stringify([graph.defaults, egress]),
+    [graph.defaults, egress],
+  );
+  const acknowledged = useRef<{
+    instanceId: string;
+    draft: string;
+    testUrl: string;
+    testContext: string;
+  } | null>(null);
   const activeRun = serviceStatus?.activeRun;
   function cancel(id: string, automaticOnly = false) {
     if (
@@ -156,25 +178,48 @@ export default function useSubscriptionMaintenance(
     };
   }, [ready, serviceStatus]);
   useEffect(() => {
-    if (!ready || !desktopServiceAvailable()) return;
-    const timer = setTimeout(() => {
-      void sendSubscriptionContext({
-        draft: serializeGraph(current.current.graph),
-        testUrl: current.current.testUrl,
-        testContext,
-      }).catch((error: unknown) =>
-        setStatuses((previous) => ({
-          ...previous,
-          service: { state: 'error', message: errorText(error) },
-        })),
-      );
+    if (!instanceId || !desktopServiceAvailable()) return;
+    let active = true;
+    let timer = setTimeout(() => {
+      const draft = maintenanceDraft(graph);
+      const last = acknowledged.current;
+      if (
+        last?.instanceId === instanceId &&
+        last.draft === draft &&
+        last.testUrl === testUrl &&
+        last.testContext === testContext
+      )
+        return;
+      // A pending write can still land after the user undoes the change.
+      acknowledged.current = null;
+      const sync = async () => {
+        try {
+          await sendSubscriptionContext({ draft, testUrl, testContext });
+          if (!active) return;
+          acknowledged.current = { instanceId, draft, testUrl, testContext };
+          setContextError('');
+        } catch (error) {
+          if (!active) return;
+          setContextError(errorText(error));
+          const failure = error as Partial<ServiceError> | null;
+          if (failure?.retryable || failure?.code === 'BUSY' || mutationOutcomeUnknown(error))
+            timer = setTimeout(() => void sync(), 15000);
+        }
+      };
+      void sync();
     }, 1500);
-    return () => clearTimeout(timer);
-  }, [graph, ready, testUrl, testContext]);
+    return () => {
+      active = false;
+      clearTimeout(timer);
+    };
+  }, [graph, instanceId, testUrl, testContext]);
   return {
     appliedRevision: serviceStatus?.appliedRevision ?? null,
     appliedSourceHash: serviceStatus?.appliedSourceHash ?? null,
-    statuses,
+    statuses:
+      contextError && !statuses.service
+        ? { ...statuses, service: { state: 'error' as const, message: contextError } }
+        : statuses,
     run,
     cancel,
     cancelAutomatic: (id: string) => cancel(id, true),

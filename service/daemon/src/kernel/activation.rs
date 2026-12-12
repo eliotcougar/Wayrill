@@ -38,7 +38,7 @@ struct PreviousRuntime {
 }
 
 pub(super) struct KernelActivation<'a> {
-    source_graph: Option<String>,
+    source_graph: Option<ProtectedGraph>,
     kernel: &'a mut Kernel,
     config: Value,
     display_names: DisplayNames,
@@ -57,6 +57,7 @@ impl<'a> KernelActivation<'a> {
     pub(super) fn new(
         kernel: &'a mut Kernel,
         input: ActivateInput,
+        source_graph: Option<ProtectedGraph>,
         capture_settings: Vec<crate::system_settings::Request>,
         kind: ActivationKind,
     ) -> Self {
@@ -80,7 +81,7 @@ impl<'a> KernelActivation<'a> {
             .profile_path
             .with_file_name("activation-rollback.json");
         Self {
-            source_graph: input.source_graph,
+            source_graph,
             kernel,
             resource_config: input.config.clone(),
             resource_report: crate::resource_rules::Report::default(),

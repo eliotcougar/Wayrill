@@ -472,6 +472,12 @@ impl Default for Stored {
 struct State {
     stored: Stored,
     busy: bool,
+    file_rows: Option<Value>,
+}
+pub struct Status {
+    pub busy: bool,
+    pub generation: u64,
+    pub reload_generation: u64,
 }
 #[derive(Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -509,6 +515,8 @@ enum UploadPhase {
 #[derive(Serialize, Deserialize)]
 struct Journal {
     files: Vec<(String, bool)>,
+    #[serde(default)]
+    created: BTreeMap<String, String>,
     previous: Stored,
     #[serde(default)]
     renames: Vec<Rename>,
@@ -525,6 +533,7 @@ pub struct Manager {
     assets: PathBuf,
     data: PathBuf,
     state: Arc<Mutex<State>>,
+    installation: Arc<Mutex<()>>,
     stop: Arc<AtomicBool>,
     events: Arc<Events>,
     uploads: BTreeMap<String, UploadPhase>,
@@ -538,13 +547,21 @@ struct LaunchRetry {
     files: Vec<String>,
     message: String,
 }
-fn move_file(from: &Path, to: &Path) -> Result<()> {
+fn move_file(from: &Path, to: &Path, replace: bool) -> Result<()> {
+    use windows_sys::Win32::Storage::FileSystem::{
+        MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
+    };
+    let flags = MOVEFILE_WRITE_THROUGH
+        | if replace {
+            MOVEFILE_REPLACE_EXISTING
+        } else {
+            0
+        };
     unsafe {
-        if windows_sys::Win32::Storage::FileSystem::MoveFileExW(
+        if MoveFileExW(
             wide(&from.to_string_lossy()).as_ptr(),
             wide(&to.to_string_lossy()).as_ptr(),
-            windows_sys::Win32::Storage::FileSystem::MOVEFILE_REPLACE_EXISTING
-                | windows_sys::Win32::Storage::FileSystem::MOVEFILE_WRITE_THROUGH,
+            flags,
         ) == 0
         {
             return Err(crate::native::os_error("Replace resource file"));
@@ -593,8 +610,26 @@ fn recover(assets: &Path, data: &Path) -> Result<Option<Stored>> {
             if *existed {
                 fs::copy(&old, assets.join(format!("{name}.restore")))
                     .map_err(|e| ApiError::io("Restore resource backup", e))?;
-                move_file(&assets.join(format!("{name}.restore")), &target)?;
-            } else if target.exists() {
+                move_file(&assets.join(format!("{name}.restore")), &target, true)?;
+            } else if target
+                .try_exists()
+                .map_err(|e| ApiError::io("Inspect installed resource", e))?
+            {
+                // A failed create leaves .new in place. A changed target belongs
+                // to its new owner, even if our create initially succeeded.
+                if old
+                    .with_extension("new")
+                    .try_exists()
+                    .map_err(|e| ApiError::io("Inspect staged resource", e))?
+                {
+                    continue;
+                }
+                if let Some(hash) = journal.created.get(name) {
+                    match crate::native::verify_hash(&target, hash) {
+                        Err(error) if error.code == "BINARY_INTEGRITY" => continue,
+                        result => result?,
+                    }
+                }
                 fs::remove_file(target).map_err(|e| ApiError::io("Restore resource state", e))?;
             }
         }
@@ -622,20 +657,45 @@ fn commit(
     // A failed inverse retains the only trustworthy backups. Never replace its
     // journal or stage another batch until that inverse has completed.
     recover_stored(assets, data, stored)?;
+    let staged = prepare(assets, items, stop, stored)?;
+    publish(assets, data, staged, stop, reload, stored)
+}
+
+struct Staged {
+    journal: Journal,
+    metadata: Vec<(String, Metadata)>,
+}
+
+fn prepare(
+    assets: &Path,
+    items: &[(FilePlan, Vec<u8>)],
+    stop: &AtomicBool,
+    stored: &Stored,
+) -> Result<Staged> {
     let stage = assets.join(".wayrill-resource-stage");
     fs::create_dir_all(&stage).map_err(|e| ApiError::io("Stage resources", e))?;
     let mut journal = Journal {
         files: Vec::new(),
+        created: BTreeMap::new(),
         previous: stored.clone(),
         renames: Vec::new(),
     };
     let mut metadata = Vec::new();
     let staged = (|| -> Result<()> {
         for (plan, bytes) in items {
+            if stop.load(Ordering::Acquire) {
+                return Err(invalid("Resource update canceled during shutdown."));
+            }
             validate_dat(bytes, &plan.kind)?;
             let target = assets.join(&plan.file);
             let hash = crate::system_native::hex(&Sha256::digest(bytes));
-            let unchanged = crate::native::verify_hash(&target, &hash).is_ok();
+            let existed = target
+                .try_exists()
+                .map_err(|e| ApiError::io("Inspect resource file", e))?;
+            let unchanged = existed && crate::native::verify_hash(&target, &hash).is_ok();
+            if !existed {
+                journal.created.insert(plan.file.clone(), hash.clone());
+            }
             metadata.push((
                 plan.file.clone(),
                 Metadata {
@@ -662,8 +722,8 @@ fn commit(
             if unchanged {
                 continue;
             }
-            journal.files.push((plan.file.clone(), target.exists()));
-            if target.exists() {
+            journal.files.push((plan.file.clone(), existed));
+            if existed {
                 fs::copy(&target, stage.join(format!("{}.old", plan.file)))
                     .map_err(|e| ApiError::io("Back up resource", e))?;
             }
@@ -673,7 +733,7 @@ fn commit(
                 .and_then(|_| file.sync_all())
                 .map_err(|e| ApiError::io("Flush resource", e))?;
         }
-        storage::write(&data.join("resources-transaction.json"), &journal)
+        Ok(())
     })();
     if let Err(error) = staged {
         // No installed file changes before the journal commits. Failed staging
@@ -681,11 +741,36 @@ fn commit(
         clear_completed_stage(assets, &journal.files);
         return Err(error);
     }
-    for (name, _) in &journal.files {
+    Ok(Staged { journal, metadata })
+}
+
+fn publish(
+    assets: &Path,
+    data: &Path,
+    staged: Staged,
+    stop: &AtomicBool,
+    reload: bool,
+    stored: &mut Stored,
+) -> Result<()> {
+    let Staged { journal, metadata } = staged;
+    let stage = assets.join(".wayrill-resource-stage");
+    if stop.load(Ordering::Acquire) {
+        clear_completed_stage(assets, &journal.files);
+        return Err(invalid("Resource update canceled during shutdown."));
+    }
+    if let Err(error) = storage::write(&data.join("resources-transaction.json"), &journal) {
+        clear_completed_stage(assets, &journal.files);
+        return Err(error);
+    }
+    for (name, existed) in &journal.files {
         let outcome = if stop.load(Ordering::SeqCst) {
             Err(invalid("Resource update canceled during shutdown."))
         } else {
-            move_file(&stage.join(format!("{name}.new")), &assets.join(name))
+            move_file(
+                &stage.join(format!("{name}.new")),
+                &assets.join(name),
+                *existed,
+            )
         };
         if let Err(error) = outcome {
             let _ = recover(assets, data)?;
@@ -735,27 +820,19 @@ impl RefreshBatch {
         batch
     }
 
-    fn install(
+    fn finish(
         self,
-        assets: &Path,
+        result: Result<()>,
         data: &Path,
         stop: &AtomicBool,
-        reload: bool,
         stored: &mut Stored,
     ) -> (Vec<String>, Vec<String>) {
         let mut failed = self.failed;
         let mut updated = Vec::new();
-        if !self.fetched.is_empty() {
-            let result = if stop.load(Ordering::Acquire) {
-                Err(invalid("Resource update canceled during shutdown."))
-            } else {
-                commit(assets, data, &self.fetched, stop, reload, stored)
-            };
-            for (plan, _) in self.fetched {
-                match &result {
-                    Ok(()) => updated.push(plan.file),
-                    Err(error) => failed.push((plan, error.clone())),
-                }
+        for (plan, _) in self.fetched {
+            match &result {
+                Ok(()) => updated.push(plan.file),
+                Err(error) => failed.push((plan, error.clone())),
             }
         }
         if !failed.is_empty() && !stop.load(Ordering::Acquire) {
@@ -813,7 +890,9 @@ impl Manager {
             state: Arc::new(Mutex::new(State {
                 stored,
                 busy: false,
+                file_rows: None,
             })),
+            installation: Arc::default(),
             stop: Arc::new(AtomicBool::new(false)),
             events,
             uploads: BTreeMap::new(),
@@ -823,9 +902,18 @@ impl Manager {
             proxy_port: None,
         })
     }
-    fn reconcile(&self) -> Result<()> {
+    fn reconciled_state(&self) -> Result<std::sync::MutexGuard<'_, State>> {
         let mut state = self.state.lock().unwrap();
-        recover_stored(&self.assets, &self.data, &mut state.stored)
+        // The only live journal while busy belongs to the worker publishing its batch.
+        // Keep the guard through admission so a failed worker cannot leave a
+        // pending rollback between this check and the next writer taking over.
+        if !state.busy {
+            if let Some(previous) = recover(&self.assets, &self.data)? {
+                state.stored = previous;
+                state.file_rows = None;
+            }
+        }
+        Ok(state)
     }
     fn upload_active(&self) -> bool {
         self.uploads
@@ -872,15 +960,30 @@ impl Manager {
             .insert(token.clone(), UploadPhase::Prepared(now));
         Ok(token)
     }
-    pub fn project(&mut self, config: &Value) -> Result<crate::resource_rules::Projection> {
-        let mut state = self.state.lock().unwrap();
-        if state.busy {
+    pub fn status(&self) -> Status {
+        let s = self.state.lock().unwrap();
+        Status {
+            busy: s.busy,
+            generation: s.stored.generation,
+            reload_generation: s.stored.reload_generation,
+        }
+    }
+    pub fn require_idle(&self) -> Result<()> {
+        if self.status().busy {
             return Err(ApiError::new(
                 "BUSY",
                 "Wait for the resource update to finish.",
             ));
         }
-        recover_stored(&self.assets, &self.data, &mut state.stored)?;
+        Ok(())
+    }
+    // The kernel serializes foreground changes. The download worker is the
+    // only other writer. Always take this gate before the metadata lock.
+    pub fn installation_gate(&self) -> Arc<Mutex<()>> {
+        self.installation.clone()
+    }
+    pub fn project(&mut self, config: &Value) -> Result<crate::resource_rules::Projection> {
+        let state = self.reconciled_state()?;
         let generation = state.stored.generation;
         let aliases = state.stored.file_aliases.clone();
         drop(state);
@@ -935,17 +1038,13 @@ impl Manager {
         mut files: Vec<(FilePlan, Vec<u8>)>,
         stop: &AtomicBool,
     ) -> Result<()> {
-        if files.is_empty() {
-            return Ok(());
-        }
-        let mut s = self.state.lock().unwrap();
-        if s.busy || self.upload_active() {
+        let mut s = self.reconciled_state()?;
+        if s.busy || (!files.is_empty() && self.upload_active()) {
             return Err(ApiError::new(
                 "BUSY",
                 "Wait for the resource update or import to finish.",
             ));
         }
-        recover_stored(&self.assets, &self.data, &mut s.stored)?;
         let config = crate::resource_rules::resolve_aliases(config, &s.stored.file_aliases);
         files.retain(|(plan, _)| {
             !self.assets.join(&plan.file).exists()
@@ -967,7 +1066,42 @@ impl Manager {
                 total.checked_add(length).ok_or_else(pool_quota_error)
             })?;
             check_pool_capacity(retained_files, retained_bytes, files.len(), incoming_bytes)?;
-            commit(&self.assets, &self.data, &files, stop, false, &mut s.stored)?;
+            let staged = prepare(&self.assets, &files, stop, &s.stored)?;
+            // The Pool may provision missing resources, never replace local ones.
+            // Inspect the exact new files together with existing local resources
+            // before creating a journal or publishing any part of this delivery.
+            let check = if staged.journal.files.iter().any(|(_, existed)| *existed) {
+                Err(invalid(
+                    "A local resource appeared during Pool setup. Retry.",
+                ))
+            } else {
+                let stage = self.assets.join(".wayrill-resource-stage");
+                crate::resource_rules::Catalogues::validate_pool(&config, &|file| {
+                    if staged
+                        .journal
+                        .created
+                        .keys()
+                        .any(|name| name.eq_ignore_ascii_case(file))
+                    {
+                        stage.join(format!("{file}.new"))
+                    } else {
+                        self.assets.join(file)
+                    }
+                })
+            };
+            if let Err(error) = check {
+                clear_completed_stage(&self.assets, &staged.journal.files);
+                return Err(error);
+            }
+            s.file_rows = None;
+            publish(&self.assets, &self.data, staged, stop, false, &mut s.stored)?;
+        } else {
+            let generation = s.stored.generation;
+            drop(s);
+            self.catalogues
+                .project(&self.assets, &config, generation)?
+                .report
+                .require_pool_selectors()?;
         }
         Ok(())
     }
@@ -986,7 +1120,13 @@ impl Manager {
             .collect()
     }
     pub fn snapshot(&self) -> Value {
-        let s = self.state.lock().unwrap();
+        let mut s = self.state.lock().unwrap();
+        if s.file_rows.is_none() {
+            s.file_rows = Some(self.file_rows(&s));
+        }
+        json!({"busy":s.busy,"generation":s.stored.generation,"reloadAfterAutoUpdates":s.stored.reload_after_auto_updates,"reloadGeneration":s.stored.reload_generation,"files":s.file_rows})
+    }
+    fn file_rows(&self, s: &State) -> Value {
         let mut names = s
             .stored
             .files
@@ -1035,17 +1175,14 @@ impl Manager {
                 })
             })
             .collect::<Vec<_>>();
-        json!({"busy":s.busy,"generation":s.stored.generation,"reloadAfterAutoUpdates":s.stored.reload_after_auto_updates,"reloadGeneration":s.stored.reload_generation,"files":files})
+        Value::Array(files)
     }
     pub fn set_proxy_port(&mut self, port: Option<u16>) {
         self.proxy_port = port;
     }
-    pub fn reload_generation(&self) -> u64 {
-        self.state.lock().unwrap().stored.reload_generation
-    }
     fn current_plans(&self, mut files: Vec<FilePlan>) -> Result<Vec<FilePlan>> {
         validate_plans(&files)?;
-        let state = self.state.lock().unwrap();
+        let state = self.reconciled_state()?;
         for file in &mut files {
             if let Some(current) = state
                 .stored
@@ -1074,7 +1211,7 @@ impl Manager {
         Ok(())
     }
     fn check_update_plans(&self, files: &[FilePlan]) -> Result<()> {
-        let state = self.state.lock().unwrap();
+        let state = self.reconciled_state()?;
         for plan in files {
             // A delayed command must not take the current destination from one
             // revision and the URL or download path from another.
@@ -1102,8 +1239,7 @@ impl Manager {
             }
         }
         validate_plans(&files)?;
-        self.reconcile()?;
-        let mut s = self.state.lock().unwrap();
+        let mut s = self.reconciled_state()?;
         if s.stored.files != files
             || s.stored.reload_after_auto_updates != reload_after_auto_updates
         {
@@ -1170,6 +1306,7 @@ impl Manager {
             }
             if !renames.is_empty() {
                 let journal = Journal {
+                    created: BTreeMap::new(),
                     files: Vec::new(),
                     previous: s.stored.clone(),
                     renames,
@@ -1191,6 +1328,7 @@ impl Manager {
                 storage::write(&self.data.join("resources.json"), &next)?;
             }
             s.stored = next;
+            s.file_rows = None;
         }
         drop(s);
         // An accepted no-op still supersedes older writes based on this revision.
@@ -1199,11 +1337,10 @@ impl Manager {
     }
     fn start(&mut self, files: Vec<FilePlan>, automatic: bool) -> Result<Value> {
         validate_plans(&files)?;
-        self.reconcile()?;
         if files.iter().any(|p| p.url.is_empty()) {
             return Err(invalid("Choose DAT files from disk before updating them."));
         }
-        let mut s = self.state.lock().unwrap();
+        let mut s = self.reconciled_state()?;
         if s.busy || self.upload_active() {
             return Err(ApiError::new(
                 "BUSY",
@@ -1221,7 +1358,11 @@ impl Manager {
             .as_ref()
             .map(|_| files.iter().map(|p| p.file.clone()).collect::<Vec<_>>());
         s.busy = true;
-        let reload = !automatic || s.stored.reload_after_auto_updates;
+        let mut stored = s.stored.clone();
+        let reload = !automatic || stored.reload_after_auto_updates;
+        if s.file_rows.is_none() {
+            s.file_rows = Some(self.file_rows(&s));
+        }
         let proxy_port = self.proxy_port;
         drop(s);
         let (state, assets, data, events, stop) = (
@@ -1234,19 +1375,27 @@ impl Manager {
         if let Some(worker) = self.worker.take() {
             let _ = worker.join();
         }
+        let installation = self.installation_gate();
         let worker = std::thread::Builder::new()
             .name("wayrill-resources".into())
             .spawn(move || {
                 let batch =
                     RefreshBatch::download(files, |plan| download_file(plan, &stop, proxy_port));
+                // Busy excludes other writers. Recovery can still use the previous
+                // generation while we validate, hash, back up and flush new files.
+                let staged = (!batch.fetched.is_empty())
+                    .then(|| prepare(&assets, &batch.fetched, &stop, &stored));
+                let commit = installation.lock().unwrap();
+                let result = staged.map_or(Ok(()), |stage| {
+                    publish(&assets, &data, stage?, &stop, reload, &mut stored)
+                });
+                let (updated, failed) = batch.finish(result, &data, &stop, &mut stored);
                 let mut s = state.lock().unwrap();
-                if stop.load(Ordering::Acquire) {
-                    s.busy = false;
-                    return;
-                }
-                let (updated, failed) = batch.install(&assets, &data, &stop, reload, &mut s.stored);
+                s.stored = stored;
+                s.file_rows = None;
                 s.busy = false;
                 drop(s);
+                drop(commit);
                 if !failed.is_empty() {
                     events.publish("resources.failed", json!({"files":failed,"ok":false}));
                 }
@@ -1259,6 +1408,7 @@ impl Manager {
                 self.worker = Some(worker);
                 if let (Some(retry), Some(started)) = (&mut self.launch_retry, started_files) {
                     retry.files.retain(|file| !started.contains(file));
+                    self.state.lock().unwrap().file_rows = None;
                     if retry.files.is_empty() {
                         self.launch_retry = None;
                     }
@@ -1320,6 +1470,7 @@ impl Manager {
                     files,
                     message,
                 });
+                self.state.lock().unwrap().file_rows = None;
             }
         }
     }
@@ -1396,17 +1547,11 @@ impl Manager {
         struct BrowseJob {
             job: String,
         }
-        if matches!(
-            method,
-            "resources.browse" | "resources.ensure" | "resources.update" | "resources.uploadBegin"
-        ) {
-            self.reconcile()?;
-        }
         match method {
             "resources.browse" => {
                 let q: crate::geodata::Query = params(input)?;
                 q.validate()?;
-                let s = self.state.lock().unwrap();
+                let s = self.reconciled_state()?;
                 let builtin = PACKAGED_PREFIXES
                     .iter()
                     .any(|prefix| q.file == format!("{prefix}{}.dat", q.kind));
@@ -1449,6 +1594,11 @@ impl Manager {
                 if input != json!({}) {
                     return Err(invalid("No status parameters are needed."));
                 }
+                let mut s = self.state.lock().unwrap();
+                if !s.busy {
+                    s.file_rows = None;
+                }
+                drop(s);
                 Ok(self.snapshot())
             }
             "resources.scheduleVersion" => {
@@ -1489,6 +1639,12 @@ impl Manager {
                     return Err(invalid("Invalid resource dependencies."));
                 }
                 validate_plans(&p.files)?;
+                // Dependencies can be ready during a download. Only publication
+                // can make the installed files disagree with their metadata.
+                let installation = self.installation_gate();
+                let Ok(_generation) = installation.try_lock() else {
+                    return Ok(json!({"ready":false,"busy":true}));
+                };
                 let renamed = self
                     .current_plans(p.files.clone())?
                     .iter()
@@ -1578,6 +1734,9 @@ impl Manager {
             }
             "resources.uploadBegin" => {
                 let mut p: Begin = params(input)?;
+                if self.status().busy || self.upload_active() {
+                    return Err(ApiError::new("BUSY", "A resource transfer is in progress."));
+                }
                 let files = self.current_plans(vec![FilePlan {
                     id: p.id.clone(),
                     file: p.file.clone(),
@@ -1601,9 +1760,6 @@ impl Manager {
                 }])?;
                 if p.bytes == 0 || p.bytes > MAX {
                     return Err(invalid("Choose a nonempty DAT file up to 128 MiB."));
-                }
-                if self.state.lock().unwrap().busy || self.upload_active() {
-                    return Err(ApiError::new("BUSY", "A resource transfer is in progress."));
                 }
                 let token = match p.upload {
                     Some(token) if matches!(self.uploads.get(&token), Some(UploadPhase::Prepared(at)) if at.elapsed() < UPLOAD_LEASE) => {
@@ -1709,6 +1865,7 @@ impl Manager {
                     let bytes =
                         fs::read(&u.path).map_err(|e| ApiError::io("Read imported resource", e))?;
                     let mut s = self.state.lock().unwrap();
+                    s.file_rows = None;
                     commit(
                         &self.assets,
                         &self.data,
@@ -2025,6 +2182,17 @@ mod transactional_tests {
         let missing = manager.missing_pool_files(&config, plans.clone()).unwrap();
         assert_eq!(missing, vec![geoip.clone()]);
         let stop = AtomicBool::new(false);
+        let mut wrong = dat();
+        wrong[4..6].copy_from_slice(b"CA");
+        let error = manager
+            .install_pool_files(&config, vec![(geoip.clone(), wrong)], &stop)
+            .unwrap_err();
+        assert_eq!(error.code, "POOL_RESOURCES");
+        assert_eq!(manager.generation(), 0);
+        assert_eq!(
+            manager.missing_pool_files(&config, plans.clone()).unwrap(),
+            missing
+        );
         let downloaded = vec![(geoip, dat())];
         manager
             .install_pool_files(&config, downloaded.clone(), &stop)
@@ -2038,7 +2206,7 @@ mod transactional_tests {
             0
         );
         assert_eq!(manager.generation(), 1);
-        assert_eq!(manager.reload_generation(), 0);
+        assert_eq!(manager.status().reload_generation, 0);
         assert!(manager
             .missing_pool_files(&config, plans)
             .unwrap()
@@ -2048,6 +2216,40 @@ mod transactional_tests {
             .unwrap();
         assert_eq!(manager.generation(), 1);
         assert!(manager.state.lock().unwrap().stored.files.is_empty());
+    }
+    #[test]
+    fn pool_publication_keeps_a_file_installed_locally_during_staging() {
+        let lab = Lab::new();
+        let mut manager = lab.manager();
+        let target = manager.assets.join("ru-geoip.dat");
+        let file = FilePlan {
+            file: "ru-geoip.dat".into(),
+            ..plan()
+        };
+        let stop = AtomicBool::new(false);
+        let mut stored = Stored::default();
+        let staged = prepare(&manager.assets, &[(file, dat())], &stop, &stored).unwrap();
+        let mut manual = dat();
+        manual[4..6].copy_from_slice(b"CA");
+        fs::write(&target, &manual).unwrap();
+        assert!(publish(
+            &manager.assets,
+            &manager.data,
+            staged,
+            &stop,
+            false,
+            &mut stored
+        )
+        .is_err());
+        assert_eq!(fs::read(target).unwrap(), manual);
+        assert!(!manager.data.join("resources-transaction.json").exists());
+        manager
+            .install_pool_files(
+                &json!({"routing":{"rules":[{"ip":["ext:ru-geoip.dat:ca"]}]}}),
+                vec![],
+                &stop,
+            )
+            .unwrap();
     }
     #[test]
     fn pool_quota_rejection_keeps_installed_resources_and_generation() {
@@ -2310,6 +2512,7 @@ mod transactional_tests {
         storage::write(
             &data.join("resources-transaction.json"),
             &Journal {
+                created: BTreeMap::new(),
                 files: Vec::new(),
                 previous,
                 renames: vec![Rename {
@@ -2377,7 +2580,7 @@ mod transactional_tests {
         .unwrap();
         assert_eq!(stored.generation, 1);
         assert_eq!(stored.reload_generation, 0);
-        assert_eq!(lab.manager().reload_generation(), 0);
+        assert_eq!(lab.manager().status().reload_generation, 0);
         commit(
             &lab.root.join("assets"),
             &lab.root.join("state"),
@@ -2388,7 +2591,7 @@ mod transactional_tests {
         )
         .unwrap();
         assert_eq!(stored.generation, 1);
-        assert_eq!(lab.manager().reload_generation(), 1);
+        assert_eq!(lab.manager().status().reload_generation, 1);
     }
     #[test]
     fn proxy_required_download_never_falls_back_to_direct_and_records_a_delayed_retry() {
@@ -2445,7 +2648,8 @@ mod transactional_tests {
                 }
             },
         );
-        let (updated, failed) = batch.install(&assets, &data, &stop, true, &mut stored);
+        let result = commit(&assets, &data, &batch.fetched, &stop, true, &mut stored);
+        let (updated, failed) = batch.finish(result, &data, &stop, &mut stored);
         assert_eq!(updated, ["first.dat", "last.dat"]);
         assert_eq!(failed, ["offline.dat"]);
         for file in ["first.dat", "offline.dat", "last.dat"] {
@@ -2670,6 +2874,7 @@ mod transactional_tests {
         storage::write(
             &lab.root.join("state/resources-transaction.json"),
             &Journal {
+                created: BTreeMap::new(),
                 renames: Vec::new(),
                 files: vec![("qa.dat".into(), true), ("second.dat".into(), false)],
                 previous: Stored::default(),
@@ -2691,6 +2896,7 @@ mod transactional_tests {
         storage::write(
             &lab.root.join("state/resources-transaction.json"),
             &Journal {
+                created: BTreeMap::new(),
                 renames: Vec::new(),
                 files: vec![("qa.dat".into(), true), ("missing.dat".into(), true)],
                 previous: Stored::default(),
@@ -2732,6 +2938,7 @@ mod transactional_tests {
         storage::write(
             &journal_path,
             &Journal {
+                created: BTreeMap::new(),
                 renames: Vec::new(),
                 files: vec![("qa.dat".into(), true)],
                 previous,
@@ -2999,6 +3206,28 @@ mod transactional_tests {
         assert_eq!(fs::read(lab.root.join("assets/qa.dat")).unwrap(), dat());
     }
     #[test]
+    fn reconnect_can_read_committed_assets_until_a_refresh_can_install() {
+        let lab = Lab::new();
+        let mut m = lab.manager();
+        let mut p = plan();
+        p.url = "https://example.net/resource.dat".into();
+        p.through_wayrill = true;
+        let gate = m.installation_gate();
+        let generation = gate.lock().unwrap();
+        // No proxy is configured, so this worker has no network dependency.
+        // Even its failure metadata must wait for the running activation.
+        m.start(vec![p.clone()], false).unwrap();
+        assert!(m.require_idle().is_err());
+        m.project(&json!({})).unwrap();
+        assert!(m.state.lock().unwrap().stored.metadata.is_empty());
+        drop(generation);
+        m.worker.take().unwrap().join().unwrap();
+        m.require_idle().unwrap();
+        assert!(m.state.lock().unwrap().stored.metadata[&p.file]
+            .last_error
+            .is_some());
+    }
+    #[test]
     fn failed_auto_launch_remains_due_and_retries_after_the_journal_is_readable() {
         let lab = Lab::new();
         let mut m = lab.manager();
@@ -3076,13 +3305,17 @@ mod transactional_tests {
                 ..Default::default()
             },
         );
+        let gate = m.installation_gate();
+        let publishing = gate.lock().unwrap();
+        let request = json!({"files":[p],"required":["qa.dat"]});
         assert_eq!(
-            m.handle(
-                "resources.ensure",
-                json!({"files":[p],"required":["qa.dat"]})
-            )
-            .unwrap()["ready"],
-            true
+            m.handle("resources.ensure", request.clone()).unwrap(),
+            json!({"ready":false,"busy":true})
+        );
+        drop(publishing);
+        assert_eq!(
+            m.handle("resources.ensure", request).unwrap(),
+            json!({"ready":true,"busy":true})
         );
     }
     #[test]

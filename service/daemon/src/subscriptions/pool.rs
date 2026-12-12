@@ -956,13 +956,19 @@ fn require_same_source(routing: &Kernel, applied: &Applied) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn record_refresh(state: &mut State, result: &Result<()>) {
+pub(super) fn record_refresh(state: &mut State, result: &Result<()>) -> Instant {
+    // Foreground work can reclaim the reservation during a download. Nothing
+    // was checked, so retain the last completed result and retry when idle.
+    if result.as_ref().is_err_and(|e| e.code == "CANCELLED") {
+        return Instant::now() + RETRY_DELAY;
+    }
     state.pool_error = result.as_ref().err().cloned();
     if state.library.pool.is_none() {
         state.pool_last_check = None;
     } else if !waiting_for_routing(state) {
         state.pool_last_check = Some(now());
     }
+    next_check(state)
 }
 
 fn waiting_for_routing(state: &State) -> bool {
@@ -972,15 +978,18 @@ fn waiting_for_routing(state: &State) -> bool {
         .is_some_and(|error| error.code == WAITING_FOR_ROUTING)
 }
 
+const RETRY_DELAY: Duration = Duration::from_secs(15);
+
 pub(super) fn next_check(state: &State) -> Instant {
     let delay = if waiting_for_routing(state) {
-        15
+        RETRY_DELAY
     } else {
-        60 * state
+        let minutes = state
             .library
             .pool
             .as_ref()
-            .map_or_else(default_minutes, |pool| pool.refresh_minutes.clamp(1, 1440))
+            .map_or_else(default_minutes, |pool| pool.refresh_minutes.clamp(1, 1440));
+        Duration::from_secs(60 * minutes)
     };
-    Instant::now() + Duration::from_secs(delay)
+    Instant::now() + delay
 }

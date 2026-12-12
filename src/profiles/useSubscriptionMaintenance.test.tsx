@@ -5,6 +5,9 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import useSubscriptionMaintenance from './useSubscriptionMaintenance';
 import { importProfiles, type Stash } from './import';
 import type { SubscriptionStatus } from './serviceSubscriptions';
+import { createProxyStarter } from '../graph/examples';
+import type { GraphState } from '../graph/types';
+import useExecutionGraph from '../useExecutionGraph';
 const mocks = vi.hoisted(() => ({
   call: vi.fn(),
   write: vi.fn(),
@@ -45,19 +48,25 @@ const serviceStatus: SubscriptionStatus = {
   appliedSourceHash: null,
 };
 function Harness({
-  ready = true,
+  instance = 'first',
+  draft = graph,
+  egress = '',
+  testUrl = 'https://test.example',
   status = serviceStatus,
 }: {
-  ready?: boolean;
+  instance?: string;
+  draft?: GraphState;
+  egress?: string;
+  testUrl?: string;
   status?: SubscriptionStatus;
 }) {
   latest = useSubscriptionMaintenance(
     store,
-    graph,
-    ready,
+    useExecutionGraph(draft),
+    instance,
     false,
-    'https://test.example',
-    '',
+    testUrl,
+    egress,
     status,
   );
   return null;
@@ -84,6 +93,67 @@ afterEach(async () => {
   await act(async () => root.unmount());
   vi.useRealTimers();
 });
+it('ignores canvas edits while protecting changed Stash references and Pool bindings', async () => {
+  const show = async (draft: GraphState, egress = '') => {
+    await act(() => root.render(<Harness draft={draft} egress={egress} />));
+    await act(() => vi.advanceTimersByTimeAsync(1600));
+  };
+  const original = { ...createProxyStarter(), poolId: 'example' };
+  await show(original);
+  await show({
+    ...original,
+    nodes: original.nodes.map((n) => ({ ...n, selected: true, position: { x: 25, y: 27 } })),
+    viewport: { x: 10, y: 20, zoom: 2 },
+  });
+  await show(structuredClone(original));
+  expect(mocks.context).toHaveBeenCalledTimes(1);
+  const managed: GraphState = {
+    ...original,
+    poolAutomaticApplications: { app: { kind: 'service', value: 'ExampleService' } },
+  };
+  await show(managed);
+  const scoped = { ...managed, poolTunFilters: ['filter'] };
+  await show(scoped);
+  const bound: GraphState = {
+    ...scoped,
+    poolApplicationBindings: { app: { kind: 'service', value: 'LocalService' } },
+  };
+  await show(bound);
+  const linked = structuredClone(bound);
+  linked.nodes.at(-1)!.data.stashLink = { groupId: 'provider', entryId: 'new' };
+  await show(linked);
+  await show(linked, 'changed uplink');
+  expect(mocks.context).toHaveBeenCalledTimes(6);
+  expect(JSON.parse(mocks.context.mock.lastCall![0].draft)).toMatchObject({
+    poolApplicationBindings: bound.poolApplicationBindings,
+    poolAutomaticApplications: managed.poolAutomaticApplications,
+    poolTunFilters: ['filter'],
+    nodes: expect.arrayContaining([
+      expect.objectContaining({
+        data: expect.objectContaining({ stashLink: { groupId: 'provider', entryId: 'new' } }),
+      }),
+    ]),
+  });
+});
+
+it('retries lost context and synchronizes the latest inputs with a replacement service', async () => {
+  mocks.context.mockRejectedValueOnce({ code: 'TIMEOUT', message: 'Lost reply' });
+  await act(() => root.render(<Harness />));
+  await act(() => vi.advanceTimersByTimeAsync(2000));
+  expect(latest.statuses.service?.message).toBe('Lost reply');
+  await act(() => vi.advanceTimersByTimeAsync(18000));
+  expect(mocks.context).toHaveBeenCalledTimes(2);
+  expect(latest.statuses.service).toBeUndefined();
+  await act(() => root.render(<Harness instance="second" />));
+  await act(() => vi.advanceTimersByTimeAsync(1600));
+  expect(mocks.context).toHaveBeenCalledTimes(3);
+  await act(() => root.render(<Harness instance="second" testUrl="https://new.example" />));
+  await act(() => vi.advanceTimersByTimeAsync(1600));
+  expect(mocks.context).toHaveBeenLastCalledWith(
+    expect.objectContaining({ testUrl: 'https://new.example' }),
+  );
+});
+
 it('flushes edited settings before requesting a service refresh and reloads its result', async () => {
   await act(async () => root.render(<Harness />));
   await act(async () => latest.run(stash.groups[0].id, 'refresh'));

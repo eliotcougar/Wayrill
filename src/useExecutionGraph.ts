@@ -8,6 +8,9 @@ export function sameExecutionGraph(a: GraphState, b: GraphState): boolean {
     a.name === b.name &&
     a.poolId === b.poolId &&
     a.poolSettings === b.poolSettings &&
+    a.poolApplicationBindings === b.poolApplicationBindings &&
+    a.poolAutomaticApplications === b.poolAutomaticApplications &&
+    a.poolTunFilters === b.poolTunFilters &&
     a.mainOutboundId === b.mainOutboundId &&
     a.defaults === b.defaults &&
     a.xray === b.xray &&

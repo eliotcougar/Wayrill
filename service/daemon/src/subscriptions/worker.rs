@@ -196,10 +196,30 @@ struct Save {
 }
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct ContextInput {
+pub(super) struct ContextInput {
     draft: Option<String>,
     test_url: Option<String>,
     test_context: Option<String>,
+}
+
+impl ContextInput {
+    pub(super) fn parse(text: &str) -> Result<Self> {
+        serde_json::from_str(text).map_err(|_| invalid("Invalid subscription context."))
+    }
+
+    pub(super) fn changes(&self, library: &Library) -> bool {
+        self.draft
+            .as_ref()
+            .is_some_and(|draft| Some(draft) != library.draft.as_ref())
+            || self
+                .test_url
+                .as_ref()
+                .is_some_and(|url| url != &library.test_url)
+            || self
+                .test_context
+                .as_ref()
+                .is_some_and(|context| context != &library.test_context)
+    }
 }
 
 fn upload(
@@ -251,8 +271,11 @@ fn upload(
         }
         accept(manager, next, value, groups)
     } else {
-        let input: ContextInput =
-            serde_json::from_str(text).map_err(|_| invalid("Invalid subscription context."))?;
+        let input = ContextInput::parse(text)?;
+        // An earlier queued edit may have changed the library since admission.
+        if !input.changes(&current) {
+            return Ok(());
+        }
         let mut next = (*current).clone();
         if let Some(url) = input.test_url {
             crate::subscription_http::validate_url(&url, true)
@@ -266,11 +289,9 @@ fn upload(
             if context.len() > 1024 * 1024 {
                 return Err(invalid("Invalid health test context."));
             }
-            if next.test_context != context {
-                next.test_context = context;
-            }
+            next.test_context = context;
         }
-        if let Some(graph) = input.draft {
+        if let Some(graph) = input.draft.filter(|g| Some(g) != current.draft.as_ref()) {
             if graph.len() > 64 * 1024 * 1024 {
                 return Err(invalid("Subscription graph exceeds 64 MiB."));
             }
@@ -386,13 +407,25 @@ fn refresh(
     Ok(())
 }
 
+#[derive(Deserialize)]
+struct HealthBatch {
+    results: Vec<Measurement>,
+    error: Option<ApiError>,
+}
+
+#[derive(Deserialize)]
+struct Measurement {
+    id: String,
+    error: Option<String>,
+}
+
 fn probe(
     kernel: &Arc<Mutex<Kernel>>,
-    targets: Vec<Value>,
+    targets: &[&Value],
     url: &str,
     stop: &AtomicBool,
     shutdown: &AtomicBool,
-) -> Result<Vec<Value>> {
+) -> Result<HealthBatch> {
     check(stop, shutdown)?;
     let job = kernel
         .lock()
@@ -412,13 +445,7 @@ fn probe(
             .map_err(|_| invalid("Routing controller unavailable."))?
             .subscription_test("outbounds.testGet", json!({"job":id}))?;
         if job["busy"] != true {
-            if job["cancelled"] == true {
-                return Err(cancelled());
-            }
-            return job["results"]
-                .as_array()
-                .cloned()
-                .ok_or_else(|| invalid("Invalid health response."));
+            return Ok(job);
         }
     })();
     if result.is_err() {
@@ -439,35 +466,95 @@ fn probe(
             thread::sleep(Duration::from_millis(100));
         }
     }
-    result
+    let job = result?;
+    if job["cancelled"] == true && job["error"].is_null() {
+        return Err(cancelled());
+    }
+    params(job)
 }
 
-fn probe_succeeded(result: &Value) -> bool {
-    result.get("error").is_some_and(Value::is_null)
+// Keep only definitive outcomes. A failure with retries left is pending,
+// including while earlier batches of the final round are completing.
+fn probe_rounds(
+    targets: &[Value],
+    retries: usize,
+    outcomes: &mut BTreeMap<String, bool>,
+    mut probe: impl FnMut(&[&Value], usize, usize) -> Result<HealthBatch>,
+) -> Result<()> {
+    let mut pending: Vec<_> = targets.iter().collect();
+    let mut issue = None;
+    for attempt in 0..=retries {
+        let mut retry = BTreeSet::new();
+        for batch in pending.chunks(8) {
+            let measured = probe(batch, attempt, outcomes.len())?;
+            // Unmeasured targets stay due for the next scan. Other targets
+            // in the same batch still get their full independent retry budget.
+            if measured.results.is_empty() {
+                return Err(measured
+                    .error
+                    .unwrap_or_else(|| invalid("Empty subscription health test.")));
+            }
+            issue = issue.or(measured.error);
+            for result in measured.results {
+                if result.error.is_some() && attempt < retries {
+                    retry.insert(result.id);
+                } else {
+                    outcomes.insert(result.id, result.error.is_none());
+                }
+            }
+        }
+        if retry.is_empty() {
+            break;
+        }
+        pending.retain(|target| target["id"].as_str().is_some_and(|id| retry.contains(id)));
+    }
+    if let Some(error) = issue {
+        return Err(error);
+    }
+    if outcomes.len() != targets.len() {
+        return Err(invalid("Incomplete subscription health test."));
+    }
+    Ok(())
 }
 
-fn health_observations(
-    plan: &Value,
-    results: &BTreeMap<String, Value>,
-    published: &mut BTreeSet<String>,
-    last_attempt: bool,
-) -> Result<Vec<Value>> {
+fn health_observations(plan: &Value, outcomes: &BTreeMap<String, bool>) -> Result<Vec<Value>> {
     let rows = plan["plan"]["rows"]
         .as_array()
         .ok_or_else(|| invalid("Missing subscription test rows."))?;
-    Ok(rows.iter().filter_map(|row|{
-        let key=row["key"].as_str()?.strip_prefix("stash:")?;
-        let link:Value=serde_json::from_str(key).ok()?;let id=link["entryId"].as_str()?;
-        if published.contains(id){return None;}
-        let targets=row["targets"].as_array()?;
-        let unavailable=row["error"].is_string() || targets.is_empty();
-        if !unavailable && !targets.iter().all(|id|id.as_str().is_some_and(|id|results.contains_key(id))){return None;}
-        let reachable=targets.iter().filter_map(|id|results.get(id.as_str()?)).any(probe_succeeded);
-        if !unavailable && !reachable && !last_attempt{return None;}
-        published.insert(id.into());
-        Some(json!({"entryId":id,"health":{"profileId":plan["identities"][id],"checkedAt":now(),
-            "status":if unavailable{"unavailable"}else if reachable{"alive"}else{"dead"},"latencyMs":null}}))
-    }).collect())
+    let checked_at = now();
+    Ok(rows
+        .iter()
+        .filter_map(|row| {
+            let key = row["key"].as_str()?.strip_prefix("stash:")?;
+            let link: Value = serde_json::from_str(key).ok()?;
+            let id = link["entryId"].as_str()?;
+            let targets = row["targets"].as_array()?;
+            let status = if row["error"].is_string() || targets.is_empty() {
+                "unavailable"
+            } else if targets
+                .iter()
+                .any(|t| t.as_str().and_then(|id| outcomes.get(id)) == Some(&true))
+            {
+                "alive"
+            } else if targets
+                .iter()
+                .all(|t| t.as_str().and_then(|id| outcomes.get(id)) == Some(&false))
+            {
+                "dead"
+            } else {
+                return None;
+            };
+            Some(json!({
+                "entryId": id,
+                "health": {
+                    "profileId": plan["identities"][id],
+                    "checkedAt": checked_at,
+                    "status": status,
+                    "latencyMs": null
+                }
+            }))
+        })
+        .collect())
 }
 fn publish_health(
     manager: &Manager,
@@ -549,63 +636,31 @@ fn test(
         let targets = plan["targets"]
             .as_array()
             .ok_or_else(|| invalid("Invalid subscription test plan."))?;
-        let mut results: BTreeMap<String, Value> = BTreeMap::new();
-        let mut pending = targets.clone();
-        let mut published = BTreeSet::new();
-        let mut observations = health_observations(&plan, &results, &mut published, false)?;
-        for attempt in 0..=group.maintenance.max_retries {
-            for batch in pending.chunks(8) {
+        let mut outcomes = BTreeMap::new();
+        let scan = probe_rounds(
+            targets,
+            group.maintenance.max_retries,
+            &mut outcomes,
+            |batch, attempt, done| {
                 manager.status(
                     &group.id,
                     "testing",
                     format!(
-                        "{}/{} checked В· attempt {}",
-                        completed + published.len(),
+                        "{}/{} checked · {}/{} targets · attempt {}",
+                        completed,
                         candidates.len(),
+                        done,
+                        targets.len(),
                         attempt + 1
                     ),
                 );
-                let batch_results =
-                    match probe(kernel, batch.to_vec(), &current.test_url, stop, shutdown) {
-                        Ok(results) => results,
-                        Err(error) => {
-                            // Commit the observations from completed probe batches,
-                            // including when a foreground action cancels this scan.
-                            publish_health(
-                                manager,
-                                group,
-                                observations,
-                                &AtomicBool::new(false),
-                                shutdown,
-                            )?;
-                            return Err(error);
-                        }
-                    };
-                for result in batch_results {
-                    if let Some(id) = result["id"].as_str() {
-                        results.insert(id.into(), result);
-                    }
-                }
-                observations.extend(health_observations(
-                    &plan,
-                    &results,
-                    &mut published,
-                    attempt == group.maintenance.max_retries,
-                )?);
-            }
-            pending = targets
-                .iter()
-                .filter(|target| {
-                    results
-                        .get(target["id"].as_str().unwrap_or(""))
-                        .is_some_and(|r| !probe_succeeded(r))
-                })
-                .cloned()
-                .collect();
-            if pending.is_empty() {
-                break;
-            }
-        }
+                probe(kernel, batch, &current.test_url, stop, shutdown)
+            },
+        );
+        // A local failure or foreground operation can interrupt a scan. Commit
+        // definitive rows once, leaving every unproven failure due for retry.
+        let observations = health_observations(&plan, &outcomes)?;
+        completed += observations.len();
         publish_health(
             manager,
             group,
@@ -613,7 +668,7 @@ fn test(
             &AtomicBool::new(false),
             shutdown,
         )?;
-        completed += published.len();
+        scan?;
     }
     check(stop, shutdown)?;
     if ids.is_none() && entries.len() == eligible.len() {
@@ -814,7 +869,12 @@ pub(super) fn run(kernel: Arc<Mutex<Kernel>>, manager: Manager, shutdown: Arc<At
     let mut next_source = Instant::now();
     let mut next_pool = Instant::now();
     let mut next_pool_recovery = Instant::now();
+    let mut next_open = Instant::now() + Duration::from_secs(30);
     while !shutdown.load(Ordering::Acquire) {
+        if Instant::now() >= next_open {
+            manager.retry_open();
+            next_open = Instant::now() + Duration::from_secs(30);
+        }
         {
             let mut state = manager.state.lock().unwrap();
             if state
@@ -843,7 +903,9 @@ pub(super) fn run(kernel: Arc<Mutex<Kernel>>, manager: Manager, shutdown: Arc<At
             if let Some(reservation) = manager.gate.background() {
                 let result = pool::finish_pending(&kernel, &manager, &reservation.stop, &shutdown);
                 next_pool_recovery = Instant::now() + Duration::from_secs(30);
-                manager.state.lock().unwrap().pool_error = result.err();
+                if !result.as_ref().is_err_and(|e| e.code == "CANCELLED") {
+                    manager.state.lock().unwrap().pool_error = result.err();
+                }
             }
         }
         if let Some(Dispatch {
@@ -870,16 +932,14 @@ pub(super) fn run(kernel: Arc<Mutex<Kernel>>, manager: Manager, shutdown: Arc<At
                     let mut state = manager.state.lock().unwrap();
                     state.pool_busy = false;
                     if refresh {
-                        pool::record_refresh(&mut state, &result);
-                    } else {
+                        next_pool = pool::record_refresh(&mut state, &result);
+                    } else if !preview {
                         if state.library.pool.is_none() {
                             state.pool_last_check = None;
                         }
-                        if !preview && !changes_interval {
+                        if !changes_interval {
                             state.pool_error = result.as_ref().err().cloned();
                         }
-                    }
-                    if !preview {
                         next_pool = pool::next_check(&state);
                     }
                     if state.library.pool_pending.is_some() {
@@ -994,8 +1054,7 @@ pub(super) fn run(kernel: Arc<Mutex<Kernel>>, manager: Manager, shutdown: Arc<At
                 );
                 let mut state = manager.state.lock().unwrap();
                 state.pool_busy = false;
-                pool::record_refresh(&mut state, &result);
-                next_pool = pool::next_check(&state);
+                next_pool = pool::record_refresh(&mut state, &result);
                 if state.library.pool_pending.is_some() {
                     next_pool_recovery = Instant::now();
                     continue;
@@ -1025,7 +1084,7 @@ pub(super) fn run(kernel: Arc<Mutex<Kernel>>, manager: Manager, shutdown: Arc<At
         if let Some(reservation) = ready.then(|| manager.gate.background()).flatten() {
             let stop = reservation.stop.clone();
             let current = library(&manager);
-            if let Some(group) = (!pool_pending)
+            if let Some(group) = (!pool_pending && !current.pending.is_empty())
                 .then(|| profile(&kernel).ok())
                 .flatten()
                 .and_then(|source| {
@@ -1338,23 +1397,86 @@ mod tests {
         assert!(!publication_ready(&library, "g"));
     }
     #[test]
-    fn health_only_marks_completed_rows_after_the_final_retry() {
-        let row = |id: &str, targets: Value| json!({"key":format!("stash:{}",json!({"groupId":"g","entryId":id})),"targets":targets});
-        let plan = json!({"plan":{"rows":[row("dead",json!(["a"])),row("alive",json!(["b","c"])),row("incomplete",json!(["d"]))]},
-            "identities":{"dead":"id1","alive":"id2","incomplete":"id3"}});
-        let results = BTreeMap::from([
-            ("a".into(), json!({"error":"Cannot connect"})),
-            ("b".into(), json!({"error":"Cannot connect"})),
-            ("c".into(), json!({"error":null})),
-        ]);
-        let mut published = BTreeSet::new();
-        let first = health_observations(&plan, &results, &mut published, false).unwrap();
-        assert_eq!(first.len(), 1);
-        assert_eq!(first[0]["entryId"], "alive");
-        assert_eq!(first[0]["health"]["status"], "alive");
-        let last = health_observations(&plan, &results, &mut published, true).unwrap();
-        assert_eq!(last.len(), 1);
-        assert_eq!(last[0]["entryId"], "dead");
-        assert_eq!(last[0]["health"]["status"], "dead");
+    fn final_retry_and_interruption_only_decide_completed_targets() {
+        for count in [8, 9, 12] {
+            let targets: Vec<_> = (0..count).map(|i| json!({"id":i.to_string()})).collect();
+            let row = |id: &str, targets: Value| {
+                json!({
+                    "key": format!("stash:{}", json!({"groupId":"g","entryId":id})), "targets":targets
+                })
+            };
+            let mut rows: Vec<_> = targets
+                .iter()
+                .map(|t| row(t["id"].as_str().unwrap(), json!([t["id"]])))
+                .collect();
+            rows.push(row("multi", json!(["0", (count - 1).to_string()])));
+            let plan = json!({"plan":{"rows":rows}});
+            for interrupt in [true, false] {
+                let mut outcomes = BTreeMap::new();
+                let scan = probe_rounds(&targets, 2, &mut outcomes, |batch, attempt, done| {
+                    if interrupt && attempt == 2 && done == 8 {
+                        return Err(cancelled());
+                    }
+                    Ok(HealthBatch {
+                        results: batch
+                            .iter()
+                            .map(|t| Measurement {
+                                id: t["id"].as_str().unwrap().into(),
+                                error: (attempt < 2 || t["id"] == "0").then(|| "offline".into()),
+                            })
+                            .collect(),
+                        error: None,
+                    })
+                });
+                let rows = health_observations(&plan, &outcomes).unwrap();
+                let interrupted = interrupt && count > 8;
+                assert_eq!(scan.is_err(), interrupted);
+                assert_eq!(rows.len(), if interrupted { 8 } else { count + 1 });
+                assert_eq!(rows[0]["health"]["status"], "dead");
+                assert!(rows[1..]
+                    .iter()
+                    .all(|row| row["health"]["status"] == "alive"));
+            }
+        }
+    }
+    #[test]
+    fn local_failure_leaves_only_unmeasured_targets_due() {
+        let targets = [
+            json!({"id":"local"}),
+            json!({"id":"up"}),
+            json!({"id":"down"}),
+        ];
+        let mut outcomes = BTreeMap::new();
+        let scan = probe_rounds(&targets, 1, &mut outcomes, |batch, attempt, _| {
+            if attempt == 0 {
+                Ok(HealthBatch {
+                    error: Some(ApiError::new("HEALTH_PROBE", "No local listener.")),
+                    results: vec![
+                        Measurement {
+                            id: "up".into(),
+                            error: None,
+                        },
+                        Measurement {
+                            id: "down".into(),
+                            error: Some("offline".into()),
+                        },
+                    ],
+                })
+            } else {
+                assert_eq!(batch, [&targets[2]]);
+                Ok(HealthBatch {
+                    error: None,
+                    results: vec![Measurement {
+                        id: "down".into(),
+                        error: Some("offline".into()),
+                    }],
+                })
+            }
+        });
+        assert_eq!(scan.unwrap_err().code, "HEALTH_PROBE");
+        assert_eq!(
+            outcomes,
+            BTreeMap::from([("up".into(), true), ("down".into(), false)])
+        );
     }
 }

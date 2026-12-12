@@ -219,7 +219,7 @@ enum Work {
     Upload {
         id: u64,
         kind: String,
-        text: String,
+        text: Arc<String>,
     },
     Run {
         id: u64,
@@ -343,23 +343,28 @@ fn run_id() -> Result<u64> {
 }
 
 impl Manager {
-    pub fn open(owner: &str, path: PathBuf, events: Arc<Events>) -> Self {
-        let (mut library, error) = match vault::read(&path) {
-            Ok(Some(library)) if library.owner_sid == owner => (library, None),
-            Ok(None) => (Library::empty(owner.into()), None),
-            Ok(Some(_)) => (
-                Library::empty(owner.into()),
-                Some(invalid(
-                    "Subscription storage belongs to another owner; it was preserved.",
-                )),
-            ),
-            Err(error) => (Library::empty(owner.into()), Some(error)),
+    fn read_library(owner: &str, path: &std::path::Path) -> Result<Option<Library>> {
+        let Some(mut library) = vault::read(path)? else {
+            return Ok(None);
         };
+        if library.owner_sid != owner {
+            return Err(invalid(
+                "Subscription storage belongs to another owner; it was preserved.",
+            ));
+        }
         // Older versions recorded group IDs without the approved definitions.
         // Never turn an unproven historical intent into activation of drafts.
         library
             .pending
             .retain(|id| library.publications.contains_key(id));
+        Ok(Some(library))
+    }
+    pub fn open(owner: &str, path: PathBuf, events: Arc<Events>) -> Self {
+        let (library, error) = match Self::read_library(owner, &path) {
+            Ok(Some(library)) => (library, None),
+            Ok(None) => (Library::empty(owner.into()), None),
+            Err(error) => (Library::empty(owner.into()), Some(error)),
+        };
         Self {
             state: Arc::new(Mutex::new(State {
                 source: None,
@@ -393,15 +398,36 @@ impl Manager {
     pub fn snapshot(&self) -> Value {
         self.synchronized(|view| view)
     }
-    pub fn pool_device_settings(&self) -> crate::pool_device::Settings {
-        self.state
-            .lock()
-            .unwrap()
+    // Only the subscription actor replaces the library. Keep disk and DPAPI
+    // work outside the state lock so foreground routing remains available.
+    fn retry_open(&self) {
+        let owner = {
+            let state = self.state.lock().unwrap();
+            if state.error.is_none() {
+                return;
+            }
+            state.library.owner_sid.clone()
+        };
+        // Once a vault failed to open, its disappearance does not prove that
+        // the user disconnected. Wait for a readable, correctly owned vault.
+        if let Ok(Some(library)) = Self::read_library(&owner, &self.path) {
+            let mut state = self.state.lock().unwrap();
+            state.library = Arc::new(library);
+            state.error = None;
+            self.notify(&state, "subscriptions.changed");
+        }
+    }
+    pub fn pool_device_settings(&self) -> Result<crate::pool_device::Settings> {
+        let state = self.state.lock().unwrap();
+        if let Some(error) = &state.error {
+            return Err(error.clone());
+        }
+        Ok(state
             .library
             .pool
             .as_ref()
             .map(|connection| connection.device_settings.clone())
-            .unwrap_or_default()
+            .unwrap_or_default())
     }
     pub(crate) fn timezone_choices(&self, input: Value) -> Result<Value> {
         let query: wayrill_protocol::companion::TimezoneChoices = params(input)?;
@@ -685,13 +711,26 @@ impl Manager {
                 }
                 let upload = state.upload.take().unwrap();
                 let id = upload.job;
-                let automatic_only = upload.kind == "context";
+                let context = upload.kind == "context";
+                let text = Arc::new(upload.text);
                 state.queue.push_back(Work::Upload {
                     id,
                     kind: upload.kind,
-                    text: upload.text,
+                    text: text.clone(),
                 });
-                interrupt_maintenance(&state, automatic_only);
+                if !context {
+                    interrupt_maintenance(&state, false);
+                } else if let Some(active) = state.active.as_ref().filter(|a| a.automatic) {
+                    // Compare large drafts outside the coordinator lock. Only the
+                    // scan that was active at admission can be interrupted here.
+                    let stop = active.stop.clone();
+                    let library = state.library.clone();
+                    drop(state);
+                    if worker::ContextInput::parse(&text).is_ok_and(|input| input.changes(&library))
+                    {
+                        stop.store(true, Ordering::Release);
+                    }
+                }
                 Ok(json!({"job":id}))
             }
             "pool.status" => Ok(pool::view(&state)),
@@ -1168,7 +1207,7 @@ impl Drop for Actor {
 mod tests {
     use super::*;
     #[test]
-    fn pool_defers_during_routing_recovery_and_retries_before_the_regular_interval() {
+    fn pool_retries_interrupted_and_deferred_checks_before_the_regular_interval() {
         let manager = manager();
         let mut state = manager.state.lock().unwrap();
         Arc::make_mut(&mut state.library).pool = Some(
@@ -1179,6 +1218,10 @@ mod tests {
             .unwrap(),
         );
         state.pool_last_check = Some(1);
+        let retry = pool::record_refresh(&mut state, &Err(worker::cancelled()));
+        assert_eq!(state.pool_last_check, Some(1));
+        assert!(state.pool_error.is_none());
+        assert!(retry > Instant::now() && retry <= Instant::now() + Duration::from_secs(15));
         let mut routing = RuntimeSource {
             revision: 3,
             hash: None,
@@ -1189,15 +1232,15 @@ mod tests {
         };
         let deferred = pool::require_refresh_ready(&routing);
         assert!(deferred.as_ref().unwrap_err().retryable);
-        pool::record_refresh(&mut state, &deferred);
+        let retry = pool::record_refresh(&mut state, &deferred);
         assert_eq!(state.pool_last_check, Some(1));
-        assert!(pool::next_check(&state) <= Instant::now() + Duration::from_secs(15));
+        assert!(retry <= Instant::now() + Duration::from_secs(15));
 
         routing.recovery_pending = false;
-        pool::record_refresh(&mut state, &pool::require_refresh_ready(&routing));
+        let scheduled = pool::record_refresh(&mut state, &pool::require_refresh_ready(&routing));
         assert!(state.pool_last_check.unwrap() > 1);
         assert!(state.pool_error.is_none());
-        assert!(pool::next_check(&state) > Instant::now() + Duration::from_secs(23 * 3600));
+        assert!(scheduled > Instant::now() + Duration::from_secs(23 * 3600));
 
         routing.running = false;
         routing.wants_running = false;
@@ -1219,7 +1262,7 @@ mod tests {
                 state.queue.push_back(Work::Upload {
                     id,
                     kind: "context".into(),
-                    text: "{}".into(),
+                    text: Arc::new("{}".into()),
                 });
             }
         }
@@ -1238,7 +1281,7 @@ mod tests {
         manager.state.lock().unwrap().queue.push_back(Work::Upload {
             id: 5,
             kind: "context".into(),
-            text: "{}".into(),
+            text: Arc::new("{}".into()),
         });
         manager
             .handle("pool.disconnect", json!({"keepStash":false}))
@@ -1279,7 +1322,7 @@ mod tests {
         manager.state.lock().unwrap().queue.push_back(Work::Upload {
             id: 99,
             kind: "context".into(),
-            text: "{}".into(),
+            text: Arc::new("{}".into()),
         });
         manager.stop_replacements();
         for job in [newer, other] {
@@ -1543,6 +1586,50 @@ mod tests {
         assert_eq!(manager.state.lock().unwrap().queue.len(), 1);
     }
     #[test]
+    fn pool_settings_require_a_readable_owned_vault_after_a_failed_open() {
+        let path = manager().path;
+        std::fs::write(&path, b"interrupted").unwrap();
+        let manager = Manager::open("test-owner", path.clone(), Events::new());
+        assert!(manager.pool_device_settings().is_err());
+        std::fs::remove_file(&path).unwrap();
+        manager.retry_open();
+        assert!(manager.pool_device_settings().is_err());
+
+        let mut library = Library::empty("different-owner".into());
+        vault::write(&path, &library).unwrap();
+        manager.retry_open();
+        assert!(manager.pool_device_settings().is_err());
+
+        library.owner_sid = "test-owner".into();
+        let mut connection: pool::Connection = serde_json::from_value(json!({
+            "source":{"kind":"folder","address":"C:\\Pool","invite":"fixture"},
+            "name":"Test Pool","digest":"delivery","checkedAt":1,"refreshMinutes":1440
+        }))
+        .unwrap();
+        connection
+            .device_settings
+            .loopback
+            .push("example_0123456789abc".into());
+        connection.device_settings.protection = crate::app_protection::Config {
+            enabled: true,
+            applications: vec![crate::app_protection::Target::Package {
+                value: "example_0123456789abc".into(),
+            }],
+        };
+        connection.device_settings.validate().unwrap();
+        library.pool = Some(connection);
+        vault::write(&path, &library).unwrap();
+        manager.retry_open();
+        let settings = manager.pool_device_settings().unwrap();
+        assert_eq!(settings.loopback, ["example_0123456789abc"]);
+        assert!(settings.protection.enabled);
+
+        library.pool = None;
+        manager.commit(library).unwrap();
+        assert!(manager.pool_device_settings().unwrap().is_empty());
+        std::fs::remove_file(path).unwrap();
+    }
+    #[test]
     fn a_storage_failure_cannot_prevent_foreground_routing() {
         let manager = manager();
         manager.state.lock().unwrap().error = Some(invalid("Unreadable library"));
@@ -1581,6 +1668,47 @@ mod tests {
             )
             .is_err());
     }
+    #[test]
+    fn only_changed_context_interrupts_an_automatic_scan() {
+        let manager = manager();
+        let stop = Arc::new(AtomicBool::new(false));
+        manager.begin(1, Some("provider".into()), true, stop.clone());
+        let submit = |value: Value| {
+            let text = value.to_string();
+            let upload = manager
+                .handle(
+                    "subscriptions.uploadStart",
+                    json!({"kind":"context","bytes":text.len()}),
+                )
+                .unwrap();
+            manager
+                .handle(
+                    "subscriptions.uploadChunk",
+                    json!({"token":upload["token"],"offset":0,"text":text}),
+                )
+                .unwrap();
+            manager
+                .handle(
+                    "subscriptions.uploadCommit",
+                    json!({"token":upload["token"]}),
+                )
+                .unwrap();
+        };
+        let mut context = json!({"draft":"graph","testContext":"uplink"});
+        {
+            let mut state = manager.state.lock().unwrap();
+            let library = Arc::make_mut(&mut state.library);
+            library.draft = Some("graph".into());
+            library.test_context = "uplink".into();
+            context["testUrl"] = json!(library.test_url);
+        }
+        submit(context.clone());
+        assert!(!stop.load(Ordering::Acquire));
+        context["draft"] = json!("new references");
+        submit(context);
+        assert!(stop.load(Ordering::Acquire));
+    }
+
     #[test]
     fn admission_defers_runs_but_allows_library_saves_and_preserves_their_completion() {
         let manager = manager();

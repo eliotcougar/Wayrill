@@ -8,7 +8,7 @@ use std::{
     fs::{self, File},
     io::Read,
     os::windows::fs::MetadataExt,
-    path::Path,
+    path::{Path, PathBuf},
     time::SystemTime,
 };
 use wayrill_protocol::{ApiError, Result};
@@ -118,6 +118,15 @@ pub struct Skipped {
     pub context: String,
 }
 impl Report {
+    pub fn require_pool_selectors(&self) -> Result<()> {
+        if let Some(first) = self.skipped_selectors.first() {
+            return Err(ApiError::new("POOL_RESOURCES", format!(
+                "The Pool graph refers to an unavailable resource selector ({}). Install the matching resource files and check again.",
+                first.selector
+            )));
+        }
+        Ok(())
+    }
     fn add(&mut self, selector: &str, context: &str) {
         self.skipped_selector_count += 1;
         if self.skipped_selectors.len() < 100 {
@@ -151,9 +160,9 @@ pub struct Catalogues(VecDeque<Catalogue>);
 fn invalid(message: &str) -> ApiError {
     ApiError::new("RESOURCE_INVALID", message)
 }
-fn stamp(root: &Path, file: &str, kind: &'static str, generation: u64) -> Result<Stamp> {
-    let metadata = fs::symlink_metadata(root.join(file))
-        .map_err(|e| ApiError::io("Inspect resource groups", e))?;
+fn stamp(path: &Path, file: &str, kind: &'static str, generation: u64) -> Result<Stamp> {
+    let metadata =
+        fs::symlink_metadata(path).map_err(|e| ApiError::io("Inspect resource groups", e))?;
     if !metadata.is_file() || metadata.file_attributes() & 0x400 != 0 || metadata.len() > MAX as u64
     {
         return Err(invalid(
@@ -249,29 +258,58 @@ fn canonical_selector(text: &str) -> std::borrow::Cow<'_, str> {
     text.into()
 }
 impl Catalogues {
-    fn missing(
+    pub fn project(&mut self, root: &Path, config: &Value, generation: u64) -> Result<Projection> {
+        self.project_from(config, generation, &|file| root.join(file))
+    }
+
+    pub fn validate_pool(config: &Value, locate: &dyn Fn(&str) -> PathBuf) -> Result<()> {
+        // A staged selector must never populate the installed generation's cache.
+        Self::default()
+            .project_from(config, 0, locate)?
+            .report
+            .require_pool_selectors()
+    }
+
+    fn project_from(
         &mut self,
-        root: &Path,
-        text: &str,
-        kind: &'static str,
+        config: &Value,
         generation: u64,
-    ) -> Result<bool> {
+        locate: &dyn Fn(&str) -> PathBuf,
+    ) -> Result<Projection> {
+        Projector {
+            cache: &mut self.0,
+            generation,
+            locate,
+        }
+        .project(config)
+    }
+}
+
+struct Projector<'a> {
+    cache: &'a mut VecDeque<Catalogue>,
+    generation: u64,
+    locate: &'a dyn Fn(&str) -> PathBuf,
+}
+
+impl Projector<'_> {
+    fn missing(&mut self, text: &str, kind: &'static str) -> Result<bool> {
         let Some((file, group)) = reference(text, kind) else {
             return Ok(false);
         };
-        let key = stamp(root, &file, kind, generation)?;
-        if let Some(index) = self.0.iter().position(|c| c.stamp == key) {
-            let catalogue = self.0.remove(index).unwrap();
+        let path = (self.locate)(&file);
+        let key = stamp(&path, &file, kind, self.generation)?;
+        if let Some(index) = self.cache.iter().position(|c| c.stamp == key) {
+            let catalogue = self.cache.remove(index).unwrap();
             let missing = !catalogue.groups.contains(&group);
-            self.0.push_back(catalogue);
+            self.cache.push_back(catalogue);
             return Ok(missing);
         }
         let mut bytes = Vec::new();
-        File::open(root.join(&file))
+        File::open(&path)
             .and_then(|f| f.take(MAX as u64 + 1).read_to_end(&mut bytes))
             .map_err(|e| ApiError::io("Read resource groups", e))?;
         validate_dat(&bytes, kind)?;
-        if stamp(root, &file, kind, generation)? != key {
+        if stamp(&path, &file, kind, self.generation)? != key {
             return Err(ApiError::new(
                 "RESOURCE_CHANGED",
                 "Resource changed while inspecting its groups. Retry.",
@@ -302,14 +340,14 @@ impl Catalogues {
         // can be used once without being retained in the bounded cache.
         let charge = groups.iter().map(|g| g.len() + 256).sum();
         if charge <= CACHE_BYTES {
-            self.0
+            self.cache
                 .retain(|c| c.stamp.file != file || c.stamp.kind != kind);
-            while self.0.len() >= 8
-                || self.0.iter().map(|c| c.charge).sum::<usize>() + charge > CACHE_BYTES
+            while self.cache.len() >= 8
+                || self.cache.iter().map(|c| c.charge).sum::<usize>() + charge > CACHE_BYTES
             {
-                self.0.pop_front();
+                self.cache.pop_front();
             }
-            self.0.push_back(Catalogue {
+            self.cache.push_back(Catalogue {
                 stamp: key,
                 groups,
                 charge,
@@ -319,10 +357,8 @@ impl Catalogues {
     }
     fn list(
         &mut self,
-        root: &Path,
         value: &mut Value,
         kind: &'static str,
-        generation: u64,
         report: &mut Report,
         context: &str,
     ) -> Result<bool> {
@@ -334,7 +370,7 @@ impl Catalogues {
             let mut renamed = false;
             for item in text.split(',') {
                 let canonical = canonical_selector(item);
-                if self.missing(root, &canonical, kind, generation)? {
+                if self.missing(&canonical, kind)? {
                     report.add(item, context);
                     changed = true;
                 } else {
@@ -354,7 +390,7 @@ impl Catalogues {
         for (index, item) in items.iter_mut().enumerate() {
             if let Some(text) = item.as_str() {
                 let canonical = canonical_selector(text);
-                if self.missing(root, &canonical, kind, generation)? {
+                if self.missing(&canonical, kind)? {
                     report.add(text, context);
                     removed.push(index);
                 } else if canonical != text {
@@ -377,7 +413,7 @@ impl Catalogues {
         });
         Ok(true)
     }
-    pub fn project(&mut self, root: &Path, config: &Value, generation: u64) -> Result<Projection> {
+    fn project(&mut self, config: &Value) -> Result<Projection> {
         let mut config = config.clone();
         let mut report = Report::default();
         if let Some(rules) = config
@@ -414,7 +450,7 @@ impl Catalogues {
                     let Some(values) = rule.get_mut(key) else {
                         continue;
                     };
-                    if self.list(root, values, kind, generation, &mut report, &context)?
+                    if self.list(values, kind, &mut report, &context)?
                         && values.as_array().is_some_and(Vec::is_empty)
                     {
                         rule.as_object_mut().unwrap().remove(key);
@@ -455,8 +491,7 @@ impl Catalogues {
                     let Some(values) = server.get_mut(key) else {
                         continue;
                     };
-                    let removed =
-                        self.list(root, values, kind, generation, &mut report, &context)?;
+                    let removed = self.list(values, kind, &mut report, &context)?;
                     // Missing answer exclusions cannot be silently weakened.
                     disabled |= removed
                         && (key == "unexpectedIPs"
@@ -482,7 +517,7 @@ impl Catalogues {
             let keys: Vec<_> = hosts.keys().cloned().collect();
             for key in keys {
                 let canonical = canonical_selector(&key).into_owned();
-                if self.missing(root, &canonical, "geosite", generation)? {
+                if self.missing(&canonical, "geosite")? {
                     hosts.remove(&key);
                     report.add(&key, "DNS hosts");
                 } else if canonical != key {
@@ -512,10 +547,8 @@ impl Catalogues {
             {
                 if let Some(domains) = rule.get_mut("domain") {
                     if self.list(
-                        root,
                         domains,
                         "geosite",
-                        generation,
                         &mut report,
                         &format!(
                             "DNS request policy {} · outbound {}",
@@ -540,10 +573,8 @@ impl Catalogues {
                 if let Some(sniffing) = inbound.get_mut("sniffing") {
                     if let Some(values) = sniffing.get_mut(key) {
                         self.list(
-                            root,
                             values,
                             kind,
-                            generation,
                             &mut report,
                             &format!("Inbound {} · sniffing {key}", index + 1),
                         )?;
