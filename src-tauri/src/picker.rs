@@ -1,6 +1,6 @@
 //! Native choices run as the desktop user. The service never receives picker paths.
 use windows::{
-    core::{w, HRESULT},
+    core::w,
     Win32::{
         Foundation::{ERROR_CANCELLED, HWND},
         System::Com::{
@@ -93,7 +93,7 @@ pub fn choose(owner: usize, mode: &str) -> Result<Option<String>, String> {
                 .map_err(|e| e.to_string())?;
         }
         match dialog.Show(Some(HWND(owner as *mut _))) {
-            Err(e) if e.code() == HRESULT::from_win32(ERROR_CANCELLED.0) => return Ok(None),
+            Err(e) if e.code() == ERROR_CANCELLED.to_hresult() => return Ok(None),
             Err(e) => return Err(e.to_string()),
             Ok(()) => {}
         }

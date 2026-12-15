@@ -7,7 +7,7 @@ use webview2_com::Microsoft::Web::WebView2::Win32::{
     ICoreWebView2_19, COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW,
     COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL,
 };
-use windows::core::Interface;
+use windows_core::Interface;
 
 #[derive(Default)]
 pub struct EditorMemory(Mutex<State>);
