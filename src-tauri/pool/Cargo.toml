@@ -23,7 +23,7 @@ reqwest.workspace = true
 tokio.workspace = true
 wayrill-ipc = { path = "../../service/ipc" }
 wayrill-protocol = { path = "../../service/protocol" }
-windows = { version = "0.62.2", features = ["Win32_Foundation", "Win32_System_Com", "Win32_UI_Shell", "Win32_UI_Shell_Common"] }
+windows = { version = "0.101.0", features = ["Win32_Foundation", "Win32_System_Com", "Win32_UI_Shell", "Win32_UI_Shell_Common"] }
 windows-sys = { workspace = true, features = [
     "Win32_Foundation",
     "Win32_Networking_WinHttp",
