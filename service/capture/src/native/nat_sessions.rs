@@ -220,7 +220,7 @@ fn text(object: &IWbemClassObject, name: PCWSTR) -> Result<String> {
         if inner.vt != VT_BSTR {
             return Err(Error::invalid("Invalid NAT text property."));
         }
-        Ok(inner.Anonymous.bstrVal.to_string())
+        Ok(String::from_utf16_lossy(&inner.Anonymous.bstrVal))
     }
 }
 fn number(object: &IWbemClassObject, name: PCWSTR) -> Result<u32> {

@@ -163,12 +163,12 @@ fn mapping(props: &INetSharingPortMappingProps) -> Result<Mapping> {
     // SAFETY: getters on one owned native mapping, with owned BSTR outputs.
     let value = unsafe {
         Mapping {
-            name: props.Name()?.to_string(),
+            name: String::from_utf16_lossy(&props.Name()?),
             protocol: i32::from(props.IPProtocol()?),
             external_port: props.ExternalPort()?,
             internal_port: props.InternalPort()?,
-            target: props.TargetIPAddress()?.to_string(),
-            target_name: props.TargetName()?.to_string(),
+            target: String::from_utf16_lossy(&props.TargetIPAddress()?),
+            target_name: String::from_utf16_lossy(&props.TargetName()?),
         }
     };
     value.validate_size()?;
@@ -212,7 +212,8 @@ fn read(manager: &INetSharingManager) -> Result<Snapshot> {
             )
         };
         // SAFETY: owned BSTR output from live typed properties.
-        let id = sharing::canonical_id(&unsafe { props.Guid()? }.to_string())
+        let guid = unsafe { props.Guid()? };
+        let id = sharing::canonical_id(&String::from_utf16_lossy(&guid))
             .ok_or_else(|| Error::invalid("Invalid native sharing adapter identity."))?;
         let Some(network) = networks.remove(&id) else {
             continue;
@@ -237,7 +238,7 @@ fn read(manager: &INetSharingManager) -> Result<Snapshot> {
             }
         }
         // SAFETY: name is an owned BSTR copied before properties are released.
-        let name = unsafe { props.Name()? }.to_string();
+        let name = unsafe { String::from_utf16_lossy(&props.Name()?) };
         result.push(Connection {
             id,
             name,
@@ -310,9 +311,8 @@ pub fn change(request: Change, report: &mut sharing::Report<'_>) -> Result<Snaps
                 // SAFETY: read fixed typed properties/configuration for this connection.
                 let props = unsafe { manager.get_NetConnectionProps(&connection)? };
                 // SAFETY: copy owned GUID BSTR, no caller path/COM name is used.
-                if sharing::canonical_id(&unsafe { props.Guid()? }.to_string()).as_deref()
-                    != Some(&id)
-                {
+                let guid = unsafe { props.Guid()? };
+                if sharing::canonical_id(&String::from_utf16_lossy(&guid)).as_deref() != Some(&id) {
                     continue;
                 }
                 found = true;
