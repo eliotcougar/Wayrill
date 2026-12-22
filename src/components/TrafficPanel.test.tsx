@@ -71,7 +71,99 @@ beforeEach(() => {
 afterEach(async () => {
   await act(async () => root.unmount());
   host.remove();
+  vi.restoreAllMocks();
 });
+
+const sample = (sampleId: number) => ({
+  ...traffic.lastSample!,
+  sampleId,
+  elapsedMs: sampleId * 2000,
+  intervalMs: 2000,
+});
+const historyThrough = (count: number) => ({
+  generation: traffic.generation,
+  revision: traffic.revision,
+  points: Array.from({ length: count }, (_, i) => sample(i + 1)),
+});
+const renderMonitor = (sampleId: number, open = true) =>
+  act(async () =>
+    root.render(
+      <TrafficMonitor
+        runtime={runtime({ ...traffic, sampleId, lastSample: sample(sampleId) })}
+        open={open}
+        onClose={vi.fn()}
+      />,
+    ),
+  );
+const runs = (direction: 'up' | 'down') =>
+  host.querySelector(`.traffic-${direction}`)?.getAttribute('d')?.match(/M/g)?.length;
+
+it('recovers measured intervals on restore without reading history in the tray or filling missing rates', async () => {
+  const hidden = vi.spyOn(document, 'hidden', 'get').mockReturnValue(false);
+  const show = (visible: boolean) =>
+    act(async () => {
+      hidden.mockReturnValue(!visible);
+      document.dispatchEvent(new Event('visibilitychange'));
+    });
+  const recovered = historyThrough(15);
+  let finish!: (value: unknown) => void;
+  vi.mocked(serviceCall)
+    .mockImplementationOnce(() => new Promise((resolve) => (finish = resolve)))
+    .mockResolvedValue({
+      ...recovered,
+      points: recovered.points.map((p) =>
+        p.sampleId === 8 ? { ...p, downloadPerSecond: null } : p,
+      ),
+    });
+  await renderMonitor(2);
+  await show(false);
+  await renderMonitor(7);
+  await renderMonitor(12);
+  expect(serviceCall).toHaveBeenCalledTimes(1);
+  await show(true);
+  // The outstanding read started before hiding. No new event need arrive
+  // for the restored window to catch up.
+  await act(async () => finish(historyThrough(2)));
+  expect(serviceCall).toHaveBeenCalledTimes(2);
+  await renderMonitor(15);
+  await renderMonitor(16);
+  expect(serviceCall).toHaveBeenCalledTimes(2);
+  expect(runs('up')).toBe(1);
+  expect(runs('down')).toBe(2);
+});
+
+it('recovers on opening Statistics even when the live snapshot has not advanced', async () => {
+  vi.mocked(serviceCall)
+    .mockResolvedValueOnce(historyThrough(2))
+    .mockResolvedValue(historyThrough(9));
+  await renderMonitor(2);
+  const before = host.querySelector('.traffic-down')?.getAttribute('d');
+  await renderMonitor(2, false);
+  await renderMonitor(2);
+  expect(host.querySelector('.traffic-down')?.getAttribute('d')).not.toBe(before);
+  await renderMonitor(10);
+  expect(runs('down')).toBe(1);
+  expect(serviceCall).toHaveBeenCalledTimes(2);
+});
+
+it('coalesces skipped live samples during a slow history read and retains newer measurements', async () => {
+  let finish!: (value: unknown) => void;
+  vi.mocked(serviceCall)
+    .mockResolvedValueOnce(historyThrough(2))
+    .mockImplementationOnce(() => new Promise((resolve) => (finish = resolve)))
+    .mockResolvedValue(historyThrough(12));
+  await renderMonitor(2);
+  await renderMonitor(6);
+  await renderMonitor(9);
+  await renderMonitor(13);
+  expect(serviceCall).toHaveBeenCalledTimes(2);
+  await act(async () => finish(historyThrough(6)));
+  expect(serviceCall).toHaveBeenCalledTimes(3);
+  await renderMonitor(14);
+  expect(runs('down')).toBe(1);
+  expect(serviceCall).toHaveBeenCalledTimes(3);
+});
+
 it('rejects delayed history from a previous core generation and preserves newer event samples', async () => {
   let resolveOld: (value: unknown) => void = () => {};
   vi.mocked(serviceCall).mockImplementationOnce(

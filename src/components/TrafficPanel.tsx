@@ -67,7 +67,7 @@ export default function TrafficMonitor({
 }) {
   const snapshot = useLiveSnapshot(runtime.snapshot);
   const live = { ...runtime, snapshot };
-  const history = useTrafficHistory(live);
+  const history = useTrafficHistory(live, open);
   return open ? <TrafficPanel runtime={live} history={history} onClose={onClose} /> : null;
 }
 
