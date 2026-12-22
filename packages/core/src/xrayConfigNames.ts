@@ -1,4 +1,4 @@
-import { jsonRecord, parseXrayJson, jsonArray } from './xrayJson';
+import { jsonRecord, parseXrayJson, jsonArray, ownValue } from './xrayJson';
 import { nativeValue as field } from './nativeProperties';
 
 /** The caller supplies the schema generated from its own pinned Xray source. */
@@ -63,7 +63,8 @@ export function createXrayNameTools(source: XrayNameSchema, maxConfigBytes: numb
     }
     if (key === 'settings' && (structure === 'Mask' || structure === 'XDNSResolver')) {
       const kind = structure === 'XDNSResolver' ? 'xdns' : path.at(-2)?.toLowerCase();
-      return source.masks[kind ?? '']?.[String(field(value, 'type')).toLowerCase()] ?? '';
+      const masks = ownValue(source.masks, kind ?? '');
+      return ownValue(masks, String(field(value, 'type')).toLowerCase()) ?? '';
     }
     if ((key === 'users' || key === 'clients') && accounts[structure])
       return '[]' + accounts[structure];
@@ -72,7 +73,7 @@ export function createXrayNameTools(source: XrayNameSchema, maxConfigBytes: numb
       ['VLessUserConfig', 'VLessOutboundUserConfig', 'VLessOutboundConfig'].includes(structure)
     )
       return 'AccountReverse';
-    return schemas[structure]?.[key] ?? '';
+    return schemas[structure][key] ?? '';
   }
 
   function changesIn(value: unknown): Change[] {

@@ -1,4 +1,5 @@
 import type { NodeDefinition, SettingDefinition, SettingSection } from './types';
+import { ownValue } from './xrayJson';
 
 export const advancedSettings: Record<string, readonly string[]> = {
   DokodemoConfig: ['portMap', 'userLevel'],
@@ -244,7 +245,7 @@ export function isBasicSetting(coreKey?: string, direction?: 'inbound' | 'outbou
     key = coreKey.slice(dot + 1);
   if (structure === 'TLSConfig' && key === 'certificates' && direction === 'outbound') return false;
   // Unknown fields remain accessible until the upgraded schema has been reviewed.
-  return !advancedSettings[structure]?.includes(key);
+  return !ownValue(advancedSettings, structure)?.includes(key);
 }
 
 export function securityFieldsForRole<T extends { key: string }>(

@@ -307,10 +307,9 @@ export function parseTrafficRules(textValue: string): ImportedTrafficRules {
     if (Object.values(conditions).some((v) => v.length > 16384))
       throw new Error(`${label}: a condition exceeds 16,384 characters.`);
     const active = Object.entries(conditions).filter(([, v]) => v.trim());
+    const targets = ['domain', 'ip', 'process'];
     if (result.unversioned === 'simple') {
-      const categories = new Set(
-        active.map(([key]) => key).filter((key) => ['domain', 'ip', 'process'].includes(key)),
-      );
+      const categories = new Set(active.map(([key]) => key).filter((key) => targets.includes(key)));
       if (applications?.some((app) => app.enabled)) categories.add('process');
       if (categories.size > 1) result.unversioned = 'combined';
     }
@@ -337,10 +336,8 @@ export function parseTrafficRules(textValue: string): ImportedTrafficRules {
     };
     // Legacy v2rayN skips empty rows and selectors that contain comments only.
     if (!native && row.blocks == null) {
-      const hadTargets = ['domain', 'ip', 'process'].some(
-        (k) => jsonArray(row[k]) && row[k].length,
-      );
-      const hasTargets = ['domain', 'ip', 'process'].some((k) => conditions[k]?.trim());
+      const hadTargets = targets.some((k) => jsonArray(row[k]) && row[k].length);
+      const hasTargets = active.some(([k]) => targets.includes(k));
       if (!active.length || (hadTargets && !hasTargets)) rule.enabled = false;
     }
     result.rules.push(rule);

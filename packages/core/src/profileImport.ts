@@ -1,5 +1,5 @@
 import { isProtocolOutbound, type ProtocolOutboundKind } from './protocolCatalog';
-import { jsonRecord, recordOrEmpty as record, jsonArray, parseJson } from './xrayJson';
+import { jsonRecord, recordOrEmpty as record, jsonArray, ownValue, parseJson } from './xrayJson';
 import { isSettings, settingValue, type SettingValue } from './settings';
 import { parseShareUrl, serverAddress, validateLinkStream } from './shareLink';
 
@@ -8,6 +8,18 @@ const json = (x: unknown) => JSON.stringify(x);
 const list = (x: unknown) => (jsonArray(x) ? x.join(', ') : str(x));
 const keys = (x: Record<string, unknown>, excluded: string[]) =>
   Object.fromEntries(Object.entries(x).filter(([key]) => !excluded.includes(key)));
+
+const transportSettings: Record<string, string[]> = {
+  raw: ['rawSettings', 'tcpSettings'],
+  ws: ['wsSettings'],
+  httpupgrade: ['httpupgradeSettings'],
+  xhttp: ['xhttpSettings', 'splithttpSettings'],
+  grpc: ['grpcSettings'],
+  kcp: ['kcpSettings'],
+  hysteria: ['hysteriaSettings'],
+  xdrive: ['xdriveSettings'],
+};
+const transportKeys = Object.values(transportSettings).flat();
 
 export type ProfileKind =
   | BasicOutboundProfile['kind']
@@ -264,18 +276,6 @@ export function basicOutboundSettings(raw: unknown, canonical: string): BasicOut
     if ('port' in stream) s.streamPort = Number(stream.port);
     if (o.targetStrategy) s.targetStrategy = str(o.targetStrategy);
     if (stream.finalmask) s.finalmask = json(stream.finalmask);
-    const transportKeys = [
-      'rawSettings',
-      'tcpSettings',
-      'wsSettings',
-      'httpupgradeSettings',
-      'xhttpSettings',
-      'splithttpSettings',
-      'grpcSettings',
-      'kcpSettings',
-      'hysteriaSettings',
-      'xdriveSettings',
-    ];
     if (
       Object.keys(
         keys(stream, [
@@ -292,22 +292,11 @@ export function basicOutboundSettings(raw: unknown, canonical: string): BasicOut
       ).length
     )
       throw new Error('Unmapped stream settings.');
-    const active: Record<string, string[]> = {
-      raw: ['rawSettings', 'tcpSettings'],
-      ws: ['wsSettings'],
-      httpupgrade: ['httpupgradeSettings'],
-      xhttp: ['xhttpSettings', 'splithttpSettings'],
-      grpc: ['grpcSettings'],
-      kcp: ['kcpSettings'],
-      hysteria: ['hysteriaSettings'],
-      xdrive: ['xdriveSettings'],
-    };
-    const unused = transportKeys.filter(
-      (k) => stream[k] && !active[String(s.network)]?.includes(k),
-    );
+    const active = ownValue(transportSettings, s.network) ?? [];
+    const unused = transportKeys.filter((k) => stream[k] && !active.includes(k));
     if (unused.length)
       throw new Error(`Inactive transport settings retained but not mapped: ${unused.join(', ')}.`);
-    const t = record(active[String(s.network)]?.map((k) => stream[k]).find(Boolean));
+    const t = record(active.map((k) => stream[k]).find(Boolean));
     if (s.network === 'raw') {
       const h = record(t.header),
         r = record(h.request);

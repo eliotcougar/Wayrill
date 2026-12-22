@@ -1,5 +1,13 @@
-import { listEntries, routingListEntries, trimRuleCommas } from '@wayrill/core/routingFields';
+import {
+  routingConditionFields,
+  routingRuleFields,
+  listEntries,
+  routingListEntries,
+  trimRuleCommas,
+} from '@wayrill/core/routingFields';
 export {
+  routingConditionFields,
+  routingRuleFields,
   listEntries,
   routingListEntries,
   effectiveRoutingFields,
@@ -64,57 +72,6 @@ export const detectedProtocols = [
   { value: 'tls', label: 'TLS' },
   { value: 'quic', label: 'QUIC' },
   { value: 'bittorrent', label: 'BitTorrent' },
-];
-export const routingConditionFields = [
-  {
-    key: 'domain',
-    label: 'Destination domains',
-    hint: 'One per line: domain:example.net, full:example.net, keyword:example, regexp:…, geosite:…',
-    list: true,
-  },
-  {
-    key: 'ip',
-    label: 'Destination IPs',
-    hint: 'One per line: IP, CIDR, geoip:private, geoip:…, or !CIDR',
-    list: true,
-  },
-  { key: 'port', label: 'Destination ports', hint: '443,80,1000-2000' },
-  { key: 'network', label: 'Network', hint: 'TCP, UDP, or both' },
-  {
-    key: 'protocol',
-    label: 'Detected protocols',
-    hint: 'One per line: http, tls, quic, bittorrent. Requires traffic inspection.',
-    list: true,
-  },
-  {
-    key: 'sourceIP',
-    label: 'Source IPs',
-    hint: 'One IP, CIDR or GeoIP entry per line',
-    list: true,
-  },
-  { key: 'sourcePort', label: 'Source ports', hint: '53,1000-2000' },
-  { key: 'inboundTag', label: 'Source tags', hint: 'One tag per line', list: true },
-  { key: 'user', label: 'User emails', hint: 'One account email per line', list: true },
-  {
-    key: 'process',
-    label: 'Process names',
-    hint: 'Executable names, absolute paths or folders. Child processes, Windows apps and services use TUN.',
-    list: true,
-  },
-  { key: 'localIP', label: 'Local inbound IPs', hint: 'One IP or CIDR per line', list: true },
-  { key: 'localPort', label: 'Local inbound ports', hint: '10808,10809' },
-  { key: 'vlessRoute', label: 'VLESS route values', hint: 'Numeric values or ranges, 0–65535' },
-  {
-    key: 'localOS',
-    label: 'Local operating systems',
-    hint: 'One value per line. Requires core metadata.',
-    list: true,
-  },
-  {
-    key: 'attrs',
-    label: 'HTTP attributes',
-    hint: 'JSON object, e.g. {":method":"GET"}. Requires HTTP sniffing.',
-  },
 ];
 export function normalizeRuleLists(rule: TableRule): TableRule {
   return {
@@ -396,20 +353,6 @@ export function ruleTableProblems(data: Pick<RuleNodeData, 'settings' | 'kind'>)
     }
   }
   return issues;
-}
-export function routingRuleFields(rule: TableRule): Record<string, unknown> {
-  if (rule.matchAll) return { network: 'tcp,udp' };
-  const fields: Record<string, unknown> = {};
-  for (const field of routingConditionFields) {
-    const value = rule.conditions[field.key]?.trim();
-    if (value && (!field.list || routingListEntries(value, field.key).length))
-      fields[field.key] = field.list
-        ? routingListEntries(value, field.key)
-        : field.key === 'attrs'
-          ? parseJson(value)
-          : value;
-  }
-  return fields;
 }
 // A readable view of this node's rules. Runtime compilation also resolves connected paths.
 export function ruleTablePlan(data: RuleNodeData) {

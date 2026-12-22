@@ -64,7 +64,7 @@ export default function RemoteSettings({
       ),
   );
   const [listenerDraft, setListenerDraft] = useState(apiListeners ?? []);
-  const inbound = schema === 'InboundDetourConfig' && editableInbound(draft);
+  const inbound = schema === 'InboundDetourConfig' && jsonRecord(draft) && editableInbound(draft);
   const protocol = jsonRecord(draft) ? jsonText(get(draft, 'protocol') ?? '').toLowerCase() : '';
   const tabs = inbound
     ? inboundTabs(draft)

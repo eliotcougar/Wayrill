@@ -1,4 +1,4 @@
-import { jsonRecord, jsonText, xrayStringList } from './graph/xrayJson';
+import { jsonText, xrayStringList } from './graph/xrayJson';
 import { inboundUserProtocol, inboundUsers } from './users/model';
 import {
   fieldsForServer,
@@ -338,10 +338,7 @@ export default function RemoteInboundSettings({
   );
 }
 
-export function editableInbound(value: unknown): value is ServerObject {
-  return (
-    jsonRecord(value) &&
-    typeof get(value, 'protocol') === 'string' &&
-    !!inboundSchemas[String(get(value, 'protocol')).toLowerCase()]
-  );
+export function editableInbound(value: ServerObject) {
+  const protocol = get(value, 'protocol');
+  return typeof protocol === 'string' && Object.hasOwn(inboundSchemas, protocol.toLowerCase());
 }

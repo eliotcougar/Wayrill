@@ -118,7 +118,7 @@ it('compiles discovered paths only on the subscriber, preserves overrides, and s
   const found = apply(restored, undefined, undefined, 'tun', {
     [app.id]: { path, candidates: [] },
   });
-  expect(found.capture?.inputs[0].predicates?.flat()).toContainEqual({
+  expect(found.capture?.inputs[0].predicates.flat()).toContainEqual({
     kind: 'process',
     value: path,
     mode: 'path',
@@ -141,13 +141,13 @@ it('compiles discovered paths only on the subscriber, preserves overrides, and s
     [app.id]: { path, candidates: [] },
   });
   expect(
-    newer.capture?.inputs[0].predicates?.flat().find(({ kind }) => kind === 'process')?.value,
+    newer.capture?.inputs[0].predicates.flat().find(({ kind }) => kind === 'process')?.value,
   ).toBe(alternative);
   const reset = apply(restored, { [app.id]: null }, newer.graph, 'current', {
     [app.id]: { path, candidates: [] },
   });
   expect(
-    reset.capture?.inputs[0].predicates?.flat().find(({ kind }) => kind === 'process')?.value,
+    reset.capture?.inputs[0].predicates.flat().find(({ kind }) => kind === 'process')?.value,
   ).toBe(path);
 });
 
@@ -186,7 +186,7 @@ it('compiles package aliases and service ownership on TUN and keeps a PC binding
   });
   const cleared = apply(update, { [app.id]: null }, refreshed.graph, 'current');
   expect(parseGraph(cleared.graph!).poolApplicationBindings).toBeUndefined();
-  expect(cleared.capture?.inputs[0].predicates?.flat().some(({ value }) => value === path)).toBe(
+  expect(cleared.capture?.inputs[0].predicates.flat().some(({ value }) => value === path)).toBe(
     false,
   );
 });
@@ -238,7 +238,7 @@ it('validates app rules through the TUN placeholder and keeps Proxy-only deliver
     graph: 'graph',
     filters: { [filter.id]: 'rules' },
   }).bundle;
-  expect(apply(restored).capture?.inputs[0].predicates?.flat()).toContainEqual(packageMatch);
+  expect(apply(restored).capture?.inputs[0].predicates.flat()).toContainEqual(packageMatch);
   const proxy = apply(restored, undefined, undefined, 'proxy');
   expect(proxy.capture).toBeUndefined();
   expect(JSON.stringify(proxy.config.routing)).not.toContain('pool-qa.example');

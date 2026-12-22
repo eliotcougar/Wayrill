@@ -2,6 +2,7 @@ import { OutboundTestsContext, OutboundTestSummary } from '../useOutboundTests';
 import StashStar from './StashStar';
 import StashOutboundPicker from '@wayrill/ui/StashOutboundPicker';
 import { availableNodes } from '../graph/catalog';
+import { ownValue } from '../graph/xrayJson';
 import { isExecutableOutboundKind } from '../graph/outbounds';
 import OutboundTestButtons from './OutboundTestButtons';
 import SubscriptionGroups from './SubscriptionGroups';
@@ -139,6 +140,12 @@ export default function ConfigurationStash({
   );
   const outboundTests = useContext(OutboundTestsContext);
   const maintenance = useContext(SubscriptionMaintenanceContext);
+  const panelError =
+    (!editor && error) ||
+    store.error ||
+    ['service', 'runtime']
+      .map((key) => ownValue(maintenance?.statuses, key))
+      .find((status) => status?.state === 'error')?.message;
   const [availability, setAvailability] = useState('all');
   const candidate = chosen ? findStashEntry(store.stash, chosen) : undefined;
   const [editingEntry, setEditingEntry] = useState<StashEntryEdit>();
@@ -632,18 +639,11 @@ export default function ConfigurationStash({
       <EditorTabPanels tabs={tabs} className="stash-body">
         {(panel) => (
           <>
-            {panel === tab &&
-              ((error && !editor) ||
-                store.error ||
-                maintenance?.statuses.service?.state === 'error' ||
-                maintenance?.statuses.runtime?.state === 'error') && (
-                <div className="notice notice--error" role="alert">
-                  {error ||
-                    store.error ||
-                    maintenance?.statuses.service?.message ||
-                    maintenance?.statuses.runtime?.message}
-                </div>
-              )}
+            {panel === tab && panelError && (
+              <div className="notice notice--error" role="alert">
+                {panelError}
+              </div>
+            )}
             {panel === tab && notice && (
               <div className="action-row action-row--spread notice notice--success stash-notice">
                 <span role="status">{notice}</span>

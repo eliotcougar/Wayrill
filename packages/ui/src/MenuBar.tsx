@@ -81,7 +81,7 @@ export function MenuPopup({
       const buttons = menu.querySelectorAll<HTMLButtonElement>(
         ':scope > .menu-items > .menu-row > button',
       );
-      buttons[focus === 'first' ? 0 : buttons.length - 1]?.focus();
+      if (buttons.length) buttons[focus === 'first' ? 0 : buttons.length - 1].focus();
     }
     return () => {
       window.removeEventListener('resize', fit);
@@ -94,7 +94,7 @@ export function MenuPopup({
       const buttons = root.current?.querySelectorAll<HTMLButtonElement>(
         `#${CSS.escape(`${id}-child-${index}`)} > .menu-items > .menu-row > button`,
       );
-      buttons?.[position === 'first' ? 0 : buttons.length - 1]?.focus();
+      if (buttons?.length) buttons[position === 'first' ? 0 : buttons.length - 1].focus();
     } else setChild(index);
   };
   return (
