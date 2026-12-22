@@ -1,6 +1,6 @@
 import { portableTrafficRule } from '../portableJson';
 import type { ApplicationSelector } from './applications';
-import { jsonArray, jsonRecord } from './xrayJson';
+import { jsonArray, jsonRecord, ownValue } from './xrayJson';
 import type { GraphState, RuleNode } from './types';
 import {
   captureRuleFields,
@@ -100,7 +100,7 @@ export function exportCompatibleRules(
   const rows: Record<string, unknown>[] = [],
     omitted: string[] = [];
   const destination = (output: string) => {
-    const tag = destinations[output]?.trim();
+    const tag = ownValue(destinations, output)?.trim();
     if (!tag || tag.length > 256 || [...tag].some((c) => c.charCodeAt(0) < 32))
       throw new Error('Give every output a valid v2rayN outbound name (up to 256 characters).');
     return tag;

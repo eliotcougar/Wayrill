@@ -1,4 +1,4 @@
-import { recordOrEmpty, jsonText } from '../graph/xrayJson';
+import { recordOrEmpty, jsonText, ownValue } from '../graph/xrayJson';
 import { outboundNodeIndex } from '../graph/nativePool';
 import {
   routingListEntries,
@@ -34,7 +34,7 @@ export function ruleConditionSummary(
   if (rule.matchAll) return 'Match all traffic';
   const targets: string[] = [];
   const parts = routingConditionFields.flatMap((field) => {
-    const raw = rule.conditions[field.key]?.trim();
+    const raw = ownValue(rule.conditions, field.key)?.trim();
     const value =
       raw && ['domain', 'ip'].includes(field.key)
         ? routingListEntries(raw, field.key).join('\n')
