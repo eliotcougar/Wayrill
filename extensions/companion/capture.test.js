@@ -118,11 +118,26 @@ test('capture is bounded, survives worker suspension, and excludes incognito and
   assert.ok(restored.pages.size <= 48);
 });
 
-test('a long-lived tab frees old slots and ignores late completions for expired domains', () => {
+test('a clock correction cannot make the worker discard a fresh navigation', (context) => {
+  context.mock.timers.enable({ apis: ['Date'], now });
+  const capture = new Capture();
+  // Chromium event time may still be on a different clock after synchronization.
+  capture.before(request(1, 'nav', 'https://page.test/', 'main_frame', now - 120_000));
+  assert.equal(capture.snapshot(1, now - 10_000).domains[0]?.host, 'page.test');
+  // The popup may still hold the previous clock's cutoff when a reload arrives.
+  context.mock.timers.setTime(now - 60_000);
+  capture.before(request(1, 'reload', 'https://page.test/', 'main_frame', now - 60_000));
+  assert.equal(capture.snapshot(1, now - 10_000).domains[0]?.host, 'page.test');
+  assert.equal(capture.snapshot(1, now - 70_000).domains[0]?.host, 'page.test');
+});
+
+test('a long-lived tab frees old slots and ignores late completions for expired domains', (context) => {
+  context.mock.timers.enable({ apis: ['Date'], now });
   const capture = new Capture();
   for (let i = 0; i < MAX_HOSTS; i++)
     capture.before(request(1, String(i), `https://host${i}.test/`, 'script', now));
   const later = now + 60 * 60 * 1000 + 1;
+  context.mock.timers.setTime(later);
   capture.before(request(1, 'recent', 'https://host0.test/', 'script', later));
   capture.finish(request(1, '0', 'https://host0.test/', 'script', later), true);
   assert.deepEqual(
@@ -131,6 +146,7 @@ test('a long-lived tab frees old slots and ignores late completions for expired 
       .domains.map(({ host, count, errors }) => ({ host, count, errors })),
     [{ host: 'host0.test', count: 1, errors: 0 }],
   );
+  context.mock.timers.setTime(later + 10);
   capture.before(request(1, 'latest', 'https://host1.test/', 'script', later + 10));
   assert.deepEqual(
     capture.snapshot(1, later + 5, later + 11).domains.map(({ host }) => host),

@@ -245,6 +245,15 @@ test('current-tab popup retains last known Block, preserves focus, and recovers 
     await poll();
     assert.deepEqual(lastHosts, ['page.test']);
     assert.equal(snapshotCutoff, 3);
+    // Older services can report a start time in the future after Windows syncs.
+    instanceId = 'instance-d';
+    serviceStartedAtMs = Date.now() + 60_000;
+    await poll();
+    assert.match(text('domains'), /page\.test/);
+    assert.equal(document.getElementById('empty').hidden, true);
+    await poll();
+    assert.equal(snapshotCutoff, 0);
+    assert.ok(lastHosts.includes('page.test'));
     host = 'next.test';
     await poll();
     assert.match(text('domains'), /next\.test/);

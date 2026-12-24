@@ -1,4 +1,4 @@
-import { hostname } from './capture.js';
+import { hostname, serviceCutoff } from './capture.js';
 import { extensionApi } from './api.js';
 import { BridgeError, NativeClient, reloadUpdatedBundle } from './native.js';
 
@@ -40,7 +40,8 @@ function showConnection(state, label) {
 }
 
 function recentDomains() {
-  return (page?.domains ?? []).filter((domain) => domain.lastSeen >= serviceStartedAtMs);
+  const cutoff = serviceCutoff(serviceStartedAtMs);
+  return (page?.domains ?? []).filter((domain) => domain.lastSeen >= cutoff);
 }
 
 /** A worker that failed to start can leave its message channel pending. Keep
@@ -298,14 +299,15 @@ async function refresh() {
       const next = await client.routes(recentDomains().map((row) => row.host));
       if (isClosed()) return;
       if ((await tryReloadBundle(next.extensionVersion)) || isClosed()) return;
-      serviceStartedAtMs = next.serviceStartedAtMs ?? 0;
+      serviceStartedAtMs = serviceCutoff(next.serviceStartedAtMs ?? 0);
       const sameService = routes?.instanceId === next.instanceId;
       for (const host of next.hosts)
         for (const match of host.matches) match.instanceId = next.instanceId;
       // Keep known routes through log rollover within a service instance.
       // Older services omit the start time, so their history still ages out with capture.
       for (const host of next.hosts) {
-        if (host.matches.length || (!sameService && serviceStartedAtMs > 0)) continue;
+        if (host.matches.length || (!sameService && next.serviceStartedAtMs !== undefined))
+          continue;
         const known = routes?.hosts.find((item) => item.host === host.host);
         if (known) Object.assign(host, known);
       }

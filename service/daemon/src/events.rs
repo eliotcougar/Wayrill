@@ -56,7 +56,6 @@ impl State {
 
 pub struct Events {
     pub instance_id: String,
-    pub started_at_ms: u64,
     pub routing: crate::routing_log::Log,
     pub receipts: crate::operation_receipts::Receipts,
     pub runtime_exit: tokio::sync::Notify,
@@ -72,7 +71,6 @@ impl Events {
             .unwrap_or_default();
         Arc::new(Self {
             instance_id: format!("{}-{}", std::process::id(), started_at.as_nanos()),
-            started_at_ms: wayrill_diagnostics::millis(started_at),
             routing: crate::routing_log::Log::default(),
             receipts: crate::operation_receipts::Receipts::default(),
             runtime_exit: tokio::sync::Notify::new(),

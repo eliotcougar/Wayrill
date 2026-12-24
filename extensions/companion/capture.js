@@ -42,6 +42,13 @@ export function isSavedPage(value) {
   );
 }
 
+/** An older service or a popup open across a clock correction can send a
+ * future start time. Never use it to discard captured requests.
+ * @param {number} startedAt @param {number} [now] */
+export function serviceCutoff(startedAt, now = Date.now()) {
+  return startedAt > 0 && startedAt <= now ? startedAt : 0;
+}
+
 /** @param {Page} page @param {number} cutoff */
 function expireDomains(page, cutoff) {
   if (!page.domains.some((domain) => domain.lastSeen < cutoff)) return;
@@ -106,7 +113,7 @@ export class Capture {
         ? page.documentId !== navigation.documentId
         : page.host && page.host !== host)
     )
-      page = this.start(navigation.tabId, navigation.timeStamp);
+      page = this.start(navigation.tabId, Date.now());
     page.documentId = navigation.documentId;
     page.host = host;
     return true;
@@ -116,17 +123,16 @@ export class Capture {
     if (request.tabId < 0 || request.incognito) return null;
     const host = hostname(request.url);
     if (!host) return null;
+    // Chromium's webRequest clock can differ from the extension's wall clock.
+    // Record receipt on the clock we use for expiry and service comparisons.
+    const now = Date.now();
     let page = this.pages.get(request.tabId);
     if (!page || (request.type === 'main_frame' && page.navigationId !== request.requestId)) {
-      page = this.start(
-        request.tabId,
-        request.timeStamp,
-        request.type === 'main_frame' ? request.requestId : '',
-      );
+      page = this.start(request.tabId, now, request.type === 'main_frame' ? request.requestId : '');
     }
     if (request.type === 'main_frame') page.host = host;
-    page.updatedAt = request.timeStamp;
-    expireDomains(page, request.timeStamp - DOMAIN_IDLE_MS);
+    page.updatedAt = now;
+    expireDomains(page, now - DOMAIN_IDLE_MS);
     let domain = page.domains.find((row) => row.host === host);
     if (!domain) {
       if (page.domains.length >= MAX_HOSTS) {
@@ -139,13 +145,13 @@ export class Capture {
         errors: 0,
         cached: 0,
         types: [],
-        firstSeen: request.timeStamp,
-        lastSeen: request.timeStamp,
+        firstSeen: now,
+        lastSeen: now,
       };
       page.domains.push(domain);
     }
     domain.count++;
-    domain.lastSeen = request.timeStamp;
+    domain.lastSeen = now;
     if (!domain.types.includes(request.type)) domain.types.push(request.type);
     page.pending = page.pending.filter((row) => row.id !== request.requestId);
     page.pending.push({ id: request.requestId, host });
@@ -169,7 +175,7 @@ export class Capture {
   snapshot(tabId, serviceStartedAtMs = 0, now = Date.now()) {
     const page = this.pages.get(tabId);
     if (!page) return null;
-    expireDomains(page, Math.max(now - DOMAIN_IDLE_MS, serviceStartedAtMs));
+    expireDomains(page, Math.max(now - DOMAIN_IDLE_MS, serviceCutoff(serviceStartedAtMs, now)));
     const { pending: _pending, ...snapshot } = page;
     void _pending;
     return snapshot;

@@ -138,8 +138,9 @@ with display names, observed Block actions and rule trails. Matches retain their
 own generation/revision and timestamp across activation and Stop, without an age
 expiry; a newly observed epoch replaces the older route set for that host. Log
 history/cache capacity and service restart still bound retention. The reply's
-`serviceStartedAtMs` is a stable Unix timestamp for the lifetime of `instanceId`.
+`serviceStartedAtMs` translates monotonic service uptime to the current Unix clock.
 Companion uses it to hide tab activity older than the service's route history.
+It can shift when Windows synchronizes its clock. Use `instanceId` to detect restarts.
 Results are destination correlations across apps, not per-tab attribution
 or route predictions. The separate `wayrill-companion` native messaging host exposes
 this read operation to the unpacked [browser Companion](../guide/browser-companion.md).
