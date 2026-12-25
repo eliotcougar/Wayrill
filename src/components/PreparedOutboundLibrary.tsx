@@ -1,3 +1,4 @@
+import { useLanguage } from '../language';
 import StashStar from './StashStar';
 import OutboundTestButtons from './OutboundTestButtons';
 import { OutboundTestSummary } from '../useOutboundTests';
@@ -47,6 +48,7 @@ export default function PreparedOutboundLibrary({
   onLock: (entry: StashEntry) => void;
   onStar: (entry: StashEntry) => void;
 }) {
+  const { t } = useLanguage();
   const entries = useMemo(() => stashRows(stash, kind).map((row) => row.entry), [stash, kind]);
   const [error, setError] = useState('');
   const [editing, setEditing] = useState<{
@@ -114,10 +116,10 @@ export default function PreparedOutboundLibrary({
       <div className="action-row stash-toolbar">
         <button className="primary-button" disabled={!ready} onClick={() => begin()}>
           <Plus size={14} />
-          {kind === 'policy-group' ? 'New policy group' : 'New proxy chain'}
+          {kind === 'policy-group' ? t('New policy group') : t('New proxy chain')}
         </button>
         <label className="editor-field prepared-search">
-          <span>Search</span>
+          <span>{t('Search')}</span>
           <input
             autoComplete="off"
             value={query}
@@ -143,7 +145,7 @@ export default function PreparedOutboundLibrary({
               </strong>
               <small>
                 {stash.groups.find((g) => g.id === entryLink(stash, entry).groupId)?.name} ·{' '}
-                {kind === 'policy-group' ? 'Policy group' : 'Proxy chain'}
+                {kind === 'policy-group' ? t('Policy group') : t('Proxy chain')}
                 {entry.problem ? ' · Incomplete' : ''}
               </small>
               <OutboundTestSummary entry={entry} stash={stash} />
@@ -229,7 +231,7 @@ export default function PreparedOutboundLibrary({
                     onClick={() => safe(() => onUse(entry))}
                   >
                     <Plus size={13} />
-                    Add node
+                    {t('Add node')}
                   </button>
                 )
               )}
@@ -242,13 +244,13 @@ export default function PreparedOutboundLibrary({
           {entries.length
             ? 'No matching outbounds.'
             : kind === 'policy-group'
-              ? 'Create a group from subscription filters or saved outbounds.'
-              : 'Create a chain from saved outbounds, policy groups, or other chains.'}
+              ? t('Create a group from subscription filters or saved outbounds.')
+              : t('Create a chain from saved outbounds, policy groups, or other chains.')}
         </p>
       )}
       <ResultPager
         {...pager}
-        label={kind === 'policy-group' ? 'Policy groups' : 'Proxy chains'}
+        label={kind === 'policy-group' ? t('Policy groups') : t('Proxy chains')}
         disabled={term !== libraryTerm(query)}
       />
       {editing &&
@@ -259,7 +261,7 @@ export default function PreparedOutboundLibrary({
             stash={stash}
             onApply={save}
             onClose={() => setEditing(undefined)}
-            applyLabel="Save to stash"
+            applyLabel={t('Save to stash')}
           />
         ) : (
           <ProxyChainEditor
@@ -268,7 +270,7 @@ export default function PreparedOutboundLibrary({
             stash={stash}
             onApply={save}
             onClose={() => setEditing(undefined)}
-            applyLabel="Save to stash"
+            applyLabel={t('Save to stash')}
           />
         ))}
     </section>

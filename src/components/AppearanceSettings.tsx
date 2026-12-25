@@ -1,3 +1,4 @@
+import { useLanguage, languages, setLanguage, isLanguage } from '../language';
 import { Monitor, Moon, Sun } from 'lucide-react';
 import Dialog from './Dialog';
 import type useTheme from '../useTheme';
@@ -20,10 +21,32 @@ export default function AppearanceSettings({
   trafficGlow: ReturnType<typeof useGraphActivityPreference>;
   onClose: () => void;
 }) {
+  const { language, t, temporary } = useLanguage();
   return (
-    <Dialog title="Appearance" onClose={onClose}>
+    <Dialog title={t('Appearance')} onClose={onClose}>
+      <label className="editor-field">
+        <span>{t('Language')}</span>
+        <select
+          value={language}
+          onChange={(event) => {
+            const value = event.currentTarget.value;
+            if (isLanguage(value)) setLanguage(value);
+          }}
+        >
+          {Object.entries(languages).map(([code, name]) => (
+            <option key={code} value={code} lang={code}>
+              {name}
+            </option>
+          ))}
+        </select>
+      </label>
+      {temporary && (
+        <p className="notice notice--error" role="status">
+          {t('This language will only be used for this session.')}
+        </p>
+      )}
       <fieldset className="choice-group">
-        <legend>Theme</legend>
+        <legend>{t('Theme')}</legend>
         {choices.map(({ value, label, icon: Icon }) => (
           <label className="check-control choice-card" key={value}>
             <input
@@ -35,7 +58,7 @@ export default function AppearanceSettings({
             />
             <Icon size={21} aria-hidden="true" />
             <span className="item-content">
-              <strong>{label}</strong>
+              <strong>{t(label)}</strong>
             </span>
           </label>
         ))}
@@ -46,7 +69,7 @@ export default function AppearanceSettings({
           checked={trafficGlow.enabled}
           onChange={(event) => trafficGlow.setEnabled(event.currentTarget.checked)}
         />
-        Traffic glow on graph
+        {t('Traffic glow on graph')}
       </label>
       {trafficGlow.error && (
         <p className="notice notice--error" role="status">

@@ -1,3 +1,4 @@
+import { useLanguage } from '../language';
 import useEditorSave from './useEditorSave';
 import AdvancedSettings from './AdvancedSettings';
 import { basicGlobalSettings } from '../graph/settingsLayout';
@@ -86,6 +87,7 @@ export default function GeneralSettings({
     if (!testSettingsChanged) onClose();
   });
   const requested = useRequestedDiagnostic();
+  const { t } = useLanguage();
   const dialog = useRef<HTMLDialogElement>(null);
   const content = useRef<HTMLDivElement>(null);
   const saved = graph.defaults ?? factoryDefaults();
@@ -111,7 +113,11 @@ export default function GeneralSettings({
     ? 'resource files sources geoip geosite auto-update'.includes(query)
     : section === 'resources';
   const visiblePreferences = preferenceSections.filter((item) =>
-    query ? `${item.title.toLowerCase()} ${item.keywords}`.includes(query) : item.id === section,
+    query
+      ? `${item.title.toLowerCase()} ${t(item.title).toLowerCase()} ${item.keywords}`.includes(
+          query,
+        )
+      : item.id === section,
   );
   const showGraphControls = !!visible.length || showResources;
   const { invalid: invalidPolicy, report: policyValidity } = useFieldValidity();
@@ -338,7 +344,7 @@ export default function GeneralSettings({
     >
       <div className="rule-editor-titlebar">
         <h2 id="defaults-title">
-          <Settings2 size={18} /> General settings
+          <Settings2 size={18} /> {t('General settings')}
         </h2>
         <button className="icon-button" aria-label="Close general settings" onClick={onClose}>
           <X size={18} />
@@ -349,7 +355,7 @@ export default function GeneralSettings({
           <Search size={15} aria-hidden="true" />
           <input
             autoComplete="off"
-            aria-label="Search general settings"
+            aria-label={t('Search general settings')}
             placeholder="Search settings, transport or scope…"
             value={search}
             onChange={(e) => {
@@ -371,7 +377,7 @@ export default function GeneralSettings({
                 if (content.current) content.current.scrollTop = 0;
               }}
             >
-              <span>{s.title}</span>
+              <span>{t(s.title)}</span>
               {s.id === 'outbound-tests' && testSettingsChanged && <small>Unsaved</small>}
             </button>
           ))}
@@ -413,7 +419,7 @@ export default function GeneralSettings({
           {preferenceSections.map((item) => (
             <section key={item.id} hidden={!visiblePreferences.includes(item)}>
               <div className="defaults-category-heading">
-                <h3>{item.title}</h3>
+                <h3>{t(item.title)}</h3>
                 {item.id !== 'outbound-tests' && <p>Changes apply immediately.</p>}
               </div>
               {item.id === 'outbound-tests' ? (
@@ -501,14 +507,14 @@ export default function GeneralSettings({
       {showDefaultsActions ? (
         <div className="rule-editor-footer">
           <button className="secondary-button" onClick={onClose}>
-            Cancel
+            {t('Cancel')}
           </button>
           <button
             className="primary-button"
             disabled={!!errors.length || Object.values(invalidPolicy).some(Boolean) || !changed}
             onClick={() => save(() => onApply(draft))}
           >
-            Save defaults
+            {t('Save defaults')}
           </button>
         </div>
       ) : (

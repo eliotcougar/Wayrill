@@ -1,3 +1,4 @@
+import { useLanguage } from '../language';
 import {
   policyPreviewView,
   type PolicyPreviewQuery,
@@ -51,6 +52,7 @@ export default function PolicySourcesEditor({
   pristineEmpty?: boolean;
   onChange: (sources: PolicySources) => void;
 }) {
+  const { t } = useLanguage();
   const [page, setPage] = useState(0),
     [previewSearch, setPreviewSearch] = useState(''),
     [manualSearch, setManualSearch] = useState(''),
@@ -137,12 +139,12 @@ export default function PolicySourcesEditor({
       <div className="policy-set-sources">
         {controls}
         {subscriptions && (
-          <section aria-label="Subscription sources">
-            <h3>Subscription sources</h3>
+          <section aria-label={t('Subscription sources')}>
+            <h3>{t('Subscription sources')}</h3>
             <label className="editor-field">
-              <span>Add subscription group</span>
+              <span>{t('Add subscription group')}</span>
               <select
-                aria-label="Add subscription group"
+                aria-label={t('Add subscription group')}
                 value=""
                 onChange={(e) => {
                   const group = stash.groups.find((g) => g.id === e.target.value);
@@ -154,7 +156,7 @@ export default function PolicySourcesEditor({
                   setPage(0);
                 }}
               >
-                <option value="">Choose a stash group…</option>
+                <option value="">{t('Choose a stash group…')}</option>
                 {stash.groups
                   .filter((g) => !sources.subscriptions.some((s) => s.groupId === g.id))
                   .map((g) => (
@@ -238,15 +240,17 @@ export default function PolicySourcesEditor({
                   </label>
                 )}
                 <label className="editor-field">
-                  <span>Text matching · {source.name}</span>
+                  <span>
+                    {t('Text matching')} · {source.name}
+                  </span>
                   <select
                     aria-label={`Text matching · ${source.name}`}
                     disabled={source.missing}
                     value={source.filter.mode}
                     onChange={(e) => updateFilter(source.groupId, 'mode', e.target.value)}
                   >
-                    <option value="contains">Contains text</option>
-                    <option value="glob">Wildcard pattern (* and ?)</option>
+                    <option value="contains">{t('Contains text')}</option>
+                    <option value="glob">{t('Wildcard pattern (* and ?)')}</option>
                   </select>
                 </label>
                 {(['name', 'exclude', 'address'] as const).map((key) => (
@@ -254,37 +258,39 @@ export default function PolicySourcesEditor({
                     <span>
                       {
                         {
-                          name: 'Include names',
-                          exclude: 'Exclude names',
-                          address: 'Server addresses',
+                          name: t('Include names'),
+                          exclude: t('Exclude names'),
+                          address: t('Server addresses'),
                         }[key]
                       }{' '}
                       · {source.name}
                     </span>
                     <textarea
-                      aria-label={`${{ name: 'Include names', exclude: 'Exclude names', address: 'Server addresses' }[key]} · ${source.name}`}
+                      aria-label={`${{ name: t('Include names'), exclude: t('Exclude names'), address: t('Server addresses') }[key]} · ${source.name}`}
                       disabled={source.missing}
                       rows={2}
                       maxLength={4096}
                       value={source.filter[key]}
                       placeholder={
                         key === 'exclude'
-                          ? 'Optional exclusions, one per line'
-                          : 'All when empty; one match per line'
+                          ? t('Optional exclusions, one per line')
+                          : t('All when empty; one match per line')
                       }
                       onChange={(e) => updateFilter(source.groupId, key, e.target.value)}
                     />
                   </label>
                 ))}
                 <label className="editor-field">
-                  <span>Protocol · {source.name}</span>
+                  <span>
+                    {t('Protocol')} · {source.name}
+                  </span>
                   <select
                     aria-label={`Protocol · ${source.name}`}
                     disabled={source.missing}
                     value={source.filter.protocol}
                     onChange={(e) => updateFilter(source.groupId, 'protocol', e.target.value)}
                   >
-                    <option value="">Any protocol</option>
+                    <option value="">{t('Any protocol')}</option>
                     {[
                       ...new Set(
                         [
@@ -313,8 +319,8 @@ export default function PolicySourcesEditor({
           </section>
         )}
         {manual && (
-          <section aria-label="Manual outbound set">
-            <h3>Selected members</h3>
+          <section aria-label={t('Manual outbound set')}>
+            <h3>{t('Selected members')}</h3>
             <PolicyOutboundPicker
               label="Add outbound"
               excludeId={node.id}
@@ -409,7 +415,7 @@ export default function PolicySourcesEditor({
           </p>
         )}
         <h3>
-          Resulting outbound set{' '}
+          {t('Resulting outbound set')}{' '}
           <span className="policy-count">
             {preview.problem ? 'Unavailable' : preview.total.toLocaleString()}
           </span>
@@ -462,10 +468,10 @@ export default function PolicySourcesEditor({
           )}
 
         <label className="editor-field">
-          <span>Search resulting outbounds</span>
+          <span>{t('Search resulting outbounds')}</span>
           <input
             autoComplete="off"
-            aria-label="Search resulting outbounds"
+            aria-label={t('Search resulting outbounds')}
             value={query.search}
             placeholder="Name, server, protocol or source"
             onChange={(e) => {
@@ -493,7 +499,7 @@ export default function PolicySourcesEditor({
         {!pending && !preview.total && !preview.problem && (
           <p className="empty-state empty-state--inline">
             {pristineEmpty
-              ? 'Choose an outbound from Stash or a subscription group.'
+              ? t('Choose an outbound from Stash or a subscription group.')
               : 'No matching outbound. Check the sources, filters and fallback selection.'}
           </p>
         )}
@@ -508,8 +514,8 @@ export default function PolicySourcesEditor({
           <table className="data-table data-table--compact data-table--sticky">
             <thead>
               <tr>
-                <th>Outbound</th>
-                <th>Source</th>
+                <th>{t('Outbound')}</th>
+                <th>{t('Source')}</th>
               </tr>
             </thead>
             <tbody>

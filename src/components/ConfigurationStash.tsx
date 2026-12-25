@@ -1,3 +1,4 @@
+import { useLanguage } from '../language';
 import { OutboundTestsContext, OutboundTestSummary } from '../useOutboundTests';
 import StashStar from './StashStar';
 import StashOutboundPicker from '@wayrill/ui/StashOutboundPicker';
@@ -94,6 +95,7 @@ export default function ConfigurationStash({
   entryActions,
   onClose,
 }: Props) {
+  const { t } = useLanguage();
   const dialog = useRef<HTMLDialogElement>(null),
     file = useRef<HTMLInputElement>(null),
     importTrigger = useRef<HTMLButtonElement>(null),
@@ -124,10 +126,10 @@ export default function ConfigurationStash({
   );
   const tabs = useEditorTabs(
     [
-      { key: 'outbounds', label: 'Outbounds' },
-      { key: 'policyGroups', label: 'Policy groups' },
-      { key: 'proxyChains', label: 'Proxy chains' },
-      { key: 'subscriptions', label: 'Subscriptions' },
+      { key: 'outbounds', label: t('Outbounds') },
+      { key: 'policyGroups', label: t('Policy groups') },
+      { key: 'proxyChains', label: t('Proxy chains') },
+      { key: 'subscriptions', label: t('Subscriptions') },
     ] as const,
     tab,
     (value) => {
@@ -517,12 +519,12 @@ export default function ConfigurationStash({
                 ? 'Replace outbound'
                 : onCommit
                   ? 'Edit Stash layer'
-                  : 'Configuration stash')}
+                  : t('Configuration stash'))}
           </h2>
         </div>
         <button
           className="icon-button"
-          aria-label="Close configuration stash"
+          aria-label={t('Close configuration stash')}
           disabled={busy}
           onClick={onClose}
         >
@@ -538,7 +540,7 @@ export default function ConfigurationStash({
             disabled={busy || !store.ready || !!editor}
             onClick={() => setAddOutbound(true)}
           >
-            <Plus size={14} /> Add outbound
+            <Plus size={14} /> {t('Add outbound')}
           </button>
         )}
         <button
@@ -554,7 +556,7 @@ export default function ConfigurationStash({
             setRemoveId('');
           }}
         >
-          <Upload size={14} /> {layerMode ? 'Import outbounds' : 'Import / add subscription'}
+          <Upload size={14} /> {layerMode ? 'Import outbounds' : t('Import / add subscription')}
         </button>
         <button
           className="secondary-button"
@@ -564,7 +566,7 @@ export default function ConfigurationStash({
             file.current?.click();
           }}
         >
-          Import file
+          {t('Import file')}
         </button>
         <button
           className="secondary-button"
@@ -573,7 +575,7 @@ export default function ConfigurationStash({
           }
           onClick={() => void exportStash()}
         >
-          <Download size={14} /> Export stash
+          <Download size={14} /> {t('Export stash')}
         </button>
         {tab !== 'subscriptions' && (
           <OutboundTestButtons
@@ -687,7 +689,7 @@ export default function ConfigurationStash({
                     ))}
                 <div className="form-row stash-group-controls">
                   <label className="editor-field">
-                    <span>Group</span>
+                    <span>{t('Group')}</span>
                     <select
                       className="text-control"
                       aria-label="Stash group"
@@ -699,7 +701,7 @@ export default function ConfigurationStash({
                         setRemoveId('');
                       }}
                     >
-                      <option value="all">All groups</option>
+                      <option value="all">{t('All groups')}</option>
                       {groups.map((group) => (
                         <option key={group.id} value={group.id}>
                           {group.name} ({group.entries.length.toLocaleString()})
@@ -720,7 +722,7 @@ export default function ConfigurationStash({
                     aria-controls={editor?.group ? importFormId : undefined}
                     onClick={(event) => openEditor(selectedGroup!, event.currentTarget)}
                   >
-                    Subscription settings…
+                    {t('Subscription settings…')}
                   </button>
                   <button
                     className="secondary-button"
@@ -729,7 +731,7 @@ export default function ConfigurationStash({
                     }
                     onClick={() => void perform((signal) => download(selectedGroup!, signal))}
                   >
-                    <RefreshCw size={14} /> Refresh group
+                    <RefreshCw size={14} /> {t('Refresh group')}
                   </button>
                   <button
                     className="secondary-button"
@@ -747,7 +749,7 @@ export default function ConfigurationStash({
                       )
                     }
                   >
-                    Retest group
+                    {t('Retest group')}
                   </button>
                   <button
                     className="secondary-button"
@@ -763,7 +765,7 @@ export default function ConfigurationStash({
                       file.current?.click();
                     }}
                   >
-                    Update group from file…
+                    {t('Update group from file…')}
                   </button>
                   <button
                     className="icon-button"
@@ -778,21 +780,21 @@ export default function ConfigurationStash({
                 </div>
                 <div className="form-row stash-search">
                   <label className="editor-field">
-                    <span>Search</span>
+                    <span>{t('Search')}</span>
                     <input
                       className="text-control"
                       autoComplete="off"
-                      aria-label="Search configurations"
+                      aria-label={t('Search configurations')}
                       value={query}
                       onChange={(event) => {
                         setQuery(event.target.value);
                         setPage(0);
                       }}
-                      placeholder="Name, server, protocol or group"
+                      placeholder={t('Name, server, protocol or group')}
                     />
                   </label>
                   <label className="editor-field">
-                    <span>Show</span>
+                    <span>{t('Show')}</span>
                     <select
                       className="text-control"
                       aria-label="Configuration type"
@@ -802,8 +804,8 @@ export default function ConfigurationStash({
                         setPage(0);
                       }}
                     >
-                      <option value="all">All entries</option>
-                      <option value="available">Supported configurations</option>
+                      <option value="all">{t('All entries')}</option>
+                      <option value="available">{t('Supported configurations')}</option>
                     </select>
                   </label>
                   {selectedGroup && selectedGroup.id !== DEFAULT_GROUP_ID && (
@@ -827,10 +829,10 @@ export default function ConfigurationStash({
                   aria-busy={pending}
                 >
                   <div className="stash-row stash-header" role="row">
-                    <span role="columnheader">Name / group</span>
-                    <span role="columnheader">Protocol / server</span>
+                    <span role="columnheader">{t('Name / group')}</span>
+                    <span role="columnheader">{t('Protocol / server')}</span>
                     <span role="columnheader">
-                      {replaceLabel ? 'Select configuration' : 'Actions'}
+                      {replaceLabel ? 'Select configuration' : t('Actions')}
                     </span>
                   </div>
                   {rows.map(({ entry, group }) => (
@@ -968,7 +970,7 @@ export default function ConfigurationStash({
                               aria-label={`Add ${entry.name} from ${group.name} to graph`}
                               onClick={() => chooseEntry(entry, false)}
                             >
-                              <Plus size={13} /> Add node
+                              <Plus size={13} /> {t('Add node')}
                             </button>
                           )
                         )}
@@ -979,8 +981,8 @@ export default function ConfigurationStash({
                 {!filtered.length && (
                   <p className="empty-state empty-state--centered">
                     {total
-                      ? 'No matching configurations.'
-                      : 'Import configurations or add a subscription group to get started.'}
+                      ? t('No matching configurations.')
+                      : t('Import configurations or add a subscription group to get started.')}
                   </p>
                 )}
               </>
@@ -1177,7 +1179,7 @@ export default function ConfigurationStash({
           </button>
         )}
         <button className="secondary-button" disabled={busy} onClick={onClose}>
-          {onCommit ? 'Cancel' : 'Close'}
+          {onCommit ? t('Cancel') : t('Close')}
         </button>
         {onCommit && (
           <button

@@ -1,3 +1,4 @@
+import { useLanguage } from '../language';
 import AdvancedSettings from './AdvancedSettings';
 import PolicyGroupBasics from '@wayrill/ui/PolicyGroupBasics';
 import { testUrlSuggestions } from '../testUrlSuggestions';
@@ -49,7 +50,7 @@ export default function PolicyEditor({
   stash,
   onApply,
   onClose,
-  applyLabel = 'Apply changes',
+  applyLabel,
 }: {
   node: RuleNode;
   graph: GraphState;
@@ -64,6 +65,7 @@ export default function PolicyEditor({
   const [name, setName] = useState(node.data.label),
     [saveError, setSaveError] = useState(''),
     [saving, setSaving] = useState(false);
+  const { t } = useLanguage();
   const dialog = useRef<HTMLDialogElement>(null),
     isGroup = node.data.kind === 'policy-group';
   const title = isGroup ? 'Edit Group' : 'Observatory';
@@ -301,9 +303,9 @@ export default function PolicyEditor({
     ).map((key) => ({
       key,
       label: {
-        candidates: 'Members',
-        observation: isGroup ? 'Health checks' : 'Observatory',
-        preview: 'Core preview',
+        candidates: t('Members'),
+        observation: isGroup ? t('Health checks') : t('Observatory'),
+        preview: t('Core preview'),
       }[key],
     })),
     tab,
@@ -325,15 +327,16 @@ export default function PolicyEditor({
     >
       <div className="rule-editor-titlebar">
         <h2 id="policy-editor-title">
-          {title}
+          {t(title)}
           {node.data.label && node.data.label !== title && ` · ${node.data.label}`}
         </h2>
-        <button className="icon-button" aria-label="Close policy editor" onClick={onClose}>
+        <button className="icon-button" aria-label={t('Close policy editor')} onClick={onClose}>
           <X size={18} />
         </button>
       </div>
       {isGroup && (
         <PolicyGroupBasics
+          translate={t}
           name={name}
           strategy={String(settings.strategy)}
           disabled={saving}
@@ -352,12 +355,12 @@ export default function PolicyEditor({
         >
           <strong>{pool}</strong>
           <span>
-            Fallback:{' '}
+            {t('Fallback')}:{' '}
             {settings.fallbackEnabled
               ? resolvedSources.fallback
                 ? referenceSummary(graph, resolvedSources.fallback).name
-                : 'Not selected'
-              : 'None'}
+                : t('Not selected')
+              : t('None')}
           </span>
         </section>
       )}
@@ -405,7 +408,7 @@ export default function PolicyEditor({
                           }}
                         />
                         <p className="field-help">
-                          Used when no member is available. Block stops the connection.
+                          {t('Used when no member is available. Block stops the connection.')}
                         </p>
                       </section>
                       {field('selection')}
@@ -564,7 +567,7 @@ export default function PolicyEditor({
           </span>
         )}
         <button className="secondary-button" onClick={onClose}>
-          Cancel
+          {t('Cancel')}
         </button>
         <button
           className="primary-button"
@@ -600,7 +603,7 @@ export default function PolicyEditor({
             })()
           }
         >
-          {saving ? 'Saving…' : applyLabel}
+          {saving ? t('Saving…') : (applyLabel ?? t('Apply changes'))}
         </button>
       </div>
     </dialog>

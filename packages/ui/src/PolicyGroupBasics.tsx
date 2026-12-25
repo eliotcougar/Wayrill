@@ -25,12 +25,14 @@ export default function PolicyGroupBasics({
   name,
   strategy,
   disabled = false,
+  translate = (message) => message,
   onNameChange,
   onStrategyChange,
 }: {
   name: string;
   strategy: string;
   disabled?: boolean;
+  translate?: (message: string) => string;
   onNameChange: (name: string) => void;
   onStrategyChange: (strategy: string) => void;
 }) {
@@ -42,7 +44,7 @@ export default function PolicyGroupBasics({
           data-setting-path="tag"
           data-diagnostic-field="tag"
         >
-          <span>Name</span>
+          <span>{translate('Name')}</span>
           <input
             required
             autoComplete="off"
@@ -57,16 +59,16 @@ export default function PolicyGroupBasics({
           data-setting-path="strategy"
           data-diagnostic-field="strategy"
         >
-          <span>Selection mode</span>
+          <span>{translate('Selection mode')}</span>
           <select
             value={strategy}
             disabled={disabled}
-            aria-label="Selection mode"
+            aria-label={translate('Selection mode')}
             onChange={(event) => onStrategyChange(event.currentTarget.value)}
           >
             {policyGroupModes.map(({ value, label }) => (
               <option key={value} value={value}>
-                {label}
+                {translate(label)}
               </option>
             ))}
             {!policyGroupModes.some(({ value }) => value === strategy) && (
@@ -75,7 +77,9 @@ export default function PolicyGroupBasics({
           </select>
         </label>
       </div>
-      <p className="field-help">{policyGroupModes.find(({ value }) => value === strategy)?.help}</p>
+      <p className="field-help">
+        {translate(policyGroupModes.find(({ value }) => value === strategy)?.help ?? '')}
+      </p>
     </div>
   );
 }

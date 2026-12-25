@@ -51,6 +51,12 @@ Inbounds and Local capture nodes can be disabled without losing their settings
 or links. Their cards are hatched and their links subdued. Check and execution
 use enabled sources.
 
+Choose **Settings → Appearance → Language** to change the editor language.
+The change takes effect immediately and stays on this device. It leaves your
+graph, node names, imported profiles and running routes intact. English is the
+default and is also used for text without a translation. Search the node
+library in English or in the language you selected.
+
 Turn on **Traffic glow** beside the zoom controls or **Traffic glow on graph** under **Settings → Appearance**. Read the highlights according to the connection type.
 
 | Highlight | What just happened |

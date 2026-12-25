@@ -1,3 +1,4 @@
+import { useLanguage } from '../language';
 import { jsonText } from '../graph/xrayJson';
 import { useDeferredValue, useMemo, useState, type ReactNode } from 'react';
 import { nativePoolNodes } from '../graph/nativePool';
@@ -36,6 +37,7 @@ export default function PolicyOutboundPicker({
   presets?: { id: string; label: string; reference?: PolicyReference }[];
   onClear?: () => void;
 }) {
+  const { t } = useLanguage();
   const [open, setOpen] = useState(false),
     [poolOpen, setPoolOpen] = useState(false),
     [query, setQuery] = useState(''),
@@ -90,17 +92,17 @@ export default function PolicyOutboundPicker({
     <div className="policy-picker">
       <div className="form-row policy-picker-actions">
         <label className="editor-field">
-          <span>{fieldLabel ?? label + ' from graph'}</span>
+          <span>{t(fieldLabel ?? label + ' from graph')}</span>
           <input
             type="search"
             aria-label={`Search ${label.toLowerCase()} in graph`}
-            placeholder="Search graph outbounds…"
+            placeholder={t('Search graph outbounds…')}
             value={graphQuery}
             onChange={(e) => setGraphQuery(e.target.value)}
           />
           <select
             value={preset ? 'preset:' + preset.id : selectionValue}
-            aria-label={`${label} from graph`}
+            aria-label={t(`${label} from graph`)}
             onChange={(e) => {
               const preset = presets.find(({ id }) => 'preset:' + id === e.target.value);
               if (preset) {
@@ -113,10 +115,10 @@ export default function PolicyOutboundPicker({
           >
             {presets.map(({ id, label }) => (
               <option key={id} value={'preset:' + id}>
-                {label}
+                {t(label)}
               </option>
             ))}
-            {!presets.length && <option value="">Choose an outbound…</option>}
+            {!presets.length && <option value="">{t('Choose an outbound…')}</option>}
             {selectionValue === '__current__' && !preset && selected && (
               <option value="__current__">
                 {selected.type === 'profile'
@@ -158,7 +160,7 @@ export default function PolicyOutboundPicker({
             setPage(0);
           }}
         >
-          {open ? `Close ${label.toLowerCase()} stash picker` : `${label} from stash…`}
+          {open ? `Close ${label.toLowerCase()} stash picker` : t(`${label} from stash…`)}
         </button>
         {!!graph.xray?.outboundPool?.length && (
           <button
@@ -224,7 +226,7 @@ export default function PolicyOutboundPicker({
                   disabled={pending}
                   onClick={() => select({ type: 'node', nodeId: node.id })}
                 >
-                  Add
+                  {t('Add')}
                 </button>
               </div>
             ))}
@@ -240,12 +242,12 @@ export default function PolicyOutboundPicker({
         >
           <div className="editor-two-fields">
             <label className="editor-field">
-              <span>Search stash outbounds</span>
+              <span>{t('Search stash outbounds')}</span>
               <input
                 autoComplete="off"
                 aria-label={`${label}: search stash outbounds`}
                 value={query}
-                placeholder="Name, server or protocol"
+                placeholder={t('Name, server or protocol')}
                 onChange={(e) => {
                   setQuery(e.target.value);
                   setPage(0);
@@ -253,7 +255,7 @@ export default function PolicyOutboundPicker({
               />
             </label>
             <label className="editor-field">
-              <span>Stash group</span>
+              <span>{t('Stash group')}</span>
               <select
                 aria-label={`${label}: stash group`}
                 value={groupId}
@@ -262,7 +264,7 @@ export default function PolicyOutboundPicker({
                   setPage(0);
                 }}
               >
-                <option value="">All groups</option>
+                <option value="">{t('All groups')}</option>
                 {stash.groups.map((g) => (
                   <option value={g.id} key={g.id}>
                     {g.name}
@@ -313,7 +315,7 @@ export default function PolicyOutboundPicker({
                     select(policyProfile(entry, { groupId: group.id, entryId: entry.id }))
                   }
                 >
-                  Add
+                  {t('Add')}
                 </button>
               </div>
             ))}

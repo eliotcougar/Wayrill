@@ -1,3 +1,4 @@
+import { useLanguage } from '../language';
 import { useEffect, useRef, useState } from 'react';
 import { X } from 'lucide-react';
 import useModalDialog from './useModalDialog';
@@ -41,6 +42,7 @@ export default function SubscriptionSettingsForm({
   onSubmit: (value: SubscriptionSubmission) => void;
   onCancel: () => void;
 }) {
+  const { t } = useLanguage();
   const dialog = useRef<HTMLDialogElement>(null);
   const nameInput = useRef<HTMLInputElement>(null);
   useModalDialog(dialog);
@@ -165,19 +167,23 @@ export default function SubscriptionSettingsForm({
         <h2 id="subscription-settings-title">
           {group ? (
             <>
-              Edit <bdi>{group.name}</bdi>
+              {t('Edit')} <bdi>{group.name}</bdi>
             </>
           ) : (
-            'Import configurations'
+            t('Import configurations')
           )}
         </h2>
-        <button className="icon-button" aria-label="Close subscription settings" onClick={onCancel}>
+        <button
+          className="icon-button"
+          aria-label={t('Close subscription settings')}
+          onClick={onCancel}
+        >
           <X size={18} />
         </button>
       </div>
       <form
         className="stash-import subscription-settings-form"
-        aria-label={group ? 'Subscription settings' : 'Import configurations'}
+        aria-label={group ? t('Subscription settings') : t('Import configurations')}
         onSubmit={(event) => {
           event.preventDefault();
           submit();
@@ -207,7 +213,7 @@ export default function SubscriptionSettingsForm({
                   setError('');
                 }}
               >
-                Subscription URL
+                {t('Subscription URL')}
               </button>
               <button
                 type="button"
@@ -218,27 +224,27 @@ export default function SubscriptionSettingsForm({
                   setError('');
                 }}
               >
-                Paste configurations
+                {t('Paste configurations')}
               </button>
             </div>
           )}
           <label className="editor-field">
-            <span>Group name</span>
+            <span>{t('Group name')}</span>
             <input
               className="text-control"
               autoComplete="off"
               ref={nameInput}
-              aria-label="Group name"
+              aria-label={t('Group name')}
               value={name}
               onChange={(event) => setName(boundedText(event.target.value, 128))}
             />
           </label>
           {mode === 'paste' ? (
             <label className="editor-field">
-              <span>Configurations / subscription content</span>
+              <span>{t('Configurations / subscription content')}</span>
               <textarea
                 className="text-control"
-                aria-label="Configurations / subscription content"
+                aria-label={t('Configurations / subscription content')}
                 spellCheck={false}
                 value={content}
                 onChange={(event) => setContent(event.target.value)}
@@ -250,7 +256,10 @@ export default function SubscriptionSettingsForm({
               <>
                 <div className="stash-subscription">
                   <label className="editor-field">
-                    <span>Subscription URL{group && !group.url ? ' (optional)' : ''}</span>
+                    <span>
+                      {t('Subscription URL')}
+                      {group && !group.url ? ' (optional)' : ''}
+                    </span>
                     <input
                       className="text-control"
                       autoComplete="off"
@@ -266,14 +275,14 @@ export default function SubscriptionSettingsForm({
                   </label>
                   {hasUrl && (
                     <label className="editor-field">
-                      <span>Download via</span>
+                      <span>{t('Download via')}</span>
                       <select
                         className="text-control"
                         value={maintenance.viaProxy ? 'proxy' : 'direct'}
                         onChange={(event) => set({ viaProxy: event.target.value === 'proxy' })}
                       >
-                        <option value="direct">Direct connection</option>
-                        <option value="proxy">Running Wayrill proxy</option>
+                        <option value="direct">{t('Direct connection')}</option>
+                        <option value="proxy">{t('Running Wayrill proxy')}</option>
                       </select>
                     </label>
                   )}
@@ -302,10 +311,10 @@ export default function SubscriptionSettingsForm({
                           checked={maintenance.autoRefresh}
                           onChange={(event) => set({ autoRefresh: event.target.checked })}
                         />
-                        Refresh automatically
+                        {t('Refresh automatically')}
                       </label>
                       <label className="editor-field">
-                        <span>Update interval (minutes)</span>
+                        <span>{t('Update interval (minutes)')}</span>
                         <input
                           className="text-control"
                           type="number"
@@ -327,7 +336,7 @@ export default function SubscriptionSettingsForm({
                       ref={advanced}
                       className="editor-advanced subscription-request-settings"
                     >
-                      <summary>Advanced request settings</summary>
+                      <summary>{t('Advanced request settings')}</summary>
                       <label className="editor-field">
                         <span>User-Agent</span>
                         <input
@@ -340,7 +349,7 @@ export default function SubscriptionSettingsForm({
                         />
                       </label>
                       <label className="editor-field">
-                        <span>Request headers (JSON)</span>
+                        <span>{t('Request headers (JSON)')}</span>
                         <textarea
                           className="text-control"
                           spellCheck={false}
@@ -354,25 +363,25 @@ export default function SubscriptionSettingsForm({
                           checked={allowHttp}
                           onChange={(event) => setAllowHttp(event.target.checked)}
                         />
-                        Allow unencrypted HTTP
+                        {t('Allow unencrypted HTTP')}
                       </label>
                     </details>
                   </>
                 )}
                 <fieldset className="subscription-health-fields">
-                  <legend>Server health</legend>
+                  <legend>{t('Server health')}</legend>
                   <label className="check-control">
                     <input
                       type="checkbox"
                       checked={maintenance.removeUnreachable}
                       onChange={(event) => set({ removeUnreachable: event.target.checked })}
                     />
-                    Remove unreachable servers
+                    {t('Remove unreachable servers')}
                   </label>
                   {maintenance.removeUnreachable && (
                     <div className="subscription-health-intervals">
                       <label className="editor-field">
-                        <span>Max retries after the first attempt</span>
+                        <span>{t('Max retries after the first attempt')}</span>
                         <input
                           className="text-control"
                           type="number"
@@ -387,13 +396,13 @@ export default function SubscriptionSettingsForm({
                     </div>
                   )}
                   {maintenance.removeUnreachable && (
-                    <p className="field-help">Used and locked entries are kept.</p>
+                    <p className="field-help">{t('Used and locked entries are kept.')}</p>
                   )}
                 </fieldset>
                 <p className="field-help">
                   {group?.maintenancePaused
                     ? 'Automatic maintenance is paused. Manual refresh remains available.'
-                    : 'The networking service runs automatic maintenance.'}
+                    : t('The networking service runs automatic maintenance.')}
                 </p>
               </>
             )
@@ -401,7 +410,11 @@ export default function SubscriptionSettingsForm({
         </fieldset>
         <div className="action-row subscription-settings-actions">
           <button type="submit" className="primary-button" disabled={!canSubmit}>
-            {group ? 'Save settings' : mode === 'paste' ? 'Import into stash' : 'Add & download'}
+            {group
+              ? t('Save settings')
+              : mode === 'paste'
+                ? t('Import into stash')
+                : t('Add & download')}
           </button>
           {group && hasUrl && (
             <button
@@ -414,7 +427,7 @@ export default function SubscriptionSettingsForm({
             </button>
           )}
           <button type="button" className="secondary-button" onClick={onCancel}>
-            {busy ? 'Cancel operation' : 'Cancel'}
+            {busy ? t('Cancel operation') : t('Cancel')}
           </button>
         </div>
       </form>

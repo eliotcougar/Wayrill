@@ -1,3 +1,4 @@
+import { useLanguage } from '../language';
 import { nodeSettingGroups } from '../graph/settingsLayout';
 import { automaticFakeDns } from '../graph/fakeDns';
 import AdvancedSettings from './AdvancedSettings';
@@ -107,6 +108,7 @@ function NodeDescription({
   value: string;
   onChange: (value: string) => void;
 }) {
+  const { t } = useLanguage();
   const [expanded, setExpanded] = useState(Boolean(value));
   return (
     <details
@@ -116,13 +118,13 @@ function NodeDescription({
     >
       <summary>
         <ChevronRight size={13} />
-        <span>Description</span>
+        <span>{t('Description')}</span>
         <small>optional</small>
       </summary>
       <div className="settings-section-body field">
         <textarea
           id="node-description"
-          aria-label="Description"
+          aria-label={t('Description')}
           rows={2}
           maxLength={4096}
           value={value}
@@ -153,6 +155,7 @@ export default function Inspector({
   onBeginFieldEdit,
   onEndFieldEdit,
 }: Props) {
+  const { t } = useLanguage();
   const data = useMemo(
     () => node && resolveNodeData(node.data, graph.defaults),
     [node, graph.defaults],
@@ -248,7 +251,7 @@ export default function Inspector({
     <aside
       ref={diagnosticRef}
       className="inspector"
-      aria-label="Properties"
+      aria-label={t('Properties')}
       onFocusCapture={(e) => {
         if (e.target.matches('textarea,input:not([type=checkbox]):not([type=radio])'))
           onBeginFieldEdit?.();
@@ -268,9 +271,9 @@ export default function Inspector({
       {!libraryEdit && (
         <div className="sidebar-heading">
           <h2>
-            <SlidersHorizontal size={15} /> Properties
+            <SlidersHorizontal size={15} /> {t('Properties')}
           </h2>
-          <button className="icon-button" aria-label="Hide properties" onClick={onClose}>
+          <button className="icon-button" aria-label={t('Hide properties')} onClick={onClose}>
             <X size={16} />
           </button>
         </div>
@@ -290,12 +293,12 @@ export default function Inspector({
               <NodeIcon kind={node.data.kind} />
             </span>
             <div>
-              <strong>{definition.title}</strong>
-              <small>{definition.group}</small>
+              <strong>{t(definition.title)}</strong>
+              <small>{t(definition.group)}</small>
             </div>
           </div>
           <div className="field">
-            <label htmlFor="node-label">Name</label>
+            <label htmlFor="node-label">{t('Name')}</label>
             <input
               id="node-label"
               autoComplete="off"
@@ -347,7 +350,7 @@ export default function Inspector({
               Outbound placeholder
             </label>
           )}
-          <div className="inspector-section-title">Configuration</div>
+          <div className="inspector-section-title">{t('Configuration')}</div>
           {autoFakeRecovery && <p className="field-help">FakeDNS name recovery · Automatic</p>}
           {autoFake &&
             node.data.kind === 'direct-outbound' &&
@@ -389,7 +392,7 @@ export default function Inspector({
             )}
           {editorAction(node.data) && (
             <button className="secondary-button node-editor-action" onClick={() => onEdit(node.id)}>
-              {editorAction(node.data)}
+              {t(editorAction(node.data) ?? '')}
             </button>
           )}
           {tag && (
@@ -531,7 +534,7 @@ export default function Inspector({
           {!libraryEdit && (
             <>
               <div className="inspector-section-title">
-                Connections <span>{connections.length}</span>
+                {t('Connections')} <span>{connections.length}</span>
               </div>
               {node.data.kind !== 'xray-dns-servers' &&
                 getOutputPorts(node.data.kind, node.data)
@@ -594,7 +597,7 @@ export default function Inspector({
                 className="secondary-button compact-controls button--danger delete-node-button"
                 onClick={onDelete}
               >
-                <Trash2 size={14} /> Delete node
+                <Trash2 size={14} /> {t('Delete node')}
               </button>
             </>
           )}
@@ -664,7 +667,7 @@ export default function Inspector({
       ) : (
         <div className="inspector-empty">
           <SlidersHorizontal size={30} />
-          <h3>Select a node or connection</h3>
+          <h3>{t('Select a node or connection')}</h3>
         </div>
       )}
     </aside>

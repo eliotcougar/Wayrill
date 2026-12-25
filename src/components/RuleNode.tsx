@@ -1,3 +1,4 @@
+import { useLanguage } from '../language';
 import { settingText } from '@wayrill/core/settings';
 import { OutboundTestSummary } from '../useOutboundTests';
 import { FakeDnsUsage } from '../fakeDnsUsage';
@@ -38,6 +39,7 @@ import {
 } from '../graph/connectionTypes';
 
 function RuleNode({ id, data, selected, isConnectable }: NodeProps<RuleNodeType>) {
+  const { t } = useLanguage();
   const main = useContext(MainOutboundContext) === id;
   const name = captureNodeName(data);
   const definition = getDefinition(data.kind);
@@ -69,7 +71,7 @@ function RuleNode({ id, data, selected, isConnectable }: NodeProps<RuleNodeType>
   const portSignature = ports.join(',');
   useEffect(() => {
     updateInternals(id);
-  }, [id, portSignature, updateInternals]);
+  }, [id, portSignature, updateInternals, t]);
   return (
     <article
       className={`node-card rule-node category-${definition.category}${errors.length ? ' has-errors' : ''}${selected ? ' is-selected' : ''}${main ? ' is-main' : ''}${disabled || data.settings.enabled === false ? ' is-disabled' : ''}`}
@@ -82,17 +84,17 @@ function RuleNode({ id, data, selected, isConnectable }: NodeProps<RuleNodeType>
         </span>
         <span>
           {definition.group === 'Local capture'
-            ? 'LOCAL CAPTURE'
+            ? t('LOCAL CAPTURE')
             : data.poolOutbound
               ? 'OUTBOUND PLACEHOLDER'
-              : nodeKindLabel(data.kind, definition.category)}
+              : t(nodeKindLabel(data.kind, definition.category))}
         </span>
         {main ? (
           <span className="node-main-badge">
-            <Crown size={11} aria-hidden="true" /> Main
+            <Crown size={11} aria-hidden="true" /> {t('Main')}
           </span>
         ) : disabled ? (
-          <span className="node-disabled-label">Disabled</span>
+          <span className="node-disabled-label">{t('Disabled')}</span>
         ) : (
           <span className="node-indicator" />
         )}
@@ -109,7 +111,7 @@ function RuleNode({ id, data, selected, isConnectable }: NodeProps<RuleNodeType>
         <div className="node-details">
           {details.map(([label, value]) => (
             <div className="node-detail" key={label}>
-              <span>{label}</span>
+              <span>{t(label)}</span>
               <strong title={value}>{value || 'Not set'}</strong>
             </div>
           ))}
@@ -155,7 +157,7 @@ function RuleNode({ id, data, selected, isConnectable }: NodeProps<RuleNodeType>
             )}
           {data.kind === 'routing-filter' && (
             <button className="node-edit-button nodrag nopan" onClick={() => openEditor(id, 'log')}>
-              <ListFilter size={14} aria-hidden="true" /> Traffic log
+              <ListFilter size={14} aria-hidden="true" /> {t('Traffic log')}
             </button>
           )}
           <div className="named-port-list">
@@ -166,7 +168,9 @@ function RuleNode({ id, data, selected, isConnectable }: NodeProps<RuleNodeType>
                     className="port-type-dot"
                     style={{ background: connectionTypes[sourceConnectionKind(data, port)].color }}
                   />
-                  {portLabel(port, data)}
+                  {isInboundKind(data.kind) || port === 'observation'
+                    ? t(portLabel(port, data))
+                    : portLabel(port, data)}
                   {isInboundKind(data.kind) &&
                     port === 'dns' &&
                     ` · ${String(data.settings.dnsPorts || '53')}`}

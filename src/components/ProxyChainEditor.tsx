@@ -1,3 +1,4 @@
+import { useLanguage } from '../language';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { X, Trash2 } from 'lucide-react';
 import useModalDialog from './useModalDialog';
@@ -24,7 +25,7 @@ export default function ProxyChainEditor({
   stash,
   onApply,
   onClose,
-  applyLabel = 'Apply changes',
+  applyLabel,
 }: {
   node: RuleNode;
   graph: GraphState;
@@ -35,6 +36,7 @@ export default function ProxyChainEditor({
 }) {
   const graph = useMemo(() => ensureNodeTags(sourceGraph), [sourceGraph]);
   const node = graph.nodes.find((node) => node.id === sourceNode.id) ?? sourceNode;
+  const { t } = useLanguage();
   const dialog = useRef<HTMLDialogElement>(null);
   useModalDialog(dialog);
   const [name, setName] = useState(node.data.label);
@@ -165,9 +167,9 @@ export default function ProxyChainEditor({
   const untouchedEmpty = chain === initialChain.current && chain.steps.length < 2;
   const tabs = useEditorTabs(
     [
-      { key: 'hops', label: 'Hops' },
-      { key: 'observation', label: 'Observation' },
-      { key: 'preview', label: 'Core preview' },
+      { key: 'hops', label: t('Hops') },
+      { key: 'observation', label: t('Observation') },
+      { key: 'preview', label: t('Core preview') },
     ] as const,
     tab,
     setTab,
@@ -202,13 +204,17 @@ export default function ProxyChainEditor({
       }}
     >
       <div className="rule-editor-titlebar">
-        <h2 id="chain-editor-title">Edit proxy chain</h2>
-        <button className="icon-button" aria-label="Close proxy chain editor" onClick={onClose}>
+        <h2 id="chain-editor-title">{t('Edit proxy chain')}</h2>
+        <button
+          className="icon-button"
+          aria-label={t('Close proxy chain editor')}
+          onClick={onClose}
+        >
           <X size={18} />
         </button>
       </div>
       <label className="editor-field policy-name-field policy-group-basics">
-        <span>Name</span>
+        <span>{t('Name')}</span>
         <input
           autoComplete="off"
           value={name}
@@ -222,7 +228,9 @@ export default function ProxyChainEditor({
         {tab === 'hops' && (
           <section className="policy-section">
             <p className="field-help">
-              This PC → first hop → last hop → destination. Drag to reorder, or use Alt + ↑ / ↓.
+              {t(
+                'This PC → first hop → last hop → destination. Drag to reorder, or use Alt + ↑ / ↓.',
+              )}
             </p>
             <OrderedEntries
               label="Chain hops"
@@ -248,7 +256,7 @@ export default function ProxyChainEditor({
                   ),
                 })
               }
-              empty="Add at least two outbound hops."
+              empty={t('Add at least two outbound hops.')}
             />
             <PolicyOutboundPicker
               graph={{ ...graph, nodes: graph.nodes.filter((n) => n.id !== node.id) }}
@@ -270,7 +278,7 @@ export default function ProxyChainEditor({
                   }}
                 >
                   <Trash2 size={14} />
-                  Remove hop
+                  {t('Remove hop')}
                 </button>
               }
             />
@@ -278,7 +286,7 @@ export default function ProxyChainEditor({
         )}
         {tab === 'observation' && (
           <section className="policy-section">
-            <h3>Observation</h3>
+            <h3>{t('Observation')}</h3>
             <p>
               {observed
                 ? 'Nested policy groups use the shared observatory.'
@@ -288,9 +296,9 @@ export default function ProxyChainEditor({
             </p>
             {monitored && (
               <dl className="key-value-list">
-                <dt>Mode</dt>
+                <dt>{t('Mode')}</dt>
                 <dd>{String(observer.data.settings.mode)}</dd>
-                <dt>Probe URL</dt>
+                <dt>{t('Probe URL')}</dt>
                 <dd>
                   {String(observer.data.settings.probeURL || observer.data.settings.destination)}
                 </dd>
@@ -302,7 +310,7 @@ export default function ProxyChainEditor({
           <section className="policy-section">
             <pre className="code-block" tabIndex={0}>
               {pending
-                ? 'Checking chain…'
+                ? t('Checking chain…')
                 : problem || JSON.stringify(checked.result?.config, null, 2)}
             </pre>
           </section>
@@ -317,9 +325,9 @@ export default function ProxyChainEditor({
         {pending && <span role="status">Checking chain…</span>}
       </div>
       <div className="rule-editor-footer">
-        {untouchedEmpty && <span>Choose at least two hops to continue</span>}
+        {untouchedEmpty && <span>{t('Choose at least two hops to continue')}</span>}
         <button className="secondary-button" onClick={onClose}>
-          Cancel
+          {t('Cancel')}
         </button>
         <button
           className="primary-button"
@@ -342,7 +350,7 @@ export default function ProxyChainEditor({
             })()
           }
         >
-          {saving ? 'Saving…' : applyLabel}
+          {saving ? t('Saving…') : (applyLabel ?? t('Apply changes'))}
         </button>
       </div>
     </dialog>

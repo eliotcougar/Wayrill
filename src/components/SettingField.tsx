@@ -1,3 +1,4 @@
+import { useLanguage } from '../language';
 import { AlertCircle, Eye, EyeOff } from 'lucide-react';
 import { useEffect, useState } from 'react';
 import EditableSelect from './EditableSelect';
@@ -169,9 +170,10 @@ export function SettingField({
     shown = inherited ? '' : String(value ?? ''),
     placeholder = hint?.text ?? field.placeholder;
   const invalid = issues.some((i) => i.severity === 'error');
+  const { t } = useLanguage();
   const referenceKey = field.key.replace(/^global-/, '');
   const referenceKind = tagReferenceKind(referenceKey);
-  const label = tagReferenceLabel(referenceKey, field.label);
+  const label = t(tagReferenceLabel(referenceKey, field.label));
   const describedBy =
     [
       field.help && `${id}-help`,
@@ -191,7 +193,7 @@ export function SettingField({
       {(field.type !== 'boolean' || onInherit) && (
         <label htmlFor={id}>
           {label}
-          {field.required && <span>required</span>}
+          {field.required && <span>{t('required')}</span>}
         </label>
       )}
       {referenceKind ? (
@@ -242,8 +244,8 @@ export function SettingField({
           )}
           {field.type === 'boolean' ? (
             <>
-              <option value="true">Enabled</option>
-              <option value="false">Disabled</option>
+              <option value="true">{t('Enabled')}</option>
+              <option value="false">{t('Disabled')}</option>
             </>
           ) : (
             field.options!.map((option) => (
@@ -252,14 +254,16 @@ export function SettingField({
                   ? onInherit
                     ? 'Xray default'
                     : `Default: ${hint.text}`
-                  : (field.optionLabels?.[option] ?? option)}
+                  : field.optionLabels?.[option]
+                    ? t(field.optionLabels[option])
+                    : option}
               </option>
             ))
           )}
         </select>
       ) : field.type === 'boolean' ? (
         <label className="toggle-field">
-          <span>{field.label}</span>
+          <span>{t(field.label)}</span>
           <input
             id={id}
             type="checkbox"

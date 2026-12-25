@@ -1,3 +1,4 @@
+import { useLanguage } from '../language';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { ArrowRight, X } from 'lucide-react';
 import type { Connection } from '@xyflow/react';
@@ -37,6 +38,7 @@ export default function ConnectionEditor({
   onApply: (connection: Connection, edgeId?: string) => string | null;
   onClose: () => void;
 }) {
+  const { t } = useLanguage();
   const dialog = useRef<HTMLDialogElement>(null);
   const closeButton = useRef<HTMLButtonElement>(null);
   const cancelButton = useRef<HTMLButtonElement>(null);
@@ -154,7 +156,7 @@ export default function ConnectionEditor({
         }}
       >
         <div className="dialog-header">
-          <h2 id="connection-title">{edgeId ? 'Edit connection' : 'Add connection'}</h2>
+          <h2 id="connection-title">{edgeId ? t('Edit connection') : t('Add connection')}</h2>
           <button
             ref={closeButton}
             type="button"
@@ -168,7 +170,7 @@ export default function ConnectionEditor({
         <div className="connection-editor-body">
           <div className="connection-source-fields">
             <div>
-              <label htmlFor="connection-source">Source node</label>
+              <label htmlFor="connection-source">{t('Source node')}</label>
               <select
                 className="text-control"
                 id="connection-source"
@@ -183,7 +185,7 @@ export default function ConnectionEditor({
                   draftChanged();
                 }}
               >
-                <option value="">Choose a source…</option>
+                <option value="">{t('Choose a source…')}</option>
                 {sourceId && !sources.some((node) => node.id === sourceId) && (
                   <option value={sourceId}>
                     {source?.data.label ?? 'Missing source'} (unavailable)
@@ -197,7 +199,7 @@ export default function ConnectionEditor({
               </select>
             </div>
             <div>
-              <label htmlFor="connection-output">Output port</label>
+              <label htmlFor="connection-output">{t('Output port')}</label>
               <select
                 className="text-control"
                 id="connection-output"
@@ -210,7 +212,7 @@ export default function ConnectionEditor({
                 }}
               >
                 {!ports.includes(port) && (
-                  <option value={port}>{port ? 'Missing output' : 'Choose an output…'}</option>
+                  <option value={port}>{port ? 'Missing output' : t('Choose an output…')}</option>
                 )}
                 {ports.map((id) => (
                   <option key={id} value={id}>
@@ -244,15 +246,15 @@ export default function ConnectionEditor({
             </div>
           )}
           <fieldset className="connection-destinations">
-            <legend>Destination input</legend>
-            <label htmlFor="connection-search">Find a destination</label>
+            <legend>{t('Destination input')}</legend>
+            <label htmlFor="connection-search">{t('Find a destination')}</label>
             <input
               className="text-control"
               autoComplete="off"
               id="connection-search"
               type="search"
               value={search}
-              placeholder="Name, node type or tag"
+              placeholder={t('Name, node type or tag')}
               onChange={(event) => setSearch(event.target.value)}
             />
             <div className="action-row action-row--spread connection-list-tools">
@@ -306,7 +308,7 @@ export default function ConnectionEditor({
                 <p className="muted-note">
                   {sourceId && port
                     ? search.trim()
-                      ? 'No destinations match your search.'
+                      ? t('No destinations match your search.')
                       : 'No compatible destinations. Show unavailable destinations to see why.'
                     : 'Choose a source node and output port first.'}
                 </p>
@@ -317,11 +319,11 @@ export default function ConnectionEditor({
         <div className="connection-editor-summary">
           {old && (
             <p className="connection-before">
-              <strong>Current</strong> {connectionDescription(graph, old)}
+              <strong>{t('Current')}</strong> {connectionDescription(graph, old)}
             </p>
           )}
-          <div className="connection-preview-caption">Proposed connection</div>
-          <div className="connection-preview" aria-label="Proposed connection">
+          <div className="connection-preview-caption">{t('Proposed connection')}</div>
+          <div className="connection-preview" aria-label={t('Proposed connection')}>
             <strong>
               {source?.data.label ?? 'Choose source'} /{' '}
               {source ? portLabel(port, source.data) : 'Output'}
@@ -338,7 +340,7 @@ export default function ConnectionEditor({
         </div>
         <div className="dialog-footer">
           <button ref={cancelButton} type="button" className="secondary-button" onClick={onClose}>
-            Cancel
+            {t('Cancel')}
           </button>
           <button
             ref={applyButton}
@@ -346,7 +348,7 @@ export default function ConnectionEditor({
             type="submit"
             disabled={!!problem || unchanged}
           >
-            {edgeId ? 'Apply connection' : 'Add connection'}
+            {edgeId ? t('Apply connection') : t('Add connection')}
           </button>
         </div>
       </form>

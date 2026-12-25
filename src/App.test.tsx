@@ -4,6 +4,7 @@ import { createRoot, type Root } from 'react-dom/client';
 import { ReactFlowProvider } from '@xyflow/react';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import App from './App';
+import { languageKey, setLanguage } from './language';
 import type useGraphEditor from './useGraphEditor';
 import { readImportText } from './importText';
 import { importXrayConfig } from './graph/xrayImport';
@@ -295,4 +296,33 @@ it('retains a routing-rule draft when lifecycle work blocks its save, then accep
   await act(() => button('Apply changes').click());
   expect(dialog.isConnected).toBe(false);
   expect(editor.serialize()).toContain('My pending rule');
+});
+
+it('switches the editor language without closing Appearance or changing the graph draft', async () => {
+  const before = editor.serialize();
+  try {
+    await act(() => button('Settings').click());
+    await act(() => button('Appearance…').click());
+    const picker = host.querySelector<HTMLSelectElement>('dialog select')!;
+    await act(() => {
+      picker.value = 'zh-CN';
+      picker.dispatchEvent(new Event('change', { bubbles: true }));
+    });
+    expect(document.documentElement.lang).toBe('zh-CN');
+    expect(localStorage.getItem(languageKey)).toBe('zh-CN');
+    expect(host.querySelector('dialog select')).toBe(picker);
+    expect(button('设置')).toBeDefined();
+    expect(button('配置库')).toBeDefined();
+    expect(button('完成')).toBeDefined();
+    expect(editor.serialize()).toBe(before);
+    await act(() => {
+      picker.value = 'en';
+      picker.dispatchEvent(new Event('change', { bubbles: true }));
+    });
+    expect(button('Settings')).toBeDefined();
+    expect(editor.serialize()).toBe(before);
+  } finally {
+    await act(() => setLanguage('en'));
+    localStorage.removeItem(languageKey);
+  }
 });

@@ -1,3 +1,4 @@
+import { useLanguage } from '../language';
 import RuntimeProgressOverlay from './RuntimeProgressOverlay';
 import { runtimeProgress } from '../runtimeProgress';
 import { coreResourceFailure } from '../graph/coreValidationDiagnostics';
@@ -58,6 +59,7 @@ function RuntimePanelView({
     adapterAvailable,
   } = actions;
   const issues = checks.issues;
+  const { t } = useLanguage();
   const [checkOpen, setCheckOpen] = useState(false);
   const view = actions.view;
   const running = view.running;
@@ -73,7 +75,7 @@ function RuntimePanelView({
       disabled={!canStop}
       onClick={() => void actions.stop().catch(() => {})}
     >
-      <Square size={14} /> Stop
+      <Square size={14} /> {t('Stop')}
     </button>
   );
   const visibleCommandError = !!error;
@@ -93,7 +95,7 @@ function RuntimePanelView({
         <div className="rule-editor-titlebar">
           <div>
             <h2 id="runtime-title">
-              <Server size={19} /> Status
+              <Server size={19} /> {t('Status')}
             </h2>
           </div>
           <button className="icon-button" aria-label="Close Status" onClick={onClose}>
@@ -193,7 +195,7 @@ function RuntimePanelView({
                 )}
                 {resourceFailure ? (
                   <details className="disclosure">
-                    <summary>Core diagnostics</summary>
+                    <summary>{t('Core diagnostics')}</summary>
                     <pre className="code-block" tabIndex={0}>
                       {error}
                     </pre>
@@ -248,7 +250,7 @@ function RuntimePanelView({
                   <br />
                   {resourceFailure ? (
                     <details className="disclosure">
-                      <summary>Core diagnostics</summary>
+                      <summary>{t('Core diagnostics')}</summary>
                       <pre className="code-block" tabIndex={0}>
                         {snapshot.core.lastError.message}
                       </pre>
@@ -275,12 +277,12 @@ function RuntimePanelView({
                 {(view.current || (desktop && snapshot)) && <small>{view.core.detail}</small>}
               </div>
               <div className="editor-panel editor-panel--outlined">
-                <span>Applied configuration</span>
+                <span>{t('Applied configuration')}</span>
                 <strong>{view.applied.value}</strong>
                 {view.applied.detail && <small>{view.applied.detail}</small>}
               </div>
               <div className="editor-panel editor-panel--outlined">
-                <span>Windows proxy</span>
+                <span>{t('Windows proxy')}</span>
                 <strong>{view.proxy.value}</strong>
                 {view.proxy.detail && <small>{view.proxy.detail}</small>}
               </div>
@@ -313,7 +315,7 @@ function RuntimePanelView({
             </div>
             <div className="action-row runtime-actions">
               <button className="secondary-button" onClick={() => setCheckOpen(true)}>
-                Check
+                {t('Check')}
               </button>
               <button
                 className="primary-button"
@@ -350,7 +352,7 @@ function RuntimePanelView({
                 <RefreshCw size={14} /> Refresh
               </button>
             </div>
-            <p className="runtime-scope">Applying changes may interrupt connections.</p>
+            <p className="runtime-scope">{t('Applying changes may interrupt connections.')}</p>
             {issues.length > 0 && (
               <section className="runtime-section runtime-diagnostics">
                 <h3>Graph problems and hints</h3>
@@ -363,7 +365,7 @@ function RuntimePanelView({
           <span role="status">{busy ? 'Waiting for service…' : ''}</span>
           {stopInFooter && stopButton}
           <button className="secondary-button" onClick={onClose}>
-            Close
+            {t('Close')}
           </button>
         </div>
       </dialog>

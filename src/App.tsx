@@ -1,3 +1,4 @@
+import { useLanguage } from './language';
 import RuntimeProgressOverlay from './components/RuntimeProgressOverlay';
 import BackupDialog, { type BackupRequestState } from './components/BackupDialog';
 import { isBackupFilter } from './backup/model';
@@ -213,6 +214,7 @@ export default function App(props: AppProps) {
 function GraphEditor({ layer, simulation }: AppProps) {
   const [savingLayer, setSavingLayer] = useState(false);
   const layerOperation = useRef(false);
+  const { t } = useLanguage();
   const theme = useTheme();
   const trafficGlow = useGraphActivityPreference();
   const updateDownload = useUpdateDownloadPreference();
@@ -1359,21 +1361,24 @@ function GraphEditor({ layer, simulation }: AppProps) {
                               ? 'Wayrill Pool'
                               : undefined
                         }
-                        menus={
-                          layer || simulation
-                            ? menus
-                                .filter((menu) => ['Edit', 'View', 'Graph'].includes(menu.label))
-                                .map((menu) => ({
-                                  ...menu,
-                                  items: menu.items.filter(
-                                    (item) =>
-                                      !item.separator &&
-                                      item.label !== 'Traffic statistics…' &&
-                                      (!layer || item.label !== 'Check graph'),
-                                  ),
-                                }))
-                            : menus
-                        }
+                        menus={(layer || simulation
+                          ? menus
+                              .filter((menu) => ['Edit', 'View', 'Graph'].includes(menu.label))
+                              .map((menu) => ({
+                                ...menu,
+                                items: menu.items.filter(
+                                  (item) =>
+                                    !item.separator &&
+                                    item.label !== 'Traffic statistics…' &&
+                                    (!layer || item.label !== 'Check graph'),
+                                ),
+                              }))
+                          : menus
+                        ).map((menu) => ({
+                          ...menu,
+                          label: t(menu.label),
+                          items: menu.items.map((item) => ({ ...item, label: t(item.label) })),
+                        }))}
                       />
                       {outboundTests.open && <OutboundTestResults tests={outboundTests} />}
                       {poolTest && (
@@ -1569,11 +1574,13 @@ function GraphEditor({ layer, simulation }: AppProps) {
                         </button>
 
                         <div className="workspace-name">
-                          <label htmlFor="graph-name">{layer ? 'GRAPH LAYER' : 'WORKSPACE'}</label>
+                          <label htmlFor="graph-name">
+                            {layer ? t('GRAPH LAYER') : t('WORKSPACE')}
+                          </label>
                           <input
                             id="graph-name"
                             disabled={graphBlocked}
-                            aria-label="Graph name"
+                            aria-label={t('Graph name')}
                             value={editor.graph.name}
                             onChange={(event) =>
                               editor.change((graph) => ({
@@ -1589,8 +1596,8 @@ function GraphEditor({ layer, simulation }: AppProps) {
                             className="icon-button"
                             onClick={editor.undo}
                             disabled={graphBlocked || !editor.canUndo}
-                            title="Undo (Ctrl+Z)"
-                            aria-label="Undo"
+                            title={`${t('Undo')} (Ctrl+Z)`}
+                            aria-label={t('Undo')}
                           >
                             <Undo2 size={18} />
                           </button>
@@ -1598,8 +1605,8 @@ function GraphEditor({ layer, simulation }: AppProps) {
                             className="icon-button"
                             onClick={editor.redo}
                             disabled={graphBlocked || !editor.canRedo}
-                            title="Redo (Ctrl+Shift+Z)"
-                            aria-label="Redo"
+                            title={`${t('Redo')} (Ctrl+Shift+Z)`}
+                            aria-label={t('Redo')}
                           >
                             <Redo2 size={18} />
                           </button>
@@ -1628,8 +1635,8 @@ function GraphEditor({ layer, simulation }: AppProps) {
                             className="icon-button"
                             onClick={newConnection}
                             ref={connectionTrigger}
-                            title="Add connection"
-                            aria-label="Add connection"
+                            title={t('Add connection')}
+                            aria-label={t('Add connection')}
                           >
                             <Cable size={17} />
                           </button>
@@ -1640,7 +1647,7 @@ function GraphEditor({ layer, simulation }: AppProps) {
                           disabled={graphBlocked}
                           onClick={() => openStash()}
                         >
-                          Stash
+                          {t('Stash')}
                         </button>
                         <div className="toolbar-spacer" />
                         {simulation ? (
@@ -1740,7 +1747,7 @@ function GraphEditor({ layer, simulation }: AppProps) {
                               aria-label={`Open Status. ${runtimeView.description}`}
                             >
                               <span aria-hidden="true" className="runtime-dot" />
-                              {runtimeView.routingLabel}
+                              {t(runtimeView.routingLabel)}
                             </button>
                             <OutboundTestButtons
                               all
@@ -2063,7 +2070,7 @@ function GraphEditor({ layer, simulation }: AppProps) {
                             aria-label={`Open Status. ${runtimeView.description}`}
                             onClick={() => setRuntimeOpen(true)}
                           >
-                            {runtimeView.footer}
+                            {t(runtimeView.footer)}
                           </button>
                         )}
                         {poolEditor.error && managed && (
@@ -2078,10 +2085,10 @@ function GraphEditor({ layer, simulation }: AppProps) {
                         <ConnectionLayoutStatus />
                         <span className="status-help">
                           {pan
-                            ? 'Drag to pan the canvas'
+                            ? t('Drag to pan the canvas')
                             : selectedCount
                               ? `${selectedCount} selected · Delete to remove`
-                              : 'Space + drag to pan · Scroll to zoom'}
+                              : t('Space + drag to pan · Scroll to zoom')}
                         </span>
 
                         {!layer && (
@@ -2094,12 +2101,12 @@ function GraphEditor({ layer, simulation }: AppProps) {
                           >
                             {issues.length ? <AlertCircle size={13} /> : <Check size={13} />}
                             {analysis.pending
-                              ? 'Checking graph…'
+                              ? t('Checking graph…')
                               : errors
                                 ? `${errors} ${errors === 1 ? 'issue' : 'issues'}`
                                 : issues.length
                                   ? `${issues.length} ${issues.length === 1 ? 'hint' : 'hints'}`
-                                  : 'Graph checks passed'}
+                                  : t('Graph checks passed')}
                           </button>
                         )}
                         <span className="status-divider" />
@@ -2128,12 +2135,12 @@ function GraphEditor({ layer, simulation }: AppProps) {
                             : layer
                               ? 'Pool layer draft'
                               : editor.saveStatus === 'saved'
-                                ? 'Draft saved'
+                                ? t('Draft saved')
                                 : editor.saveStatus === 'saving'
-                                  ? 'Saving…'
+                                  ? t('Saving…')
                                   : editor.saveStatus === 'session'
-                                    ? 'Draft unsaved'
-                                    : 'Save failed'}
+                                    ? t('Draft unsaved')
+                                    : t('Save failed')}
                         </span>
                         {!simulation && !layer && (
                           <LiveTrafficRates runtime={runtime} onOpen={() => setTrafficOpen(true)} />

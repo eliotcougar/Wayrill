@@ -1,3 +1,4 @@
+import { useLanguage } from '../language';
 import useEditorSave from './useEditorSave';
 import { unavailableRuleIds } from '../graph/resourceAvailability';
 import type { ResourceWarningReport } from '../serviceClient';
@@ -82,6 +83,7 @@ export default function RuleTableEditor({
   ) => void | Promise<void>;
   onClose: () => void;
 }) {
+  const { t } = useLanguage();
   const graph = useMemo(() => ensureNodeTags(sourceGraph), [sourceGraph]);
   const inboundNames = useMemo(
     () => new Map(graphTagChoices(graph, 'inbound').map((choice) => [choice.tag, choice.name])),
@@ -227,13 +229,13 @@ export default function RuleTableEditor({
   useModalDialog(dialog);
   const tabs = useEditorTabs(
     [
-      { key: 'rules', label: `Rules (${table.rules.length})` },
-      { key: 'outputs', label: `Outputs (${table.outputs.length})` },
-      { key: 'presets', label: 'Presets' },
-      { key: 'import', label: 'Import' },
-      { key: 'export', label: 'Export' },
-      { key: 'preview', label: 'Plan preview' },
-      ...(!layerMode ? [{ key: 'log' as const, label: 'Traffic log' }] : []),
+      { key: 'rules', label: `${t('Rules')} (${table.rules.length})` },
+      { key: 'outputs', label: `${t('Outputs')} (${table.outputs.length})` },
+      { key: 'presets', label: t('Presets') },
+      { key: 'import', label: t('Import') },
+      { key: 'export', label: t('Export') },
+      { key: 'preview', label: t('Plan preview') },
+      ...(!layerMode ? [{ key: 'log' as const, label: t('Traffic log') }] : []),
     ],
     tab,
     setTab,
@@ -396,10 +398,10 @@ export default function RuleTableEditor({
               setRule({ conditions: { ...selectedRule!.conditions, [key]: event.target.value } })
             }
           >
-            <option value="">Any network</option>
+            <option value="">{t('Any network')}</option>
             <option value="tcp">TCP</option>
             <option value="udp">UDP</option>
-            <option value="tcp,udp">TCP and UDP</option>
+            <option value="tcp,udp">{t('TCP and UDP')}</option>
           </select>
         ) : list || key === 'attrs' ? (
           <textarea
@@ -455,7 +457,9 @@ export default function RuleTableEditor({
     >
       <div className="rule-editor-titlebar">
         <div>
-          <h2 id="rule-editor-title">Routing filter · {node.data.label}</h2>
+          <h2 id="rule-editor-title">
+            {t('Routing filter')} · {node.data.label}
+          </h2>
           {graph.edges.some(
             (edge) =>
               edge.source === node.id &&
@@ -468,7 +472,12 @@ export default function RuleTableEditor({
             </p>
           )}
         </div>
-        <button className="icon-button" aria-label="Close editor" disabled={saving} onClick={close}>
+        <button
+          className="icon-button"
+          aria-label={t('Close editor')}
+          disabled={saving}
+          onClick={close}
+        >
           <X size={18} />
         </button>
       </div>
@@ -482,11 +491,11 @@ export default function RuleTableEditor({
                   <div className="rule-list-tools">
                     <button
                       className="icon-button"
-                      aria-label="Add rule"
+                      aria-label={t('Add rule')}
                       title={
                         poolManaged
                           ? 'Add regular rule · applying changes to Pool rules pauses updates'
-                          : 'Add rule'
+                          : t('Add rule')
                       }
                       onClick={() => addRule()}
                       disabled={table.rules.length >= 128}
@@ -495,7 +504,7 @@ export default function RuleTableEditor({
                     </button>
                     <button
                       className="icon-button"
-                      aria-label="Move rule up"
+                      aria-label={t('Move rule up')}
                       disabled={!canMove(index - 1)}
                       onClick={() => move(selectedRule!.id, index - 1)}
                     >
@@ -503,7 +512,7 @@ export default function RuleTableEditor({
                     </button>
                     <button
                       className="icon-button"
-                      aria-label="Move rule down"
+                      aria-label={t('Move rule down')}
                       disabled={!canMove(index + 1)}
                       onClick={() => move(selectedRule!.id, index + 1)}
                     >
@@ -511,7 +520,7 @@ export default function RuleTableEditor({
                     </button>
                     <button
                       className="icon-button"
-                      aria-label="Duplicate rule"
+                      aria-label={t('Duplicate rule')}
                       disabled={!selectedRule || table.rules.length >= 128}
                       onClick={() => addRule(selectedRule)}
                     >
@@ -519,7 +528,7 @@ export default function RuleTableEditor({
                     </button>
                     <button
                       className="icon-button"
-                      aria-label="Delete rule"
+                      aria-label={t('Delete rule')}
                       title={
                         selectedRule?.source
                           ? 'Delete rule · source rules may return on update; disable a rule to keep it off'
@@ -572,7 +581,7 @@ export default function RuleTableEditor({
                     selected={selected}
                     onSelect={setSelected}
                     onMove={move}
-                    empty="No rules yet. All traffic follows the default output."
+                    empty={t('No rules yet. All traffic follows the default output.')}
                     entries={table.rules.map((rule, order) => ({
                       ...rule,
                       summary: [
@@ -599,14 +608,14 @@ export default function RuleTableEditor({
                   />
                   <details className="rule-list-footer">
                     <summary>
-                      Unmatched traffic{' '}
+                      {t('Unmatched traffic')}{' '}
                       <span>
                         {table.outputs.find((output) => output.id === table.defaultOutput)?.name ||
                           'Choose an output…'}
                       </span>
                     </summary>
                     <label className="editor-field">
-                      <span>Default output</span>
+                      <span>{t('Default output')}</span>
                       <select
                         className="text-control"
                         data-diagnostic-field="defaultOutput"
@@ -616,7 +625,7 @@ export default function RuleTableEditor({
                         }
                       >
                         {!hasOutput(table.defaultOutput) && (
-                          <option value="">Choose an output…</option>
+                          <option value="">{t('Choose an output…')}</option>
                         )}
                         {outputOptions}
                       </select>
@@ -666,7 +675,7 @@ export default function RuleTableEditor({
                             }))
                           }
                         >
-                          <option value="">Unmatched traffic</option>
+                          <option value="">{t('Unmatched traffic')}</option>
                           {outputOptions}
                         </select>
                       </label>
@@ -767,7 +776,7 @@ export default function RuleTableEditor({
                           )}
                           <div className="editor-two-fields">
                             <label className="editor-field">
-                              <span>Rule name</span>
+                              <span>{t('Rule name')}</span>
                               <input
                                 className="text-control"
                                 data-diagnostic-field="name"
@@ -783,7 +792,7 @@ export default function RuleTableEditor({
                                 checked={selectedRule.enabled}
                                 onChange={(event) => setRule({ enabled: event.target.checked })}
                               />{' '}
-                              Rule enabled
+                              {t('Rule enabled')}
                             </label>
                           </div>
                           {unavailable.has(selectedRule.id) && (
@@ -793,7 +802,7 @@ export default function RuleTableEditor({
                             </p>
                           )}
                           <label className="editor-field">
-                            <span>Send to output</span>
+                            <span>{t('Send to output')}</span>
                             <select
                               className="text-control"
                               data-diagnostic-field="output"
@@ -801,13 +810,13 @@ export default function RuleTableEditor({
                               onChange={(event) => setRule({ output: event.target.value })}
                             >
                               {!hasOutput(selectedRule.output) && (
-                                <option value="">Choose an output…</option>
+                                <option value="">{t('Choose an output…')}</option>
                               )}
                               {outputOptions}
                             </select>
                           </label>
                           <div className="editor-section-heading">
-                            Conditions
+                            {t('Conditions')}
                             <small>
                               Match destinations below; all additional conditions must also match.
                             </small>
@@ -847,7 +856,7 @@ export default function RuleTableEditor({
                             {routingConditionFields
                               .slice(0, 2)
                               .map((field) =>
-                                conditionField(field.key, field.label, field.hint, field.list),
+                                conditionField(field.key, t(field.label), field.hint, field.list),
                               )}
                             {(!sharedOnly ||
                               selectedRule.applications?.length ||
@@ -925,7 +934,7 @@ export default function RuleTableEditor({
                           {routingConditionFields
                             .slice(2, 5)
                             .map((field) =>
-                              conditionField(field.key, field.label, field.hint, field.list),
+                              conditionField(field.key, t(field.label), field.hint, field.list),
                             )}
                           <details className="editor-advanced">
                             <summary>Source, identity & advanced conditions</summary>
@@ -939,15 +948,15 @@ export default function RuleTableEditor({
                                     selectedRule.conditions[field.key]),
                               )
                               .map((field) =>
-                                conditionField(field.key, field.label, field.hint, field.list),
+                                conditionField(field.key, t(field.label), field.hint, field.list),
                               )}
                           </details>
                         </div>
                       </>
                     ) : (
                       <div className="rule-detail-empty">
-                        <h3>One node, many rules.</h3>
-                        <p>Add a rule, choose its conditions, then pick a named output.</p>
+                        <h3>{t('One node, many rules.')}</h3>
+                        <p>{t('Add a rule, choose its conditions, then pick a named output.')}</p>
                       </div>
                     )}
                   </div>
@@ -959,8 +968,8 @@ export default function RuleTableEditor({
                   <h3>Outputs</h3>
                   <button
                     className="icon-button"
-                    aria-label="Add output"
-                    title="Add output"
+                    aria-label={t('Add output')}
+                    title={t('Add output')}
                     onClick={addOutput}
                     disabled={fixedOutputs || table.outputs.length >= 128}
                   >
@@ -1085,7 +1094,7 @@ export default function RuleTableEditor({
       <div className="rule-editor-footer">
         {errors.length > 0 && <span>{errors.length} issue(s) to correct</span>}
         <button className="secondary-button" disabled={saving} onClick={close}>
-          Cancel
+          {t('Cancel')}
         </button>
         <button
           className="primary-button"
@@ -1116,7 +1125,7 @@ export default function RuleTableEditor({
             })
           }
         >
-          {saving ? 'Saving…' : 'Apply changes'}
+          {saving ? t('Saving…') : t('Apply changes')}
         </button>
       </div>
     </dialog>

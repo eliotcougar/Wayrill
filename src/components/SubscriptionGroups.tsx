@@ -1,3 +1,4 @@
+import { useLanguage } from '../language';
 import { ownValue } from '@wayrill/core/xrayJson';
 import { useDeferredValue, useMemo, useState } from 'react';
 import { RefreshCw } from 'lucide-react';
@@ -54,6 +55,7 @@ export default function SubscriptionGroups({
       : minutes % 60 === 0
         ? `${minutes / 60} h`
         : `${minutes} min`;
+  const { t } = useLanguage();
   const [query, setQuery] = useState('');
   const term = useDeferredValue(query.trim().toLocaleLowerCase());
   const filtered = useMemo(
@@ -80,13 +82,13 @@ export default function SubscriptionGroups({
   const time = (value: number | null) =>
     value ? new Date(value).toLocaleString() : 'Never refreshed';
   return (
-    <section aria-label="Subscription groups" className="subscription-groups">
+    <section aria-label={t('Subscription groups')} className="subscription-groups">
       <div className="form-row subscription-group-tools">
         <label>
-          Find group
+          {t('Find group')}
           <input
             className="text-control"
-            aria-label="Find subscription group"
+            aria-label={t('Find subscription group')}
             value={query}
             onChange={(event) => {
               setQuery(event.target.value);
@@ -101,7 +103,7 @@ export default function SubscriptionGroups({
           title="Refresh all URL groups, including paused groups"
           onClick={onRefreshAll}
         >
-          <RefreshCw size={14} /> Refresh all
+          <RefreshCw size={14} /> {t('Refresh all')}
         </button>
       </div>
       {progress && busy && (
@@ -131,17 +133,17 @@ export default function SubscriptionGroups({
                 </span>
                 <span>
                   {group.maintenancePaused
-                    ? 'Automatic maintenance paused'
+                    ? t('Automatic maintenance paused')
                     : [
                         group.url && settings.autoRefresh
                           ? `Refresh every ${interval(settings.refreshMinutes)}`
-                          : 'Manual refresh',
-                        settings.removeUnreachable ? 'Remove unreachable after loading' : '',
+                          : t('Manual refresh'),
+                        settings.removeUnreachable ? t('Remove unreachable after loading') : '',
                       ]
                         .filter(Boolean)
                         .join(' · ')}
                   {' · '}
-                  {group.url ? time(group.updatedAt) : 'File / pasted configurations'}
+                  {group.url ? time(group.updatedAt) : t('File / pasted configurations')}
                 </span>
                 {(problems[group.id] || status?.state === 'error') && (
                   <span className="stash-problem" role="alert">
@@ -156,36 +158,36 @@ export default function SubscriptionGroups({
                   disabled={busy}
                   onClick={(event) => onEdit(group, event.currentTarget)}
                 >
-                  Settings…
+                  {t('Settings…')}
                 </button>
                 <button
                   className="secondary-button"
                   disabled={busy || !canDownload || !group.url}
                   onClick={() => onRefresh(group)}
                 >
-                  <RefreshCw size={14} /> Refresh
+                  <RefreshCw size={14} /> {t('Refresh')}
                 </button>
                 <ActionMenu
                   label={`More actions for ${group.name}`}
                   items={[
                     {
                       label: group.maintenancePaused
-                        ? 'Resume automatic maintenance'
-                        : 'Pause automatic maintenance',
+                        ? t('Resume automatic maintenance')
+                        : t('Pause automatic maintenance'),
                       disabled: busy,
                       action: () => onPause(group),
                     },
                     {
-                      label: 'Retest group',
+                      label: t('Retest group'),
                       disabled: busy || !canTest || !group.entries.length,
                       action: () => onTest(group),
                     },
                     ...(cancellableGroup === group.id
-                      ? [{ label: 'Cancel current run', action: () => onCancel(group.id) }]
+                      ? [{ label: t('Cancel current run'), action: () => onCancel(group.id) }]
                       : []),
-                    { label: 'Export group…', disabled: busy, action: () => onExport(group) },
-                    { label: 'Update from file…', disabled: busy, action: () => onFile(group) },
-                    { label: 'Remove group…', disabled: busy, action: () => onRemove(group) },
+                    { label: t('Export group…'), disabled: busy, action: () => onExport(group) },
+                    { label: t('Update from file…'), disabled: busy, action: () => onFile(group) },
+                    { label: t('Remove group…'), disabled: busy, action: () => onRemove(group) },
                   ]}
                 />
               </div>
@@ -196,8 +198,8 @@ export default function SubscriptionGroups({
       {!filtered.length && (
         <p className="empty-state empty-state--centered">
           {groups.length > 1
-            ? 'No matching groups.'
-            : 'Add a subscription or import configurations to create a group.'}
+            ? t('No matching groups.')
+            : t('Add a subscription or import configurations to create a group.')}
         </p>
       )}
       <ResultPager

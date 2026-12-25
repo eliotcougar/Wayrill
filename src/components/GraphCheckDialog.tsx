@@ -1,3 +1,4 @@
+import { useLanguage } from '../language';
 import { useState } from 'react';
 import { AlertCircle, CheckCheck, ShieldCheck } from 'lucide-react';
 import type { GraphRuntimeActions } from '../createGraphRuntimeActions';
@@ -16,6 +17,7 @@ export default function GraphCheckDialog({
   onClose: () => void;
   onIssue: (issue: Diagnostic) => void;
 }) {
+  const { t } = useLanguage();
   const { checks, compiled, errors } = actions;
   const [validation, setValidation] = useState<{
     draft: typeof compiled;
@@ -41,18 +43,18 @@ export default function GraphCheckDialog({
   }
   return (
     <Dialog
-      title="Graph check"
+      title={t('Graph check')}
       onClose={onClose}
       footer={
         <>
           {result?.status === 'passed' && (
             <span className="graph-check-status" role="status">
-              Xray validation passed.
+              {t('Xray validation passed.')}
             </span>
           )}
           {result?.status === 'failed' && (
             <span className="graph-check-status" role="alert">
-              Validation failed.
+              {t('Validation failed.')}
             </span>
           )}
           <button
@@ -62,10 +64,10 @@ export default function GraphCheckDialog({
             onClick={() => void validate()}
           >
             <ShieldCheck size={16} />
-            {result?.status === 'validating' ? 'Validating…' : 'Validate'}
+            {result?.status === 'validating' ? t('Validating…') : t('Validate')}
           </button>
           <button className="secondary-button" onClick={onClose}>
-            Close
+            {t('Close')}
           </button>
         </>
       }
@@ -77,12 +79,12 @@ export default function GraphCheckDialog({
         {errors.length ? <AlertCircle size={26} /> : <CheckCheck size={26} />}
         <h3>
           {checks.pending
-            ? 'Checking graph…'
+            ? t('Checking graph…')
             : errors.length
               ? `${errors.length} ${errors.length === 1 ? 'error' : 'errors'}`
               : warnings
                 ? `Checks passed · ${warnings} ${warnings === 1 ? 'warning' : 'warnings'}`
-                : 'Graph checks passed'}
+                : t('Graph checks passed')}
         </h3>
       </div>
       {!checks.pending && <DiagnosticList issues={checks.issues} onIssue={onIssue} />}
