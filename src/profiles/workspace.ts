@@ -1,5 +1,7 @@
 import { settingText } from '@wayrill/core/settings';
+import { suffixedName } from '../text';
 import { isOutboundKind } from '../graph/outbounds';
+import { conflictingOutboundEdit } from '../graph/editorDraft';
 import { preparedEntry, profileNode, samePreparedDefinition } from '../graph/composites';
 import { jsonEqual } from '../graph/xrayJson';
 import { applyStashedEntry } from './graph';
@@ -79,6 +81,7 @@ export function syncGraphEdits(
 ) {
   const oldNodes = new Map(before.nodes.map((n) => [n.id, n]));
   const edits = new Map<string, { node: RuleNode; link: StashLink; previous?: StashEntry }>();
+  const forks = new Map<string, StashLink>();
   // Assign links before snapshotting so a chain can refer to a later node.
   const nodes = after.nodes.map((node) => {
     if (!isOutboundKind(node.data.kind)) return node;
@@ -89,7 +92,12 @@ export function syncGraphEdits(
     if (previous && (!old?.data.stashLink || linkKey(old.data.stashLink) !== linkKey(link)))
       return node;
     if (!changed && (previous || !adopt)) return node;
+    // All instances detached by one conflicting edit still share a definition.
+    const origin = !link && old?.data.stashLink ? linkKey(old.data.stashLink) : undefined;
+    const fork = origin ? forks.get(origin) : undefined;
+    if (fork) return { ...node, data: { ...node.data, stashLink: fork } };
     const nextLink = previous ? link : { groupId: DEFAULT_GROUP_ID, entryId: crypto.randomUUID() };
+    if (origin) forks.set(origin, nextLink);
     edits.set(linkKey(nextLink), { node, link: nextLink, previous });
     return previous ? node : { ...node, data: { ...node.data, stashLink: nextLink } };
   });
@@ -129,6 +137,12 @@ function derivedPreparedChange(previous: StashEntry, next: StashEntry): boolean 
     return false;
   }
 }
+function detachedData(data: RuleNodeData) {
+  const copy = { ...data };
+  delete copy.stashLink;
+  return copy;
+}
+
 /** Library-origin changes update only linked nodes; missing entries detach, retaining the last draft. */
 export function syncStashEdits(
   graph: GraphState,
@@ -162,9 +176,7 @@ export function syncStashEdits(
   if (!detached.size) return next;
   const nodes = next.nodes.map((node) => {
     if (!detached.has(node.id)) return node;
-    const data = { ...node.data };
-    delete data.stashLink;
-    return { ...node, data };
+    return { ...node, data: detachedData(node.data) };
   });
   return { ...next, nodes };
 }
@@ -194,6 +206,13 @@ export function rebaseGraphDraft(
       const old = originals.get(node.id),
         fresh = refreshed.get(node.id);
       if (!old || !fresh) return node;
+      // Inline edits finish on blur. Detach so syncGraphEdits saves the entire
+      // edit separately instead of writing it over a refreshed connection.
+      if (conflictingOutboundEdit(old.data, node.data, fresh.data)) {
+        const data = detachedData(node.data);
+        data.label = suffixedName(data.label, ' (local edit)');
+        return { ...node, data };
+      }
       return {
         ...node,
         data: {

@@ -1,5 +1,23 @@
 import { jsonEqual, jsonRecord } from './xrayJson';
-import type { GraphState } from './types';
+import { resolveGraph } from './defaults';
+import { isOutboundKind } from '@wayrill/core/profileImport';
+import type { GraphState, RuleNodeData } from './types';
+
+/** Settings and native configuration together describe one endpoint and its credentials. */
+export function conflictingOutboundEdit(
+  before: RuleNodeData,
+  draft: RuleNodeData,
+  latest: RuleNodeData,
+) {
+  if (!isOutboundKind(before.kind)) return false;
+  const same = (a: RuleNodeData, b: RuleNodeData) =>
+    a.kind === b.kind &&
+    jsonEqual(a.settings, b.settings) &&
+    jsonEqual(a.native, b.native) &&
+    jsonEqual(a.overrides ?? [], b.overrides ?? []) &&
+    jsonEqual(a.stashLink, b.stashLink);
+  return !same(before, draft) && !same(before, latest) && !same(draft, latest);
+}
 
 const conflict = (): never => {
   throw new Error(
@@ -60,14 +78,22 @@ export function commitEditorDraft(
   draft: GraphState,
   latest: GraphState,
 ): GraphState {
-  const { nodes: oldNodes, edges: oldEdges, ...oldFields } = before;
-  const { nodes: draftNodes, edges: draftEdges, ...draftFields } = draft;
-  const { nodes: currentNodes, edges: currentEdges, ...currentFields } = latest;
+  const metadata = ({ nodes: _nodes, edges: _edges, ...rest }: GraphState) => rest;
+  const merged = fields(metadata(before), metadata(draft), metadata(latest));
+  // Materialize inherited values against the same defaults on all three sides.
+  // Changing a global default does not edit every server that inherits it.
+  const nodes = (graph: GraphState) =>
+    graph.defaults &&
+    merged.defaults &&
+    !jsonEqual(graph.defaults.settings, merged.defaults.settings)
+      ? resolveGraph({ ...graph, defaults: merged.defaults }).nodes
+      : graph.nodes;
   return {
-    ...fields(oldFields, draftFields, currentFields),
-    nodes: rows(oldNodes, draftNodes, currentNodes, (before, draft, latest) => {
+    ...merged,
+    nodes: rows(nodes(before), nodes(draft), nodes(latest), (before, draft, latest) => {
       if (before.data.kind !== latest.data.kind && !jsonEqual(before.data, draft.data)) conflict();
+      if (conflictingOutboundEdit(before.data, draft.data, latest.data)) conflict();
     }),
-    edges: rows(oldEdges, draftEdges, currentEdges),
+    edges: rows(before.edges, draft.edges, latest.edges),
   };
 }

@@ -4,13 +4,45 @@ import { readProxyChain } from '../graph/proxyChains';
 import type { GraphState } from '../graph/types';
 import type { Profile, Stash } from './import';
 
+type Reference = (groupId: string, entryId?: string) => void;
+
+/** Export follows live subscriptions. Restore must also remap references embedded
+ * in frozen membership snapshots, even if the subscription has since changed. */
+export function visitProfileReferences(
+  profile: Profile,
+  onReference: Reference,
+  scope: 'live' | 'stored',
+  depth = 0,
+) {
+  if (depth >= 16 || (profile.kind !== 'policy-group' && profile.kind !== 'proxy-chain')) return;
+  const reference = (ref: PolicyReference) => {
+    if (ref.type !== 'profile') return;
+    if (ref.source) onReference(ref.source.groupId, ref.source.entryId);
+    visitProfileReferences(ref.profile, onReference, scope, depth + 1);
+  };
+  const data = { ...profile, label: '', description: '' };
+  if (profile.kind === 'proxy-chain') {
+    for (const step of readProxyChain(data).steps) reference(step.outbound);
+    return;
+  }
+  // Older profiles can omit the default policy, which has no Stash links.
+  if (!Object.hasOwn(profile.settings, 'sources')) return;
+  const sources = readPolicySources(data);
+  for (const ref of sources.manual) reference(ref);
+  if (sources.fallback) reference(sources.fallback);
+  for (const sub of sources.subscriptions) {
+    onReference(sub.groupId);
+    if (scope === 'stored') sub.entries.forEach(reference);
+  }
+}
+
 /** Include referenced entries and complete dynamic subscription pools, not unrelated groups. */
 export function graphDependencies(
   graph: GraphState,
   stash: Stash,
   wholeGroups = new Set<string>(),
   profiles: readonly Profile[] = [],
-  onReference?: (groupId: string, entryId?: string) => void,
+  onReference?: Reference,
 ): Stash {
   const groups = new Map(stash.groups.map((g) => [g.id, g]));
   const selected = new Map<string, Set<string>>();
@@ -26,26 +58,13 @@ export function graphDependencies(
       if ((entryId !== undefined && row.id !== entryId) || ids.has(row.id)) continue;
       ids.add(row.id);
       if (row.profile) visit(row.profile);
-      if (row.draft) visit({ kind: row.draft.kind, settings: row.draft.settings });
+      if (row.draft) visit(row.draft);
     }
   };
-  const reference = (ref: PolicyReference, depth: number) => {
-    if (ref.type !== 'profile') return;
-    if (ref.source) entry(ref.source.groupId, ref.source.entryId);
-    visit(ref.profile, depth);
-  };
-  const visit = (profile: Profile, depth = 0) => {
-    if (visited.has(profile) || depth >= 16) return;
+  const visit = (profile: Profile) => {
+    if (visited.has(profile)) return;
     visited.add(profile);
-    const data = { ...profile, label: '', description: '' };
-    if (profile.kind === 'policy-group') {
-      const sources = readPolicySources(data);
-      for (const ref of sources.manual) reference(ref, depth + 1);
-      if (sources.fallback) reference(sources.fallback, depth + 1);
-      for (const sub of sources.subscriptions) entry(sub.groupId);
-    } else if (profile.kind === 'proxy-chain') {
-      for (const step of readProxyChain(data).steps) reference(step.outbound, depth + 1);
-    }
+    visitProfileReferences(profile, entry, 'live');
   };
   for (const group of [...wholeGroups]) entry(group);
   for (const profile of profiles) visit(profile);

@@ -10,7 +10,13 @@ import {
   recordOrEmpty as record,
 } from './graph/xrayJson';
 import { policyProfileId } from './graph/profileIdentity';
-import { parseStash, serializeStash, validateStash } from './profiles/import';
+import {
+  MAX_ENTRIES,
+  MAX_STASH_GROUPS,
+  parseStash,
+  serializeStash,
+  validateStash,
+} from './profiles/import';
 import { THEME_STORAGE_KEY } from './theme';
 import type { SettingDefinition } from './graph/types';
 
@@ -198,7 +204,7 @@ function graph(value: unknown, direction: Direction) {
 function stash(value: unknown, direction: Direction): unknown {
   if (direction === 'read' && record(value).version === 4) return value;
   const native = direction === 'write' ? parseStash(JSON.stringify(value)) : value;
-  if (!jsonRecord(native) || !jsonArray(native.groups) || native.groups.length > 500)
+  if (!jsonRecord(native) || !jsonArray(native.groups) || native.groups.length > MAX_STASH_GROUPS)
     throw new Error('Invalid backup Stash.');
   let count = 0;
   const result = {
@@ -206,7 +212,7 @@ function stash(value: unknown, direction: Direction): unknown {
     groups: native.groups.map((group) => {
       if (!jsonRecord(group) || !jsonArray(group.entries))
         throw new Error('Invalid backup subscription.');
-      if ((count += group.entries.length) > 50000)
+      if ((count += group.entries.length) > MAX_ENTRIES)
         throw new Error('The Stash supports 50,000 entries.');
       return {
         ...group,

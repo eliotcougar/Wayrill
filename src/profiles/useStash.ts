@@ -15,7 +15,7 @@ import {
   seedStashSerialization,
   stashByteLength,
   MAX_STASH,
-  MAX_ENTRIES,
+  checkStashCapacity,
   type ImportResult,
   type Stash,
   type StashGroup,
@@ -146,11 +146,7 @@ export default function useStash(initial?: Stash, blocked = false) {
     if (!storage.ready) throw new Error('Protected stash is not available.');
     const next = transform(current.current);
     if (next === current.current) return next;
-    if (
-      next.groups.length > 500 ||
-      next.groups.reduce((n, g) => n + g.entries.length, 0) > MAX_ENTRIES
-    )
-      throw new Error('The stash supports 500 subscription groups and 50,000 outbounds total.');
+    checkStashCapacity(next.groups);
     if (stashByteLength(next) > MAX_STASH) throw new Error('The stash exceeds 64 MiB.');
     commit(next);
     return next;

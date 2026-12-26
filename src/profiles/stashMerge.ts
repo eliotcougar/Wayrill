@@ -1,89 +1,168 @@
-import { parseStash, serializeStash, type Stash, type ImportResult } from './import';
+import {
+  parseStash,
+  serializeStash,
+  type Stash,
+  type ImportResult,
+  type StashEntry,
+  type StashGroup,
+} from './import';
 import { policyProfileId } from '../graph/profileIdentity';
-import { maintenanceDefaults } from './subscriptionState';
+import { jsonEqual } from '../graph/xrayJson';
+import { maintenanceDefaults, type SubscriptionMaintenance } from './subscriptionState';
 
-const same = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b);
-const record = (value: unknown): value is Record<string, unknown> =>
-  !!value && typeof value === 'object' && !Array.isArray(value);
-
-/** Apply local edits to the latest library, retaining concurrent maintenance.
- * IDs, rather than array positions, identify groups and entries. Conflicting
- * edits are never resolved by replacing an entire stale library.
- */
-function merge(base: unknown, local: unknown, remote: unknown, path: string): unknown {
-  if (same(local, base)) return remote;
-  if (same(remote, base) || same(local, remote)) return local;
-  if (path.endsWith('.health') && local === undefined) return undefined;
-  if (path.endsWith('.health') || path.endsWith('.lastTestAt') || path.endsWith('.testCycleAt'))
-    return remote;
-  if (record(base) && record(local) && record(remote)) {
-    return Object.fromEntries(
-      [...new Set([...Object.keys(base), ...Object.keys(local), ...Object.keys(remote)])]
-        .map((key) => [key, merge(base[key], local[key], remote[key], `${path}.${key}`)])
-        .filter(([, value]) => value !== undefined),
-    );
-  }
-  if (
-    (path === 'stash.groups' || path.endsWith('.entries')) &&
-    Array.isArray(base) &&
-    Array.isArray(local) &&
-    Array.isArray(remote)
-  ) {
-    const index = (rows: unknown[]) =>
-      new Map(
-        rows.map((row) => {
-          if (!record(row) || typeof row.id !== 'string')
-            throw new Error('Invalid library identity.');
-          return [row.id, row] as const;
-        }),
-      );
-    const [b, l, r] = [index(base), index(local), index(remote)];
-    const unchangedOrder = same([...b.keys()], [...l.keys()]);
-    const order = [
-      ...new Set(unchangedOrder ? [...r.keys(), ...l.keys()] : [...l.keys(), ...r.keys()]),
-    ];
-    return order.flatMap((id) => {
-      const original = b.get(id),
-        edited = l.get(id),
-        latest = r.get(id);
-      // A lock clicked while maintenance was running must protect the version
-      // the user saw, just as a lock saved before the refresh would.
-      if (
-        path.endsWith('.entries') &&
-        original &&
-        edited?.locked &&
-        !original.locked &&
-        !same(original.profile, latest?.profile)
-      ) {
-        return latest
-          ? [
-              edited,
-              {
-                ...latest,
-                id: crypto.randomUUID(),
-                sourceCopyOf: id,
-                locked: false,
-                starred: undefined,
-              },
-            ]
-          : [edited];
-      }
-      const value = merge(b.get(id), l.get(id), r.get(id), `${path}[${id}]`);
-      return value === undefined ? [] : [value];
-    });
-  }
+function conflict(): never {
   throw new Error(
     'The same subscription item changed in the service. Reload it before saving; your edits were preserved.',
   );
 }
 
-export function mergeStashDocuments(base: string, local: string, remote: string): string {
-  if (local === base) return remote;
-  if (remote === base || local === remote) return local;
-  const original = parseStash(base),
-    edited = parseStash(local);
-  const merged = merge(original, edited, parseStash(remote), 'stash');
-  const stash = parseStash(JSON.stringify(merged));
+function choose<T>(base: T, local: T, remote: T, onConflict: () => T = conflict): T {
+  if (jsonEqual(local, base)) return remote;
+  if (jsonEqual(remote, base) || jsonEqual(local, remote)) return local;
+  return onConflict();
+}
+
+function fields<T extends object>(base: T, local: T, remote: T) {
+  return <K extends keyof T>(key: K, onConflict?: () => T[K]) =>
+    choose(base[key], local[key], remote[key], onConflict);
+}
+
+// Entries and groups have stable IDs. Keep provider order unless the user changed it.
+function mergeRows<T extends { id: string }>(
+  base: T[],
+  local: T[],
+  remote: T[],
+  combine: (before: T, edited: T, latest: T | undefined) => T[],
+): T[] {
+  const index = (rows: T[]) => new Map(rows.map((row) => [row.id, row]));
+  const before = index(base),
+    edits = index(local),
+    current = index(remote);
+  const unchangedOrder = jsonEqual([...before.keys()], [...edits.keys()]);
+  const order = new Set(
+    unchangedOrder ? [...current.keys(), ...edits.keys()] : [...edits.keys(), ...current.keys()],
+  );
+  return [...order].flatMap((id) => {
+    const original = before.get(id),
+      edited = edits.get(id),
+      latest = current.get(id);
+    if (jsonEqual(original, edited)) return latest ? [latest] : [];
+    if (jsonEqual(original, latest) || jsonEqual(edited, latest)) return edited ? [edited] : [];
+    if (!original || !edited) return conflict();
+    return combine(original, edited, latest);
+  });
+}
+
+// Only these attributes are independent. An executable profile, its editor draft
+// and its source text must always come from the same author.
+function connection({
+  name: _name,
+  starred: _starred,
+  locked: _locked,
+  retained: _retained,
+  health: _health,
+  ...definition
+}: StashEntry) {
+  return definition;
+}
+
+function mergeEntry(
+  base: StashEntry,
+  local: StashEntry,
+  remote: StashEntry | undefined,
+  copyId: () => string,
+): StashEntry[] {
+  // A second editor may have locked the version it saw in the meantime.
+  // Neither replace that version nor turn it into an unlocked provider copy.
+  if (
+    remote?.locked &&
+    !base.locked &&
+    (local.locked || !jsonEqual(connection(base), connection(local))) &&
+    !jsonEqual(connection(local), connection(remote))
+  )
+    return conflict();
+  // A new lock protects the connection the user saw. Keep a concurrent
+  // provider replacement separately, just as a refresh after the lock would.
+  if (local.locked && !base.locked) {
+    if (!remote) return [local];
+    // For an unsupported item the raw source is its only definition.
+    const replacement = remote.profile ?? remote.raw;
+    if (
+      !jsonEqual(base.profile ?? base.raw, replacement) &&
+      !jsonEqual(local.profile ?? local.raw, replacement)
+    )
+      return [
+        local,
+        { ...remote, id: copyId(), sourceCopyOf: base.id, locked: false, starred: undefined },
+      ];
+  }
+  if (!remote) return conflict();
+  const field = fields(base, local, remote);
+  return [
+    {
+      ...choose(connection(base), connection(local), connection(remote)),
+      name: field('name'),
+      starred: field('starred'),
+      locked: field('locked'),
+      retained: field('retained'),
+      health: field('health', () => local.health && remote.health),
+    },
+  ];
+}
+
+function subscriptionSource({ url, headers, userAgent, allowHttp }: StashGroup) {
+  return { url, headers, userAgent, allowHttp };
+}
+
+function mergeMaintenance(
+  base?: SubscriptionMaintenance,
+  local?: SubscriptionMaintenance,
+  remote?: SubscriptionMaintenance,
+) {
+  return choose(base, local, remote, () => {
+    if (!base || !local || !remote) return conflict();
+    const field = fields(base, local, remote);
+    return {
+      autoRefresh: field('autoRefresh'),
+      refreshMinutes: field('refreshMinutes'),
+      removeUnreachable: field('removeUnreachable'),
+      maxRetries: field('maxRetries'),
+      viaProxy: field('viaProxy'),
+    };
+  });
+}
+
+function mergeGroup(
+  base: StashGroup,
+  local: StashGroup,
+  remote: StashGroup | undefined,
+  copyId: () => string,
+): StashGroup[] {
+  if (!remote) return conflict();
+  const field = fields(base, local, remote);
+  const entries = mergeRows(base.entries, local.entries, remote.entries, (b, l, r) =>
+    mergeEntry(b, l, r, copyId),
+  );
+  return [
+    {
+      id: base.id,
+      ...choose(subscriptionSource(base), subscriptionSource(local), subscriptionSource(remote)),
+      name: field('name'),
+      maintenance: mergeMaintenance(base.maintenance, local.maintenance, remote.maintenance),
+      maintenancePaused: field('maintenancePaused'),
+      lastTestAt: field('lastTestAt', () => remote.lastTestAt),
+      testCycleAt: field('testCycleAt', () => remote.testCycleAt),
+      updatedAt: field('updatedAt'),
+      entries,
+    },
+  ];
+}
+
+function mergeStash(original: Stash, edited: Stash, current: Stash, copyId: () => string): Stash {
+  const groups = mergeRows(original.groups, edited.groups, current.groups, (b, l, r) =>
+    mergeGroup(b, l, r, copyId),
+  );
+  const stash = parseStash(JSON.stringify({ ...current, groups }));
   const before = new Map(original.groups.map((group) => [group.id, group]));
   const changes = new Map(edited.groups.map((group) => [group.id, group]));
   for (const group of stash.groups) {
@@ -101,16 +180,26 @@ export function mergeStashDocuments(base: string, local: string, remote: string)
       )
         delete entry.health;
   }
-  return serializeStash(stash);
+  return stash;
 }
 
-/** Resolve a lost save reply using the same merge rules as the service. */
+export function mergeStashDocuments(base: string, local: string, remote: string): string {
+  if (local === base) return remote;
+  if (remote === base || local === remote) return local;
+  return serializeStash(
+    mergeStash(parseStash(base), parseStash(local), parseStash(remote), () => crypto.randomUUID()),
+  );
+}
+
+/** A replay that needs to invent a provider copy cannot prove a save succeeded. */
 export function confirmStashSave(base: string, local: string, remote: string) {
-  const current = serializeStash(parseStash(remote));
-  if (current === serializeStash(parseStash(local))) return 'applied';
+  const current = parseStash(remote),
+    edited = parseStash(local);
+  if (jsonEqual(current, edited)) return 'applied';
   try {
-    if (mergeStashDocuments(base, local, current) === current) return 'applied';
-    if (mergeStashDocuments(local, base, current) === current) return 'not-applied';
+    const original = parseStash(base);
+    if (jsonEqual(mergeStash(original, edited, current, conflict), current)) return 'applied';
+    if (jsonEqual(mergeStash(edited, original, current, conflict), current)) return 'not-applied';
   } catch {
     // A changed authored field is a real conflict, not evidence of cancellation.
   }

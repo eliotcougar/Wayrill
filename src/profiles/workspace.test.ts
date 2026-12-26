@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { makeNode } from '../graph/catalog';
 import { factoryDefaults } from '../graph/defaults';
-import { updateGraphNode } from '../graph/model';
+import { parseGraph, serializeGraph, updateGraphNode } from '../graph/model';
 import { createPolicyExample } from '../graph/policyExample';
 import { importProfiles, mergeImport, parseStash, serializeStash, type Stash } from './import';
 import {
@@ -11,7 +11,7 @@ import {
   lockStashEntry,
   stashRows,
 } from './stashModel';
-import { syncGraphEdits, syncStashEdits } from './workspace';
+import { rebaseGraphDraft, syncGraphEdits, syncStashEdits } from './workspace';
 import { applyStashedProfile } from './graph';
 import type { GraphState } from '../graph/types';
 const empty = (): Stash => ({
@@ -34,6 +34,43 @@ function setup() {
   };
   return syncGraphEdits(before, { ...before, nodes: [node] }, empty());
 }
+it('keeps an inline credential edit separate from a simultaneous provider change', () => {
+  const { graph: start, stash } = setup();
+  const original = start.nodes[0].data.stashLink!;
+  const graph = applyStashedProfile(
+    start,
+    findStashEntry(stash, original)!,
+    { x: 600, y: 80 },
+    undefined,
+    original,
+  );
+  const draft = structuredClone(graph);
+  draft.nodes[0].data.label = 'x'.repeat(114) + '🚀'.repeat(7);
+  Object.assign(draft.nodes[0].data.settings, {
+    auth: 'password',
+    username: 'alice',
+    password: 'local',
+  });
+  const refreshed = structuredClone(graph);
+  refreshed.nodes[0].data.settings.address = 'new.example.net';
+  const latest = syncGraphEdits(graph, refreshed, stash);
+  const saved = syncGraphEdits(
+    latest.graph,
+    rebaseGraphDraft(graph, syncGraphEdits(graph, draft, stash).graph, latest.graph),
+    latest.stash,
+  );
+  const fork = saved.graph.nodes[0].data.stashLink!;
+  const restored = parseGraph(serializeGraph(saved.graph));
+  expect(restored.nodes[0].data.label).toBe('x'.repeat(114) + ' (local edit)');
+  expect(fork).not.toEqual(original);
+  expect(saved.graph.nodes[1].data.stashLink).toEqual(fork);
+  expect(saved.stash.groups[0].entries).toHaveLength(2);
+  expect(findStashEntry(saved.stash, original)).toEqual(findStashEntry(latest.stash, original));
+  expect(findStashEntry(saved.stash, fork)?.profile?.settings).toMatchObject({
+    address: 'old.example.net',
+    password: 'local',
+  });
+});
 describe('Shared outbound definitions', () => {
   it('shares edits across copies while preserving tags, positions, selection and incoming wires', () => {
     let { graph, stash } = setup();

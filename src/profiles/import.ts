@@ -63,6 +63,16 @@ export interface Stash {
   groups: StashGroup[];
 }
 export type ImportResult = ProfileImportResult<StashGroup>;
+export const MAX_STASH_GROUPS = 500;
+
+export function checkStashCapacity(groups: readonly StashGroup[]) {
+  const entries = groups.reduce((count, group) => count + group.entries.length, 0);
+  if (groups.length > MAX_STASH_GROUPS || entries > MAX_ENTRIES)
+    throw new Error(
+      `This would create ${groups.length} groups and ${entries.toLocaleString('en-US')} entries. ` +
+        `Stash supports ${MAX_STASH_GROUPS} groups and ${MAX_ENTRIES.toLocaleString('en-US')} entries. Remove unused groups or entries first.`,
+    );
+}
 const str = (x: unknown) => (typeof x === 'string' ? x : '');
 const json = (x: unknown) => JSON.stringify(x);
 function checked(kind: ProfileKind, settings: Record<string, SettingValue>): Profile {
@@ -139,7 +149,7 @@ export function validateStash(
     value.format === 'wayrill.stash' &&
     value.version === 4 &&
     jsonArray(value.groups) &&
-    value.groups.length <= 500
+    value.groups.length <= MAX_STASH_GROUPS
   ) {
     decodeStashGroups(value.groups);
     value.version = 3;
@@ -148,7 +158,7 @@ export function validateStash(
     value.format !== 'wayrill.stash' ||
     value.version !== 3 ||
     !jsonArray(value.groups) ||
-    value.groups.length > 500
+    value.groups.length > MAX_STASH_GROUPS
   )
     throw new Error('Unsupported stash file.');
   const ids = new Set<string>();
@@ -363,6 +373,22 @@ function reconcileEntries(
       .map((e) => (e.locked || e.manual || e.retained ? e : { ...e, retained: true })),
   ];
 }
+/** Keep the editable and executable forms of a copied connection in the same library. */
+export function remapStashEntry(
+  entry: StashEntry,
+  groupIds: ReadonlyMap<string, string>,
+): StashEntry {
+  if (!groupIds.size) return entry;
+  const { profile, draft } = entry;
+  return {
+    ...entry,
+    ...(profile ? { profile: remapPreparedSubscriptions(profile, groupIds) } : {}),
+    ...(draft
+      ? { draft: { ...draft, settings: remapPreparedSubscriptions(draft, groupIds).settings } }
+      : {}),
+  };
+}
+
 export function mergeImport(
   stash: Stash,
   result: ImportResult,
@@ -411,8 +437,7 @@ export function mergeImport(
       }),
     ];
   }
-  if (groups.length > 500 || groups.reduce((n, g) => n + g.entries.length, 0) > MAX_ENTRIES)
-    throw new Error('The stash supports 500 groups and 50,000 entries total.');
+  checkStashCapacity(groups);
   // Every kind has a real subscription/manual-group owner. Imported group IDs
   // are remapped recursively inside prepared definitions and their edit drafts.
   const newIds = new Set(result.groups.map((g) => groupIds.get(g.id)).filter(Boolean));
@@ -425,21 +450,7 @@ export function mergeImport(
             ...(g.id !== DEFAULT_GROUP_ID && g.name === 'Default'
               ? { name: 'Default (imported)' }
               : {}),
-            entries: g.entries.map((e) => {
-              const profile = e.profile && remapPreparedSubscriptions(e.profile, groupIds);
-              const draft = e.draft && {
-                ...e.draft,
-                settings: remapPreparedSubscriptions(
-                  { kind: e.draft.kind, settings: e.draft.settings },
-                  groupIds,
-                ).settings,
-              };
-              return {
-                ...e,
-                ...(profile ? { profile } : {}),
-                ...(draft ? { draft } : {}),
-              };
-            }),
+            entries: g.entries.map((entry) => remapStashEntry(entry, groupIds)),
           },
     );
   const next: Stash = { format: 'wayrill.stash', version: 3, groups };

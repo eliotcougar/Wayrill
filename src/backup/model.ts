@@ -1,13 +1,14 @@
 import { isProfileNode } from '@wayrill/core/profileImport';
-import { graphDependencies } from '../profiles/workspaceDependencies';
+import { suffixedName } from '../text';
+import { graphDependencies, visitProfileReferences } from '../profiles/workspaceDependencies';
 import { appVersion } from '../version';
 import { parseGraph, toDocument, updateGraphNode } from '../graph/model';
 import { factoryDefaults } from '../graph/defaults';
-import { readRuleTable } from '../graph/rules';
-import { remapTrafficSource } from '../graph/trafficRuleSource';
+import { readRuleTable, type NamedOutput } from '../graph/rules';
+import { remapSourceOutputs } from '../graph/ruleSourceRemap';
 import { readDnsFilter } from '../graph/dns';
-import { remapDnsSource } from '../graph/dnsRuleSource';
 import { remapPreparedSubscriptions } from '../graph/composites';
+import { stableProfileKey } from '../graph/profileIdentity';
 import { clearNodePosition } from '../graph/placement';
 import {
   stringArray,
@@ -17,7 +18,15 @@ import {
   checkJson,
   parseJson,
 } from '../graph/xrayJson';
-import { parseStash, serializeStash, type Stash } from '../profiles/import';
+import {
+  checkStashCapacity,
+  MAX_STASH_GROUPS,
+  parseStash,
+  remapStashEntry,
+  serializeStash,
+  type Stash,
+  type StashGroup,
+} from '../profiles/import';
 import { syncGraphEdits, syncStashEdits } from '../profiles/workspace';
 import { validatePreferences, type Preferences } from './preferences';
 import type { GraphDocument, GraphState, RuleNodeData } from '../graph/types';
@@ -91,7 +100,7 @@ export function validateContent(value: unknown): BackupContent {
     const dependency = loadStash(value.linkedStash.document);
     const partialGroups = value.linkedStash.partialGroups;
     if (
-      partialGroups.length > 500 ||
+      partialGroups.length > MAX_STASH_GROUPS ||
       partialGroups.some((id) => !dependency.groups.some((g) => g.id === id))
     )
       throw new Error('Invalid partial dependency groups.');
@@ -134,7 +143,6 @@ export function createContent(
   return validateContent(content);
 }
 
-/** Conflicting identities are forked as whole groups, keeping references unambiguous. */
 function dependencyBundle(graph: GraphState, stash: Stash) {
   const whole = new Set<string>();
   const dependencies = graphDependencies(graph, stash, whole);
@@ -143,54 +151,142 @@ function dependencyBundle(graph: GraphState, stash: Stash) {
     partialGroups: dependencies.groups.filter((g) => !whole.has(g.id)).map((g) => g.id),
   };
 }
-function mergeStash(current: Stash, incoming: Stash, partialGroups: ReadonlySet<string>) {
-  const mapping = new Map<string, string>();
-  const byId = new Map(current.groups.map((g) => [g.id, g]));
-  const compatible = (group: Stash['groups'][number]) => {
-    const previous = byId.get(group.id);
-    if (!previous || jsonEqual(previous, group)) return true;
-    if (
-      !partialGroups.has(group.id) ||
-      !jsonEqual({ ...previous, entries: [] }, { ...group, entries: [] })
-    )
-      return false;
-    const entries = new Map(previous.entries.map((e) => [e.id, e]));
-    return group.entries.every((e) => jsonEqual(entries.get(e.id), e));
-  };
-  const conflict = incoming.groups.some((g) => !compatible(g));
-  for (const group of incoming.groups) {
-    const previous = byId.get(group.id);
-    // Fork colliding groups together: an unchanged parent's references must
-    // follow a restored child rather than the current child's definition.
-    mapping.set(group.id, previous && conflict ? crypto.randomUUID() : group.id);
+
+// A graph-only backup may deliberately omit unreferenced entries from a group.
+function compatibleGroup(previous: StashGroup, group: StashGroup, partial: boolean) {
+  if (!partial) return jsonEqual(previous, group);
+  if (!jsonEqual({ ...previous, entries: [] }, { ...group, entries: [] })) return false;
+  const entries = new Map(previous.entries.map((e) => [e.id, e]));
+  return group.entries.every((e) => jsonEqual(entries.get(e.id), e));
+}
+
+function groupParents(groups: StashGroup[]) {
+  const parents = new Map<string, Set<StashGroup>>();
+  for (const group of groups) {
+    const record = (child: string) => {
+      const owners = parents.get(child) ?? new Set<StashGroup>();
+      owners.add(group);
+      parents.set(child, owners);
+    };
+    for (const { profile, draft } of group.entries) {
+      if (profile) visitProfileReferences(profile, record, 'stored');
+      if (draft) visitProfileReferences(draft, record, 'stored');
+    }
   }
-  const added = incoming.groups
-    .filter((g) => mapping.get(g.id) !== g.id || !byId.has(g.id))
-    .map((g) => ({
-      ...g,
-      id: mapping.get(g.id)!,
-      name: mapping.get(g.id) === g.id ? g.name : `${g.name.slice(0, 116)} (restored)`,
-      entries: g.entries.map((e) => ({
-        ...e,
-        ...(e.profile ? { profile: remapPreparedSubscriptions(e.profile, mapping) } : {}),
-        ...(e.draft
-          ? {
-              draft: {
-                ...e.draft,
-                settings: remapPreparedSubscriptions(
-                  { kind: e.draft.kind, settings: e.draft.settings },
-                  mapping,
-                ).settings,
-              },
-            }
-          : {}),
-      })),
-    }));
+  return parents;
+}
+
+function restoredGroup(group: StashGroup, mapping: ReadonlyMap<string, string>): StashGroup {
+  if (!mapping.size) return group;
+  const id = mapping.get(group.id);
   return {
-    stash: added.length ? { ...current, groups: [...current.groups, ...added] } : current,
-    mapping,
+    ...group,
+    ...(id ? { id, name: suffixedName(group.name, ' (restored)') } : {}),
+    entries: group.entries.map((entry) => remapStashEntry(entry, mapping)),
   };
 }
+
+function restoreOrder(forks: Set<StashGroup>, parents: Map<string, Set<StashGroup>>) {
+  // Compare children first. A parent's saved copy number can differ from
+  // its children's after partial restores, local edits or deletions.
+  const unresolved = new Map<StashGroup, number>();
+  for (const group of forks) {
+    for (const parent of parents.get(group.id) ?? []) {
+      forks.add(parent);
+      unresolved.set(parent, (unresolved.get(parent) ?? 0) + 1);
+    }
+  }
+  const order = new Set([...forks].filter((group) => !unresolved.has(group)));
+  for (const group of order) {
+    for (const parent of parents.get(group.id) ?? []) {
+      const remaining = unresolved.get(parent)! - 1;
+      unresolved.set(parent, remaining);
+      if (!remaining) order.add(parent);
+    }
+  }
+  // Include cycles and their dependents last. They need provisional IDs.
+  for (const group of forks) order.add(group);
+  return order;
+}
+
+function restoreGroupIds(
+  byId: ReadonlyMap<string, StashGroup>,
+  incoming: Stash,
+  partialGroups: ReadonlySet<string>,
+  createdAt: string,
+) {
+  const shared = incoming.groups.filter((group) => byId.has(group.id));
+  const forks = new Set(
+    shared.filter(
+      (group) => !compatibleGroup(byId.get(group.id)!, group, partialGroups.has(group.id)),
+    ),
+  );
+  const mapping = new Map<string, string>();
+  if (!forks.size) return mapping;
+  const parents = groupParents(shared);
+  const pending = restoreOrder(forks, parents);
+
+  // Start with the most recent restore of each group. A parent can already
+  // point to the second copy of a child, even if the parent has only one.
+  const reserved = new Set(incoming.groups.map((g) => g.id));
+  const slots = new Map<string, { copies: { id: string; copy: number }[]; latest: number }>();
+  for (const id of byId.keys()) {
+    const match = /^(restored-[0-9a-f]+)(?:-(\d+))?$/.exec(id);
+    if (!match || reserved.has(id)) continue;
+    const base = match[1];
+    const copy = Number(match.at(2) ?? 1);
+    // Imported IDs need not be ours. Leave room to skip every occupied ID.
+    if (!Number.isSafeInteger(copy + byId.size + reserved.size + 1)) continue;
+    const slot = slots.get(base) ?? { copies: [], latest: 0 };
+    slot.copies.push({ id, copy });
+    slot.latest = Math.max(slot.latest, copy);
+    slots.set(base, slot);
+  }
+  for (const { copies } of slots.values()) copies.sort((a, b) => a.copy - b.copy);
+  function allocate(id: string) {
+    const base = 'restored-' + stableProfileKey(JSON.stringify([createdAt, id]));
+    const slot = slots.get(base);
+    let next = slot?.copies.pop()?.id;
+    if (!next) {
+      // A new copy must be tried first next time, even after older copies were deleted.
+      let copy = (slot?.latest ?? 0) + 1;
+      next = copy === 1 ? base : `${base}-${copy}`;
+      while (reserved.has(next) || byId.has(next)) next = `${base}-${++copy}`;
+    }
+    reserved.add(next);
+    mapping.set(id, next);
+  }
+  // Each move consumes a distinct occupied slot, even around a cycle.
+  for (const group of pending) allocate(group.id);
+  for (const group of pending) {
+    pending.delete(group);
+    const initial = mapping.get(group.id)!;
+    let previous = byId.get(initial);
+    while (previous && !jsonEqual(previous, restoredGroup(group, mapping))) {
+      allocate(group.id);
+      previous = byId.get(mapping.get(group.id)!);
+    }
+    if (mapping.get(group.id) !== initial)
+      for (const parent of parents.get(group.id) ?? []) pending.add(parent);
+  }
+  return mapping;
+}
+
+function mergeStash(
+  current: Stash,
+  incoming: Stash,
+  partialGroups: ReadonlySet<string>,
+  createdAt: string,
+) {
+  const byId = new Map(current.groups.map((g) => [g.id, g]));
+  const mapping = restoreGroupIds(byId, incoming, partialGroups, createdAt);
+  const additions = incoming.groups.filter((g) => !byId.has(mapping.get(g.id) ?? g.id));
+  if (!additions.length) return { stash: current, mapping };
+  checkStashCapacity([...current.groups, ...additions]);
+  const added = additions.map((group) => restoredGroup(group, mapping));
+  return { stash: { ...current, groups: [...current.groups, ...added] }, mapping };
+}
+
 function mapGraph(graph: GraphState, mapping: Map<string, string>): GraphState {
   return {
     ...graph,
@@ -212,6 +308,35 @@ function mapGraph(graph: GraphState, mapping: Map<string, string>): GraphState {
       },
     })),
   };
+}
+
+function restoredOutputIds(old: NamedOutput[], incoming: NamedOutput[], dns: boolean) {
+  // The permanent DNS fallback has a role, never a name-based identity.
+  const key = (port: NamedOutput) =>
+    dns && 'fallback' in port && port.fallback ? null : port.name;
+  const existing = new Map(old.map((port) => [port.id, key(port)]));
+  const exact = new Set(
+    incoming.filter((port) => existing.get(port.id) === key(port)).map((port) => port.id),
+  );
+  const mapping = new Map<string, string>();
+  for (const port of incoming) {
+    if (exact.has(port.id)) {
+      mapping.set(port.id, port.id);
+      continue;
+    }
+    const sameRole = (other: NamedOutput) => !exact.has(other.id) && key(other) === key(port);
+    const candidates = old.filter(sameRole);
+    if (candidates.length > 1 || (candidates.length === 1 && incoming.filter(sameRole).length > 1))
+      throw new Error(
+        `Ambiguous output “${port.name}”. Give the outputs distinct names before restoring.`,
+      );
+    // A reused ID with a different role must not inherit the previous wire.
+    mapping.set(
+      port.id,
+      candidates.at(0)?.id ?? (existing.has(port.id) ? crypto.randomUUID() : port.id),
+    );
+  }
+  return mapping;
 }
 
 function restoreFilter(graph: GraphState, data: RuleNodeData, targetId?: string): GraphState {
@@ -236,48 +361,25 @@ function restoreFilter(graph: GraphState, data: RuleNodeData, targetId?: string)
   const target = graph.nodes.find((n) => n.id === targetId);
   if (!target || target.data.kind !== data.kind)
     throw new Error('Choose an existing filter of the same type.');
-  const outputs = (settings: RuleNodeData['settings']) =>
-    data.kind === 'routing-filter'
-      ? readRuleTable(settings).outputs
-      : readDnsFilter(settings).outputs;
-  const old = outputs(target.data.settings),
-    used = new Set<string>(),
-    mapping = new Map<string, string>();
-  const next = outputs(data.settings).map((output, i) => {
-    const match = old.find(
-      (o) =>
-        !used.has(o.id) &&
-        (('fallback' in output && output.fallback && 'fallback' in o && o.fallback) ||
-          o.name === output.name),
-    );
-    let id = match?.id ?? output.id;
-    if (used.has(id) || (!match && old.some((o) => o.id === id)))
-      id = `restored-${i}-${crypto.randomUUID()}`;
-    used.add(id);
-    mapping.set(output.id, id);
-    return { ...output, id };
-  });
-  const settings: RuleNodeData['settings'] = { ...data.settings, outputs: JSON.stringify(next) };
-  const rules = (
-    data.kind === 'routing-filter'
-      ? readRuleTable(data.settings).rules
-      : readDnsFilter(data.settings).rules
-  ).map((r) => ({ ...r, output: mapping.get(r.output) ?? r.output }));
-  settings.rules = JSON.stringify(rules);
-  if (data.kind === 'routing-filter') {
-    const table = remapTrafficSource(readRuleTable(data.settings), mapping);
-    settings.rules = JSON.stringify(table.rules);
-    settings.ruleSource = table.source ? JSON.stringify(table.source) : '';
+  const dns = data.kind === 'dns-routing-filter';
+  const read = dns ? readDnsFilter : readRuleTable;
+  const incoming = read(data.settings);
+  const mapping = restoredOutputIds(read(target.data.settings).outputs, incoming.outputs, dns);
+  const table = remapSourceOutputs(incoming, mapping);
+  const outputs = table.outputs.map((output) => ({ ...output, id: mapping.get(output.id)! }));
+  const settings: RuleNodeData['settings'] = {
+    ...data.settings,
+    outputs: JSON.stringify(outputs),
+    rules: JSON.stringify(table.rules),
+    ruleSource: table.source ? JSON.stringify(table.source) : '',
+  };
+  if ('defaultOutput' in table) {
     settings.defaultOutput = mapping.get(table.defaultOutput)!;
     if (table.tunAmbiguity)
       settings.tunAmbiguity = JSON.stringify({
         ...table.tunAmbiguity,
         output: mapping.get(table.tunAmbiguity.output) ?? '',
       });
-  } else {
-    const filter = remapDnsSource(readDnsFilter(data.settings), mapping);
-    settings.rules = JSON.stringify(filter.rules);
-    settings.ruleSource = filter.source ? JSON.stringify(filter.source) : '';
   }
   const restored = updateGraphNode(graph, targetId, { ...data, settings });
   return { ...restored, nodes: restored.nodes.map((n) => ({ ...n, selected: n.id === targetId })) };
@@ -311,9 +413,10 @@ export function prepareRestore(
         stash,
         library,
         new Set(restoringStash ? [] : dependency?.partialGroups),
+        content.createdAt,
       );
       stash = merged.stash;
-      if (restoringGraph) graph = mapGraph(graph, merged.mapping);
+      if (restoringGraph && merged.mapping.size) graph = mapGraph(graph, merged.mapping);
     }
   }
   if (selection.filters && content.filters) {
