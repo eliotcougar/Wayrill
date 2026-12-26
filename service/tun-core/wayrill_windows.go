@@ -79,59 +79,100 @@ const wayrillRequestAuthDomain = "wayrill-tun-attribution-request-v1\x00"
 const wayrillResponseAuthDomain = "wayrill-tun-attribution-response-v1\x00"
 const wayrillRoutingIdentityDomain = "wayrill-tun-routing-identity-v1\x00"
 
-// Failure closes this flow before dispatch; it must not masquerade as an empty
-// process identity and accidentally select the ordinary unmatched route.
-func wayrillProcessIdentity(ctx context.Context, source, destination net.Destination, inbound *session.Inbound) (string, error) {
-	// A shared client's translated source can look like a local socket.
-	// Its private adapter channel is authoritative, even with host TUN active.
-	if inbound != nil && sharedInbound(inbound.Tag) {
-		inbound.WayrillShared = true
-		return "", nil
+// Each inbound owns one immutable launch configuration. The packet stack
+// shares it with UDP revalidation, never the observations of a live socket.
+type wayrillAttribution struct {
+	shared   bool
+	prefix   netip.Prefix
+	endpoint string
+	secret   [32]byte
+	width    int
+	natTag   string
+	suffix   string
+}
+
+func loadWayrillAttribution(tag string) (wayrillAttribution, error) {
+	var m wayrillAttribution
+	// The dedicated sharing channel is authoritative even if a translated
+	// source looks local or the host observer is unavailable.
+	if sharedInbound(tag) {
+		m.shared = true
+		return m, nil
 	}
-	endpoint := os.Getenv("WAYRILL_TUN_METADATA")
-	if endpoint == "" {
-		return "", nil
+	raw := os.Getenv("WAYRILL_TUN_METADATA")
+	if raw == "" {
+		return m, nil
 	}
-	parts := strings.Split(endpoint, "|")
-	if len(parts) > 2 {
-		return "", fmt.Errorf("invalid TUN shared scope")
-	}
-	fields := strings.Split(parts[0], ":")
-	width := 0
-	var secret [32]byte
-	if parts[0] != "" {
-		if (len(fields) != 4 && len(fields) != 5) || fields[0] != "127.0.0.1" || len(fields[2]) != 64 || (len(fields) == 5 && fields[4] != "wr-n" && fields[4] != "wayrill-runtime-nat") {
-			return "", fmt.Errorf("invalid TUN attribution endpoint")
-		}
-		var err error
-		secret, err = decodeWayrillHex32(fields[2])
-		if err != nil {
-			return "", fmt.Errorf("invalid TUN attribution endpoint")
-		}
-		width, err = strconv.Atoi(fields[3])
-		if err != nil || width < 1 || width > 192 {
-			return "", fmt.Errorf("invalid TUN attribution width")
-		}
-	}
-	if len(parts) == 2 {
-		prefix, err := netip.ParsePrefix(parts[1])
+	local, scope, scoped := strings.Cut(raw, "|")
+	if scoped {
+		prefix, err := netip.ParsePrefix(scope)
 		if err != nil || prefix.Bits() != 64 || !prefix.Addr().Is6() || prefix.Addr().As16()[0] != 0xfd || prefix != prefix.Masked() {
-			return "", fmt.Errorf("invalid TUN shared scope")
+			return m, fmt.Errorf("invalid TUN shared scope")
 		}
+		m.prefix = prefix
+		if local == "" {
+			return m, nil
+		}
+	}
+
+	fields := strings.Split(local, ":")
+	if (len(fields) != 4 && len(fields) != 5) || fields[0] != "127.0.0.1" {
+		return m, fmt.Errorf("invalid TUN attribution endpoint")
+	}
+	port, err := strconv.ParseUint(fields[1], 10, 16)
+	if err != nil || port == 0 {
+		return m, fmt.Errorf("invalid TUN attribution port")
+	}
+	secret, err := decodeWayrillHex32(fields[2])
+	if err != nil {
+		return m, fmt.Errorf("invalid TUN attribution endpoint")
+	}
+	width, err := strconv.Atoi(fields[3])
+	if err != nil || width < 1 || width > 192 {
+		return m, fmt.Errorf("invalid TUN attribution width")
+	}
+	if len(fields) == 5 {
+		if fields[4] != "wr-n" && fields[4] != "wayrill-runtime-nat" {
+			return m, fmt.Errorf("invalid TUN NAT tag")
+		}
+		m.natTag = fields[4]
+	}
+	m.endpoint = fields[0] + ":" + fields[1]
+	m.secret = secret
+	m.width = width
+	identity := wayrillMAC(secret, wayrillRoutingIdentityDomain)
+	m.suffix = hex.EncodeToString(identity[:24])
+	return m, nil
+}
+
+func (m *wayrillAttribution) sharedClient(source net.Destination) bool {
+	if !source.Address.Family().IsIP() {
+		return false
+	}
+	src, ok := netip.AddrFromSlice(source.Address.IP())
+	return ok && m.prefix.Contains(src.Unmap()) && src != m.prefix.Addr() && src != m.prefix.Addr().Next()
+}
+
+// A failed observation must never degrade to an ordinary unmatched route.
+func (m *wayrillAttribution) identity(ctx context.Context, source, destination net.Destination, inbound *session.Inbound) (string, error) {
+	if m.shared {
+		if inbound != nil {
+			inbound.WayrillShared = true
+		}
+		return "", nil
+	}
+	if m.prefix.IsValid() {
 		if source.Address == nil {
 			return "", fmt.Errorf("missing TUN source")
 		}
-		if source.Address.Family().IsIP() {
-			src, ok := netip.AddrFromSlice(source.Address.IP())
-			if ok && prefix.Contains(src.Unmap()) && src != prefix.Addr() && src != prefix.Addr().Next() {
-				if inbound != nil {
-					inbound.WayrillShared = true
-				}
-				return "wr-ics6", nil
+		if m.sharedClient(source) {
+			if inbound != nil {
+				inbound.WayrillShared = true
 			}
+			return "wr-ics6", nil
 		}
 	}
-	if parts[0] == "" {
+	if m.endpoint == "" {
 		return "", nil
 	}
 
@@ -152,13 +193,12 @@ func wayrillProcessIdentity(ctx context.Context, source, destination net.Destina
 		DestinationPort:         uint16(destination.Port),
 		IncludeApplicationProof: inbound != nil,
 	}
-	addr := strings.Join(fields[:2], ":")
 	var response wayrillIdentity
 	var err error
 	if batcher, ok := ctx.Value(wayrillUDPBatchKey{}).(*wayrillUDPBatcher); ok && network == "udp" {
-		response, err = batcher.lookup(ctx, addr, secret, request)
+		response, err = batcher.lookup(ctx, m.endpoint, m.secret, request)
 	} else {
-		err = wayrillAttributionExchange(ctx, addr, secret, request, func(reader *bufio.Reader, auth wayrillResponseAuthenticator) error {
+		err = wayrillAttributionExchange(ctx, m.endpoint, m.secret, request, func(reader *bufio.Reader, auth wayrillResponseAuthenticator) error {
 			return readWayrillIdentity(reader, auth, &response)
 		})
 	}
@@ -166,7 +206,7 @@ func wayrillProcessIdentity(ctx context.Context, source, destination net.Destina
 		return "", fmt.Errorf("TUN flow attribution unresolved: %w", err)
 	}
 	value := response.Mask
-	if len(value) != width || strings.Trim(value, "0123456789abcdef") != "" {
+	if len(value) != m.width || strings.Trim(value, "0123456789abcdef") != "" {
 		return "", fmt.Errorf("invalid TUN attribution response")
 	}
 	if response.Origin != nil {
@@ -179,8 +219,8 @@ func wayrillProcessIdentity(ctx context.Context, source, destination net.Destina
 		if inbound != nil {
 			// Change routing context only; the packet stack retains NAT wire endpoints.
 			inbound.Source = net.Destination{Network: source.Network, Address: net.IPAddress(origin.Unmap().AsSlice()), Port: net.Port(response.Origin.SourcePort)}
-			if len(fields) == 5 {
-				inbound.Tag = fields[4]
+			if m.natTag != "" {
+				inbound.Tag = m.natTag
 			}
 		}
 		return "wr-nat", nil
@@ -191,8 +231,7 @@ func wayrillProcessIdentity(ctx context.Context, source, destination net.Destina
 	if inbound != nil && destination.Network == net.Network_UDP {
 		inbound.WayrillUDPOwner = response.UDPOwner
 	}
-	routingIdentity := wayrillMAC(secret, wayrillRoutingIdentityDomain)
-	return "wr-" + value + "-" + hex.EncodeToString(routingIdentity[:24]), nil
+	return "wr-" + value + "-" + m.suffix, nil
 }
 
 func wayrillMAC(secret [32]byte, domain string, fields ...[]byte) [32]byte {

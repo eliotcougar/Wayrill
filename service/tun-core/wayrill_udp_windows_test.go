@@ -120,7 +120,7 @@ func TestWayrillUDPDirectKeepsSocketWhenAliasesAreEvicted(t *testing.T) {
 				}
 				return nil
 			})
-			flows := newWayrillUDPFlows()
+			flows := newWayrillUDPFlows(&wayrillAttribution{})
 			flowHandler.wayrill = flows
 			defer flows.close()
 			src := net.UDPDestination(net.ParseAddress("10.90.0.1"), 53001)
@@ -221,7 +221,7 @@ func TestWayrillUDPDirectKeepsSocketWhenAliasesAreEvicted(t *testing.T) {
 type udpTestErrors chan error
 
 func TestWayrillUDPDequeueRequiresCurrentDestinationOwnership(t *testing.T) {
-	flows := newWayrillUDPFlows()
+	flows := newWayrillUDPFlows(&wayrillAttribution{})
 	defer flows.close()
 	src := net.UDPDestination(net.ParseAddress("192.0.2.1"), 5000)
 	primary := net.UDPDestination(net.ParseAddress("192.0.2.2"), 5001)
@@ -249,7 +249,7 @@ func TestWayrillUDPDequeueRequiresCurrentDestinationOwnership(t *testing.T) {
 }
 
 func TestWayrillUDPForwardedReplyExpiryAndAccounting(t *testing.T) {
-	flows := newWayrillUDPFlows()
+	flows := newWayrillUDPFlows(&wayrillAttribution{})
 	t.Cleanup(flows.close)
 	src := net.UDPDestination(net.ParseAddress("192.0.2.1"), 5555)
 	primary := net.UDPDestination(net.ParseAddress("198.51.100.1"), 9000)
@@ -411,7 +411,7 @@ func TestWayrillUDPVLESSKeepsDestinationAndXUDPPolicy(t *testing.T) {
 			failures := make(udpTestErrors, 1)
 			handler := newUDPTestHandler(t, session.TrackedConnectionError(context.Background(), failures), config)
 			flowHandler := newUdpConnectionHandler(handler.HandleConnection, func([]byte, net.Destination, net.Destination) error { return nil })
-			flowHandler.wayrill = newWayrillUDPFlows()
+			flowHandler.wayrill = newWayrillUDPFlows(&wayrillAttribution{})
 			defer flowHandler.wayrill.close()
 			src := net.UDPDestination(net.ParseAddress("10.90.0.1"), 53001)
 			send := func(target net.Destination) {
@@ -496,7 +496,7 @@ func listenWayrillUDPEcho(t *testing.T) *stdnet.UDPConn {
 }
 
 func TestWayrillUDPRejectsRepliesFromRetiredFlow(t *testing.T) {
-	flows := newWayrillUDPFlows()
+	flows := newWayrillUDPFlows(&wayrillAttribution{})
 	t.Cleanup(flows.close)
 	src := net.UDPDestination(net.ParseAddress("192.0.2.2"), 53001)
 	dst := net.UDPDestination(net.ParseAddress("198.51.100.8"), 443)
@@ -641,13 +641,18 @@ func TestWayrillUDPDispatchUsesAttributedRoute(t *testing.T) {
 	if err := d.Init(&dispatcher.Config{}, om, r, udpTestPolicy{}, nil); err != nil {
 		t.Fatal(err)
 	}
-	h := &Handler{ctx: ctx, config: &Config{}, dispatcher: d, tag: "tun",
+	metadata, err := loadWayrillAttribution("tun")
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := &Handler{ctx: ctx, config: &Config{}, dispatcher: d, tag: "tun", metadata: metadata,
 		sniffingRequest: session.SniffingRequest{Enabled: true, OverrideDestinationForProtocol: []string{"fakedns"}}}
 	s, err := NewStack(ctx, StackOptions{MTU: 1500}, h)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer s.Close()
+	t.Setenv("WAYRILL_TUN_METADATA", "invalid-after-start")
 	worker := s.(*stack).udp
 	replies := 0
 	worker.writePacket = func([]byte, net.Destination, net.Destination) error {

@@ -92,10 +92,12 @@ type wayrillUDPFlows struct {
 	queuedBytes atomic.Int64
 	closed      bool
 	attribution *wayrillUDPBatcher
+	metadata    *wayrillAttribution
 }
 
-func newWayrillUDPFlows() *wayrillUDPFlows {
+func newWayrillUDPFlows(metadata *wayrillAttribution) *wayrillUDPFlows {
 	return &wayrillUDPFlows{
+		metadata:    metadata,
 		flows:       make(map[udpFlowKey]*udpConn),
 		aliases:     make(map[udpFlowKey]*list.Element),
 		cones:       make(map[udpConeKey]*udpConn),
@@ -216,7 +218,7 @@ func (u *wayrillUDPFlows) refreshLocked(c *udpConn, key udpFlowKey, binding *way
 func (u *wayrillUDPFlows) verify(ctx context.Context, c *udpConn, key udpFlowKey, binding *wayrillUDPBinding, refresh *wayrillUDPRefresh) {
 	in := session.Inbound{Source: key.src}
 	observed := time.Now()
-	user, err := wayrillProcessIdentity(ctx, key.src, key.dst, &in)
+	user, err := u.metadata.identity(ctx, key.src, key.dst, &in)
 	u.mu.Lock()
 	defer u.mu.Unlock()
 	if binding.refresh != refresh {

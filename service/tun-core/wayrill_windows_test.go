@@ -83,6 +83,56 @@ func TestWayrillCaptureReportsReaderFailureOnlyWhileRunning(t *testing.T) {
 	}
 }
 
+func TestWayrillAttributionBelongsToInbound(t *testing.T) {
+	t.Setenv("WAYRILL_ICS_TAG", "ics")
+	t.Setenv("WAYRILL_TUN_METADATA", "|fd28:14:137::/64")
+	first, err := loadWayrillAttribution("local")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, port := range []string{"", "0", "65536", "http"} {
+		t.Setenv("WAYRILL_TUN_METADATA", "127.0.0.1:"+port+":"+strings.Repeat("a", 64)+":1")
+		if _, err := loadWayrillAttribution("local"); err == nil {
+			t.Fatalf("accepted invalid observer port %q", port)
+		}
+	}
+	shared, err := loadWayrillAttribution("ics")
+	if err != nil || !shared.shared {
+		t.Fatal("shared adapter depends on host metadata")
+	}
+	t.Setenv("WAYRILL_TUN_METADATA", "")
+	next, err := loadWayrillAttribution("local")
+	if err != nil {
+		t.Fatal(err)
+	}
+	src := net.UDPDestination(net.ParseAddress("fd28:14:137::2"), 53)
+	for _, check := range []struct {
+		metadata wayrillAttribution
+		email    string
+		shared   bool
+	}{
+		{first, "wr-ics6", true}, {next, "", false}, {shared, "", true},
+	} {
+		var in session.Inbound
+		email, err := check.metadata.identity(context.Background(), src, src, &in)
+		if err != nil || email != check.email || in.WayrillShared != check.shared {
+			t.Fatalf("unexpected classification: %q shared=%t err=%v", email, in.WayrillShared, err)
+		}
+	}
+}
+
+func wayrillProcessIdentity(ctx context.Context, source, destination net.Destination, inbound *session.Inbound) (string, error) {
+	var tag string
+	if inbound != nil {
+		tag = inbound.Tag
+	}
+	m, err := loadWayrillAttribution(tag)
+	if err != nil {
+		return "", err
+	}
+	return m.identity(ctx, source, destination, inbound)
+}
+
 func wayrillProcessEmail(ctx context.Context, source, destination net.Destination) (string, error) {
 	return wayrillProcessIdentity(ctx, source, destination, nil)
 }

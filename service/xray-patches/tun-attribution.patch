@@ -14,7 +14,27 @@ diff --git a/proxy/tun/handler.go b/proxy/tun/handler.go
 index 59b643b5d153..4bdfa0acca02 100644
 --- a/proxy/tun/handler.go
 +++ b/proxy/tun/handler.go
-@@ -122,12 +122,12 @@
+@@ -31,6 +31,7 @@
+ 	tun             Tun
+ 	policyManager   policy.Manager
+ 	dispatcher      routing.Dispatcher
++	metadata        wayrillAttribution
+ 	tag             string
+ 	sniffingRequest session.SniffingRequest
+ 	uplinkCounter   stats.Counter
+@@ -92,6 +93,11 @@
+ 	if inbound := session.InboundFromContext(ctx); inbound != nil {
+ 		t.tag = inbound.Tag
+ 	}
++	metadata, err := loadWayrillAttribution(t.tag)
++	if err != nil {
++		return err
++	}
++	t.metadata = metadata
+ 	if content := session.ContentFromContext(ctx); content != nil {
+ 		t.sniffingRequest = content.SniffingRequest
+ 	}
+@@ -122,12 +128,12 @@
  
  func (t *Handler) Start() error {
  	tunName := t.config.Name
@@ -33,11 +53,11 @@ index 59b643b5d153..4bdfa0acca02 100644
  		tunIndex, err := tunInterface.Index()
  		if err != nil {
  			_ = tunInterface.Close()
-@@ -231,6 +231,13 @@
+@@ -231,6 +237,13 @@
  		},
  	}
  
-+	email, err := wayrillProcessIdentity(ctx, source, destination, &inbound)
++	email, err := t.metadata.identity(ctx, source, destination, &inbound)
 +	if err != nil {
 +		errors.LogError(ctx, "TUN application attribution rejected connection: ", err)
 +		return

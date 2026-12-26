@@ -9,6 +9,6 @@ index 949efbadf7df..b3782617eaf0 100644
 -		s.icmp = newWayrillICMP(ctx, owner)
 +		s.icmp = newWayrillICMP(ctx, owner)
 +		s.onReadFailure = wayrillEndCapture
- 		s.udp.wayrill = newWayrillUDPFlows()
+ 		s.udp.wayrill = newWayrillUDPFlows(&owner.metadata)
  	}
  	return s, nil

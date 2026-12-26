@@ -301,7 +301,7 @@ index b6314bf..f6aa31c 100644
  	}
  	if owner, ok := handler.(*Handler); ok {
  		s.icmp = newWayrillICMP(ctx, owner)
-+		s.udp.wayrill = newWayrillUDPFlows()
++		s.udp.wayrill = newWayrillUDPFlows(&owner.metadata)
  	}
  	return s, nil
  }
