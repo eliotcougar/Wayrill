@@ -1613,6 +1613,62 @@
               "maximum": 18446744073709552000
             },
             "method": {
+              "const": "tun.sharing.health"
+            },
+            "params": {
+              "type": "object",
+              "properties": {},
+              "required": [],
+              "additionalProperties": false
+            }
+          },
+          "required": ["apiVersion", "id", "method"],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "apiVersion": {
+              "const": 1
+            },
+            "id": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 18446744073709552000
+            },
+            "method": {
+              "const": "tun.sharing.repair"
+            },
+            "params": {
+              "type": "object",
+              "properties": {
+                "expectedSession": {
+                  "type": "string",
+                  "pattern": "^[0-9a-f]{32}$"
+                },
+                "routeOnly": {
+                  "type": "boolean"
+                }
+              },
+              "required": ["expectedSession", "routeOnly"],
+              "additionalProperties": false
+            }
+          },
+          "required": ["apiVersion", "id", "method"],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "apiVersion": {
+              "const": 1
+            },
+            "id": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 18446744073709552000
+            },
+            "method": {
               "const": "tun.sharing.restore"
             },
             "params": {

@@ -107,6 +107,7 @@ pub(crate) fn requires_foreground(method: &str) -> bool {
                 | "resources.ensure"
                 | "resources.uploadCommit"
                 | "tun.sharing.keep"
+                | "tun.sharing.repair"
                 | "tun.sharing.restore"
                 | "tun.adapters.set"
                 | "tun.adapters.remove"

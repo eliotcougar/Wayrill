@@ -22,6 +22,7 @@ import {
   type SharingInspection,
 } from '../graph/internetSharing';
 import { serviceCall, errorText } from '../serviceClient';
+import SharingHealth from './SharingHealth';
 import type { GraphState, RuleNode } from '../graph/types';
 
 export function SharingRecovery({
@@ -270,6 +271,9 @@ export default function IcsEditor({
         </p>
       )}
       {value && <SharingRecovery sharing={value} refresh={sharing.refresh} />}
+      {value?.managed && !value.recoveryPending && (
+        <SharingHealth key={value.version} disabled={sharing.busy} />
+      )}
       {value?.ipv6Forwarding && (
         <p className="field-message">
           Host TUN manages IPv6 forwarding on {value.ipv6Forwarding.upstream}. Stop restores its

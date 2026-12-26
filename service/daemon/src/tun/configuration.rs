@@ -1,7 +1,7 @@
 //! Configuration proofs and stale-family cleanup for an already owned vNIC.
 use super::{
     address_prefix, interface_error, invalid, luid_id, network::ip, prefixes, routes_ready,
-    Adapters, Interface,
+    Adapter, Adapters, Interface,
 };
 use crate::native::MibTable;
 use serde::{Deserialize, Serialize};
@@ -139,6 +139,57 @@ pub(super) struct CaptureRoute {
     metric: u32,
 }
 impl CaptureRoute {
+    pub(super) fn sharing() -> Self {
+        Self::on_link(Ipv4Addr::UNSPECIFIED.into(), 0, 4096)
+    }
+
+    fn current(mut current: MIB_IPFORWARD_ROW2) -> Result<Option<MIB_IPFORWARD_ROW2>> {
+        // SAFETY: current holds a complete route key and is exclusively writable for the lookup.
+        let code = unsafe { GetIpForwardEntry2(&mut current) };
+        if matches!(code, ERROR_NOT_FOUND | ERROR_FILE_NOT_FOUND) {
+            return Ok(None);
+        }
+        checked(code, "Inspect owned TUN capture route")?;
+        Ok(Some(current))
+    }
+
+    // The sharing handoff can take seconds. Bind both the lookup and the
+    // create to the opened Wintun device, never a potentially reused index.
+    fn sharing_row(&self, adapter: &Adapter) -> MIB_IPFORWARD_ROW2 {
+        let mut row = self.row(0);
+        row.InterfaceLuid.Value = adapter.luid;
+        row
+    }
+
+    pub(super) fn present(&self, adapter: &Adapter) -> Result<bool> {
+        match Self::current(self.sharing_row(adapter))? {
+            None => Ok(false),
+            Some(row) if self.matches(&row) => Ok(true),
+            Some(_) => Err(ApiError::new(
+                "ICS_CONFLICT",
+                "The sharing route was changed outside Wayrill. Its settings were preserved.",
+            )),
+        }
+    }
+
+    pub(super) fn restore_missing(&self, adapter: &Adapter) -> Result<()> {
+        if !self.present(adapter)? {
+            let row = self.sharing_row(adapter);
+            // SAFETY: row is fully initialized for the verified, owned adapter. Create never
+            // overwrites a route installed by another owner between the read and the write.
+            let code = unsafe { CreateIpForwardEntry2(&row) };
+            if code != ERROR_OBJECT_ALREADY_EXISTS && code != 0 {
+                return Err(ApiError::io(
+                    "Restore ICS route",
+                    std::io::Error::from_raw_os_error(code as i32),
+                ));
+            }
+            if !self.present(adapter)? {
+                return Err(invalid("Windows did not retain the ICS route."));
+            }
+        }
+        Ok(())
+    }
     pub(super) fn valid(&self) -> bool {
         self.destination.is_ipv4() == self.next_hop.is_ipv4()
             && super::prefix(&format!("{}/{}", self.destination, self.prefix))
@@ -199,14 +250,9 @@ pub(super) fn capture_routes(settings: &Value) -> Result<Vec<CaptureRoute>> {
 }
 pub(super) fn retire_routes(index: u32, routes: &[CaptureRoute]) -> Result<()> {
     for route in routes {
-        let mut current = route.row(index);
-        // SAFETY: The row contains a complete route key and is exclusively writable until the
-        // lookup returns.
-        let code = unsafe { GetIpForwardEntry2(&mut current) };
-        if [ERROR_NOT_FOUND, ERROR_FILE_NOT_FOUND].contains(&code) {
+        let Some(current) = CaptureRoute::current(route.row(index))? else {
             continue;
-        }
-        checked(code, "Inspect owned TUN capture route")?;
+        };
         // External metric/protocol changes, different next hops and routes on
         // other interfaces never become ours just because a prefix matches.
         if route.matches(&current) {

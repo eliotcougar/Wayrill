@@ -75,6 +75,7 @@ when clients do receive synthetic addresses.
 | --- | --- |
 | Enable ICS TUN and Apply | Start Wayrill-managed sharing using the remembered pair. |
 | Apply a compatible change or Restart | Keep compatible sharing/adapters rather than briefly returning to native ICS. |
+| Repair Internet sharing | Reconnect Windows sharing to the same ICS TUN while keeping the forwarding guard in place. |
 | Disable/remove ICS TUN and Apply | Turn sharing off and remember the pair for later. |
 | Press Stop while ICS TUN is enabled | Restore the owned native IPv4 sharing pair. |
 | Press Stop with ICS TUN disabled | Leave sharing off. |
@@ -95,6 +96,10 @@ Shared IPv6 additionally needs a working dual-stack **host TUN**. The setup can
 stage one when required. The private adapter must have link-local IPv6, an MTU
 of at least 1280, and no conflicting non-link-local IPv6 network.
 
+Shared IPv4 enters ICS TUN. Shared IPv6 enters the host TUN, where the
+client prefix selects the shared device rules. The forwarding guard allows
+each family to reach only its assigned tunnel.
+
 Wayrill supplies an owned ULA `/64`, forwarding and router advertisements for
 SLAAC. DNS remains available through IPv4 DHCP. This mode does not supply DHCPv6,
 RDNSS, a delegated public prefix or NAT66. Clients must work with these
@@ -105,6 +110,40 @@ Returning to native ICS restores the IPv4 pair; Wayrill's IPv6 advertisements do
 not continue after handback.
 
 ## If sharing fails
+
+If the PC is online but a shared device is offline, open **Service → Status →
+Internet sharing diagnostics** while ICS TUN is running. The same controls are
+available in the ICS TUN editor. Check the LAN adapter, gateway, forwarding,
+tunnel route and traffic protection. The DHCP and DNS indicators show whether
+Windows sharing has the corresponding ports open. A listener alone cannot
+confirm that a client received a reply. Use **Refresh checks** to read the
+current state without interrupting the connection.
+
+Choose **Check traffic** and open a site or app on the device during the next
+ten seconds. Each adapter shows the unicast packets it received and sent
+during the check. These totals cover all shared devices.
+Discovery broadcasts such as a new DHCP request may be invisible here.
+The ICS TUN counters cover IPv4. A device using only IPv6 can leave them idle.
+If IPv4 LAN packets arrive but the tunnel stays idle, check the device's IP settings.
+If the tunnel is active in both directions, check the device's DNS settings
+and the traffic filter attached to ICS TUN.
+
+If only the IPv4 tunnel route is missing, choose **Restore IPv4 route…**.
+This keeps sharing connected. Wayrill checks again before making the change.
+If another problem has appeared, choose **Recheck status** to see the new
+diagnosis. A route repair never escalates to a full reconnect.
+
+If clients cannot obtain an address or forwarding still appears stuck, choose
+**Repair Internet sharing… → Repair now**. Shared devices briefly lose
+connectivity. Wayrill blocks forwarding from the LAN while it reconnects the
+same Windows sharing pair and restores a missing tunnel route. It keeps the
+current graph and the running core. Wait for the gateway, DHCP and DNS checks
+to finish. Collapsing the panel does not interrupt a repair.
+
+If the checks pass, reconnect any device that still has no address, then
+repeat the traffic check. If a check still fails, record the warning and
+the packet counts before trying again. **Stop** can restore native sharing, so avoid using it to
+troubleshoot a connection that must stay routed through Wayrill.
 
 Read the current stage in **Service → Status**, then inspect **Help → Application logs** with all
 sources and levels selected. Record which public/private adapters were intended

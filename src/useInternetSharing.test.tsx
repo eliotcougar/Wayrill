@@ -5,10 +5,10 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import useInternetSharing from './useInternetSharing';
 import { serviceCall } from './serviceClient';
 import type { SharingInspection } from './graph/internetSharing';
-vi.mock('./serviceClient', () => ({
+vi.mock('./serviceClient', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('./serviceClient')>()),
   desktopServiceAvailable: () => true,
   serviceCall: vi.fn(),
-  errorText: (error: { message: string }) => error.message,
 }));
 let root: Root, latest: ReturnType<typeof useInternetSharing>;
 const absent: SharingInspection = {

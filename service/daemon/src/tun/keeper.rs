@@ -1,7 +1,10 @@
 //! Own the public ICS adapter beyond the coordinator's lifetime. The only IPC is
 //! bounded inherited pipes; coordinator EOF suspends sharing before releasing it.
 //! No external command, path, driver operation or remote outbound is accepted.
-use super::{add_routes, clients, shared_gateway, sharing, wait_started, Adapter};
+use super::{
+    clients, configuration::CaptureRoute, shared_gateway, sharing, sharing_guard, wait_started,
+    Adapter,
+};
 use crate::native::{self, CoreProcess, Handle};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -427,7 +430,7 @@ impl Client {
         let duration = Duration::from_secs(match method {
             // Adapter reactivation, enumeration and worker startup can all
             // run before the first Windows sharing progress notification.
-            "start" | "replaceWorker" => 240,
+            "start" | "replaceWorker" | "repair" => 240,
             "stop" | "keep" => 90,
             _ => 25,
         });
@@ -488,6 +491,7 @@ fn retain_worker_settings(settings: &mut Value, previous: &Value, name: &str, up
 }
 
 struct Runtime {
+    session: String,
     sharing: sharing::Manager,
     adapter: Option<Adapter>,
     core: Option<CoreProcess>,
@@ -540,16 +544,8 @@ impl Runtime {
         let reused = adapter.prepare_configuration(&settings, false)?;
         let core = super::launch_adapter(&exe, &adapter, &settings, reused, packets, None, 0)?;
         wait_started(&core)?;
-        adapter.track_routes(vec![super::configuration::CaptureRoute::on_link(
-            "0.0.0.0".parse().unwrap(),
-            0,
-            4096,
-        )])?;
-        add_routes(
-            adapter.index,
-            &BTreeSet::from([("0.0.0.0".parse().unwrap(), 0)]),
-            4096,
-        )?;
+        adapter.track_routes(vec![CaptureRoute::sharing()])?;
+        CaptureRoute::sharing().restore_missing(&adapter)?;
         adapter.activate()?;
         let guid = adapter.guid.clone();
         // Publish ownership before the first native mutation. Any error retains live resources until Restore succeeds.
@@ -566,6 +562,66 @@ impl Runtime {
             .remember_configuration(&settings)?;
         self.settings = Some(settings);
         Ok(self.status())
+    }
+    fn health(&mut self, repair: Option<sharing::Repair>) -> Result<Value> {
+        if let Some(error) = &self.poll_failure {
+            return Err(error.clone());
+        }
+        let adapter = self
+            .adapter
+            .as_ref()
+            .ok_or_else(|| failure("Sharing adapter is unavailable."))?;
+        let core = self
+            .core
+            .as_ref()
+            .ok_or_else(|| failure("Sharing worker is unavailable."))?;
+        if core.exit_code()?.is_some() {
+            return Err(failure("Sharing worker has stopped."));
+        }
+        let Some(request) = repair else {
+            return Ok(self.sharing.health(adapter, false)?.report(&self.session));
+        };
+        if request.expected_session != self.session {
+            return Err(ApiError::new(
+                "ICS_STALE",
+                "Sharing has changed. Check its status before repairing it.",
+            ));
+        }
+        let _transaction = mutation_lock()?;
+        let before = self.sharing.health(adapter, false)?;
+        let next_session = super::random_id()?;
+        if request.route_only {
+            if !before.route_only() {
+                return Err(ApiError::new(
+                    "ICS_STALE",
+                    "Sharing checks changed. Refresh them before restoring the route.",
+                ));
+            }
+            // Never escalate a route-only request to a disruptive role change.
+            // The existing forwarding guard remains in force throughout.
+            CaptureRoute::sharing().restore_missing(adapter)?;
+            self.session = next_session;
+            return Ok(self.sharing.health(adapter, false)?.report(&self.session));
+        }
+        sharing_guard::set_paused(&self.data, true)?;
+        self.session = next_session;
+        let result = (|| {
+            self.sharing.rebind(adapter, &before)?;
+            if core.exit_code()?.is_some() {
+                return Err(failure("Sharing worker stopped during repair."));
+            }
+            sharing_guard::set_paused(&self.data, false)?;
+            let health = self.sharing.health(adapter, false)?;
+            health.require_forwarding()?;
+            Ok(health.report(&self.session))
+        })();
+        if let Err(e) = &result {
+            // Never hand back to the native uplink on failure. The existing
+            // keeper fault path reconciles the last durable role checkpoint.
+            self.poll_failure = Some(e.clone());
+            sharing_guard::set_paused(&self.data, true)?;
+        }
+        result
     }
     fn can_replace(&mut self) -> Result<Value> {
         self.poll()?;
@@ -627,6 +683,7 @@ impl Runtime {
         }
         // Keep the owned adapter, journal, native roles and advertiser alive.
         // A failed replacement leaves ownership available for coordinator rollback.
+        self.session = super::random_id()?;
         if let Some(core) = self.core.take() {
             core.stop()?;
         }
@@ -858,6 +915,7 @@ pub(crate) fn run() -> Result<()> {
     // A replacement service stays available but cannot race this keeper.
     let lease = keeper_lease()?.ok_or_else(busy)?;
     let mut runtime = Runtime {
+        session: super::random_id()?,
         sharing: sharing::Manager::for_keeper(&data, root.join("attribution"))?,
         adapter: None,
         core: None,
@@ -924,6 +982,10 @@ pub(crate) fn run() -> Result<()> {
                         }
                         "canReplace" if request.params == json!({}) => runtime.can_replace(),
                         "inspect" if request.params == json!({}) => runtime.sharing.inspect(),
+                        "health" if request.params == json!({}) => runtime.health(None),
+                        "repair" => serde_json::from_value(request.params)
+                            .map_err(|_| failure("Invalid sharing repair request."))
+                            .and_then(|p| runtime.health(Some(p))),
                         "preflight" => serde_json::from_value::<sharing::Options>(request.params)
                             .map_err(|_| failure("Invalid sharing selection."))
                             .and_then(|options| runtime.sharing.selection(&options))

@@ -1,5 +1,5 @@
-//! Persistent forwarding boundary: shared clients may enter only the owned ICS
-//! TUN. Socket traffic originated by Xray is unaffected. Only explicit handback
+//! Persistent forwarding boundary: shared clients may enter only their assigned
+//! tunnel. Socket traffic originated by Xray is unaffected. Only explicit handback
 //! records permission to remove the boundary, across coordinator replacement.
 use crate::{lifecycle::SharingExit, native::wide, storage};
 use serde::{Deserialize, Serialize};
@@ -68,11 +68,6 @@ fn load(data: &Path) -> Result<Option<Guard>> {
     }
     Ok(value)
 }
-fn capture_luid(id: &str) -> u64 {
-    // A disposable TUN may have disappeared on failure. Zero permits no real
-    // forwarding interface, so recovery remains blocked until its replacement.
-    super::guid_luid(id).map(super::luid_id).unwrap_or(0)
-}
 pub(super) fn active(data: &Path) -> bool {
     path(data).is_file()
 }
@@ -111,17 +106,31 @@ pub(super) fn arm(data: &Path, private: &str, capture: &str) -> Result<()> {
     };
     // Resolve first; a missing adapter cannot replace an intact barrier.
     let private = super::luid_id(super::guid_luid(private)?);
-    let capture = capture_luid(capture);
     storage::write(&path(data), &guard)?;
-    replace(Some((private, capture, true)))
+    replace(Some((private, Policy::Paused)))
 }
 pub(super) fn set_paused(data: &Path, paused: bool) -> Result<()> {
-    if let Some(guard) = load(data)? {
-        let private = super::luid_id(super::guid_luid(&guard.private)?);
-        let capture = capture_luid(&guard.capture);
-        replace(Some((private, capture, paused)))?;
-    }
-    Ok(())
+    let Some(guard) = load(data)? else {
+        // Stop and recovery also run on PCs that have never used sharing.
+        return if paused {
+            Ok(())
+        } else {
+            Err(error("The sharing protection record is missing."))
+        };
+    };
+    let private = super::luid_id(super::guid_luid(&guard.private)?);
+    let policy = if paused {
+        Policy::Paused
+    } else {
+        if guard.release.is_some() {
+            return Err(error("Windows sharing is being released."));
+        }
+        Policy::Forward {
+            ipv4: super::luid_id(super::guid_luid(&guard.capture)?),
+            ipv6: super::sharing::ipv6_target(data, &guard.private, &guard.capture)?,
+        }
+    };
+    replace(Some((private, policy)))
 }
 pub(super) fn finish_release(data: &Path) -> Result<()> {
     if requested(data)?.is_some() {
@@ -173,15 +182,121 @@ impl Drop for Filter {
 fn equal(a: GUID, b: GUID) -> bool {
     a.data1 == b.data1 && a.data2 == b.data2 && a.data3 == b.data3 && a.data4 == b.data4
 }
-fn replace(interfaces: Option<(u64, u64, bool)>) -> Result<()> {
-    let mut handle = null_mut();
-    // All pointers below refer to live local storage through synchronous WFP
-    // calls; WFP copies each condition. The transaction replaces both families.
-    // SAFETY: The local engine uses default authentication inputs and a writable handle output.
-    unsafe {
-        check(FwpmEngineOpen0(null(), 10, null(), null(), &mut handle))?;
+impl Engine {
+    fn open() -> Result<Self> {
+        let mut handle = null_mut();
+        // SAFETY: The local engine uses default authentication inputs and a writable handle output.
+        unsafe {
+            check(FwpmEngineOpen0(null(), 10, null(), null(), &mut handle))?;
+        }
+        Ok(Self(handle))
     }
-    let engine = Engine(handle);
+    fn owned_filter(&self, key: GUID, layer: GUID) -> Result<Option<Filter>> {
+        let mut old = null_mut();
+        // SAFETY: The key is a fixed GUID and old receives an allocation owned by Filter on
+        // success.
+        let code = unsafe { FwpmFilterGetByKey0(self.0, &key, &mut old) };
+        if code == FWP_E_FILTER_NOT_FOUND as u32 {
+            return Ok(None);
+        }
+        check(code)?;
+        let old =
+            Filter(NonNull::new(old).ok_or_else(|| error("Windows returned no sharing filter."))?);
+        // SAFETY: old owns the query result and its nested provider key.
+        let filter = unsafe { old.0.as_ref() };
+        // SAFETY: The optional GUID is part of the WFP allocation retained by old.
+        let provider = unsafe { filter.providerKey.as_ref() };
+        let owned = provider.is_some_and(|key| equal(*key, PROVIDER))
+            && equal(filter.subLayerKey, SUBLAYER)
+            && equal(filter.layerKey, layer)
+            && filter.action.r#type == FWP_ACTION_BLOCK;
+        if !owned {
+            return Err(error(
+                "Sharing protection filters changed outside Wayrill; they were preserved.",
+            ));
+        }
+        Ok(Some(old))
+    }
+}
+
+impl Filter {
+    fn matches(&self, private: u64, target: Option<u64>) -> bool {
+        // SAFETY: the WFP result owns the filter and its complete condition array.
+        let filter = unsafe { self.0.as_ref() };
+        let count = if target.is_some() { 2 } else { 1 };
+        if filter.numFilterConditions != count
+            || filter.filterCondition.is_null()
+            || filter.flags & FWPM_FILTER_FLAG_PERSISTENT == 0
+            || filter.flags & FWPM_FILTER_FLAG_DISABLED != 0
+        {
+            return false;
+        }
+        // SAFETY: count is the validated array length from WFP. Its storage lives with self.
+        let conditions =
+            unsafe { std::slice::from_raw_parts(filter.filterCondition, count as usize) };
+        let contains = |key, comparison, expected| {
+            conditions.iter().any(|c| {
+                if !equal(c.fieldKey, key)
+                    || c.matchType != comparison
+                    || c.conditionValue.r#type != FWP_UINT64
+                {
+                    return false;
+                }
+                // SAFETY: the union tag selects a WFP-owned UINT64 pointer, checked for null.
+                (unsafe { c.conditionValue.Anonymous.uint64.as_ref() }) == Some(&expected)
+            })
+        };
+        contains(FWPM_CONDITION_IP_LOCAL_INTERFACE, FWP_MATCH_EQUAL, private)
+            && target.is_none_or(|luid| {
+                contains(
+                    FWPM_CONDITION_IP_FORWARD_INTERFACE,
+                    FWP_MATCH_NOT_EQUAL,
+                    luid,
+                )
+            })
+    }
+}
+
+// With no permitted target, block the whole private interface at that layer.
+// During cutover also block local delivery to the Windows ICS DNS proxy.
+#[derive(Clone, Copy)]
+pub(super) enum Policy {
+    Paused,
+    Forward { ipv4: u64, ipv6: Option<u64> },
+}
+
+impl Policy {
+    fn needs_filter(self, ingress: bool) -> bool {
+        !ingress || matches!(self, Self::Paused)
+    }
+
+    fn target(self, layer: GUID) -> Option<u64> {
+        match self {
+            Self::Paused => None,
+            Self::Forward { ipv6, .. } if equal(layer, FWPM_LAYER_IPFORWARD_V6) => ipv6,
+            Self::Forward { ipv4, .. } => Some(ipv4),
+        }
+    }
+
+    pub(super) fn verified(self, private: u64) -> Result<bool> {
+        let engine = Engine::open()?;
+        for (key, layer, ingress) in FILTERS {
+            let found = engine.owned_filter(key, layer)?;
+            let correct = if self.needs_filter(ingress) {
+                found.is_some_and(|f| f.matches(private, self.target(layer)))
+            } else {
+                found.is_none()
+            };
+            if !correct {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+}
+
+fn replace(interfaces: Option<(u64, Policy)>) -> Result<()> {
+    let engine = Engine::open()?;
     // SAFETY: This live engine has no pending transaction. Commit or abort below ends this one.
     unsafe {
         check(FwpmTransactionBegin0(engine.0, 0))?;
@@ -224,41 +339,15 @@ fn replace(interfaces: Option<(u64, u64, bool)>) -> Result<()> {
             }
         }
         for (key, layer, ingress) in FILTERS {
-            let mut old = null_mut();
-            // SAFETY: The key is a fixed GUID and old receives an allocation owned by Filter on
-            // success.
-            let code = unsafe { FwpmFilterGetByKey0(engine.0, &key, &mut old) };
-            if code != FWP_E_FILTER_NOT_FOUND as u32 {
-                check(code)?;
-                let old = Filter(
-                    NonNull::new(old)
-                        .ok_or_else(|| error("Windows returned no sharing filter."))?,
-                );
-                // SAFETY: old owns the query result and its nested provider key.
-                let filter = unsafe { old.0.as_ref() };
-                // SAFETY: The optional GUID is part of the WFP allocation retained by old.
-                let provider = unsafe { filter.providerKey.as_ref() };
-                let owned = provider.is_some_and(|key| equal(*key, PROVIDER))
-                    && equal(filter.subLayerKey, SUBLAYER)
-                    && equal(filter.layerKey, layer)
-                    && filter.action.r#type == FWP_ACTION_BLOCK;
-                if !owned {
-                    return Err(error(
-                        "Sharing protection filters changed outside Wayrill; they were preserved.",
-                    ));
-                }
-                // SAFETY: The synchronous delete borrows the same key whose ownership was just
-                // verified in this transaction.
+            if engine.owned_filter(key, layer)?.is_some() {
+                // SAFETY: The key was verified in this transaction and lives through deletion.
                 unsafe {
                     check(FwpmFilterDeleteByKey0(engine.0, &key))?;
                 }
             }
-            if let Some((mut private, mut capture, paused)) = interfaces {
-                // During cutover also stop local delivery to Windows' ICS DNS
-                // proxy. A forwarding-only filter cannot contain that relay.
-                if ingress && !paused {
-                    continue;
-                }
+            if let Some((mut private, policy)) = interfaces.filter(|(_, p)| p.needs_filter(ingress))
+            {
+                let mut target = policy.target(layer);
                 let mut conditions = [
                     FWPM_FILTER_CONDITION0 {
                         fieldKey: FWPM_CONDITION_IP_LOCAL_INTERFACE,
@@ -273,15 +362,17 @@ fn replace(interfaces: Option<(u64, u64, bool)>) -> Result<()> {
                 ];
                 conditions[0].conditionValue.r#type = FWP_UINT64;
                 conditions[0].conditionValue.Anonymous.uint64 = &mut private;
-                conditions[1].conditionValue.r#type = FWP_UINT64;
-                conditions[1].conditionValue.Anonymous.uint64 = &mut capture;
+                if let Some(capture) = &mut target {
+                    conditions[1].conditionValue.r#type = FWP_UINT64;
+                    conditions[1].conditionValue.Anonymous.uint64 = capture;
+                }
                 let mut filter = FWPM_FILTER0 {
                     filterKey: key,
                     flags: FWPM_FILTER_FLAG_PERSISTENT,
                     providerKey: &mut provider_key,
                     layerKey: layer,
                     subLayerKey: SUBLAYER,
-                    numFilterConditions: if ingress { 1 } else { 2 },
+                    numFilterConditions: if target.is_some() { 2 } else { 1 },
                     filterCondition: conditions.as_mut_ptr(),
                     displayData: FWPM_DISPLAY_DATA0 {
                         name: name.as_mut_ptr(),
@@ -314,6 +405,26 @@ fn replace(interfaces: Option<(u64, u64, bool)>) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn shared_clients_can_only_reach_the_capture_interface_for_their_family() {
+        let ipv4 = Policy::Forward {
+            ipv4: 22,
+            ipv6: None,
+        };
+        let dual = Policy::Forward {
+            ipv4: 22,
+            ipv6: Some(33),
+        };
+        for (_, layer, ingress) in FILTERS {
+            assert!(Policy::Paused.needs_filter(ingress));
+            assert_eq!(Policy::Paused.target(layer), None);
+            assert_eq!(dual.needs_filter(ingress), !ingress);
+        }
+        assert_eq!(ipv4.target(FWPM_LAYER_IPFORWARD_V6), None);
+        assert_eq!(dual.target(FWPM_LAYER_IPFORWARD_V4), Some(22));
+        assert_eq!(dual.target(FWPM_LAYER_IPFORWARD_V6), Some(33));
+    }
+
     #[test]
     fn handback_permission_survives_restart_and_suspension_cannot_grant_it() {
         let data = std::env::temp_dir().join(format!(

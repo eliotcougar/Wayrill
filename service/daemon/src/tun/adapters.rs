@@ -285,6 +285,13 @@ impl Store {
     pub(super) fn has(&self, kind: Kind) -> Result<bool> {
         Ok(self.load(kind)?.is_some())
     }
+    pub(super) fn host_luid(&self) -> Result<u64> {
+        let record = self
+            .load(Kind::Host)?
+            .ok_or_else(|| error("No owned host TUN."))?;
+        let (_, row) = interface(&record)?.ok_or_else(|| error("Host TUN is unavailable."))?;
+        Ok(super::luid_id(row.InterfaceLuid))
+    }
     pub(super) fn preserve_disabled(&self) -> Result<()> {
         for kind in [Kind::Host, Kind::Ics] {
             let _lease = match self.lock(kind) {

@@ -5,6 +5,7 @@ import useModalDialog from './useModalDialog';
 import DiagnosticList from './DiagnosticNavigation';
 import GraphCheckDialog from './GraphCheckDialog';
 import ResourceWarnings from './ResourceWarnings';
+import SharingHealth from './SharingHealth';
 import { useRef, useState } from 'react';
 import { Play, Square, RefreshCw, X, Server } from 'lucide-react';
 import { errorText } from '../serviceClient';
@@ -351,6 +352,12 @@ function RuntimePanelView({
               </button>
             </div>
             <p className="runtime-scope">Applying changes may interrupt connections.</p>
+            {connected &&
+              running &&
+              !!snapshot?.tun?.sharedPid &&
+              snapshot.tun.sharing?.managed && (
+                <SharingHealth key={snapshot.tun.sharedPid} disabled={busy || !!progress} />
+              )}
             {issues.length > 0 && (
               <section className="runtime-section runtime-diagnostics">
                 <h3>Graph problems and hints</h3>

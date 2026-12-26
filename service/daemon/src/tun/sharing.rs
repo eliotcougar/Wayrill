@@ -1,5 +1,6 @@
 //! Native ICS ownership. Every role change has a durable before/pending record;
 //! recovery accepts only the last state or that one pending operation's result.
+mod health;
 use super::{
     clients,
     forwarding::{self, Lease, Phase},
@@ -62,6 +63,15 @@ struct Connection {
     #[serde(default)]
     private_services: Vec<PortMapping>,
 }
+impl Connection {
+    // A rename changes the label shown to the user, not the confirmed lease.
+    fn display_name<'a>(&'a self, live: Option<&'a Snapshot>) -> &'a str {
+        &live
+            .and_then(|s| s.connection(&self.id))
+            .unwrap_or(self)
+            .name
+    }
+}
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct Snapshot {
@@ -71,6 +81,13 @@ struct Snapshot {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Keep {
     pub expected_version: String,
+}
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Repair {
+    pub expected_session: String,
+    // An omitted scope must never authorize a disruptive reconnect.
+    pub route_only: bool,
 }
 fn version(snapshot: &Snapshot) -> String {
     crate::system_native::hex(&Sha256::digest(serde_json::to_vec(snapshot).unwrap()))
@@ -549,6 +566,35 @@ fn topology(snapshot: &Snapshot, uplink: &str) -> Result<(Connection, Connection
     }
     Ok((public.clone(), private.clone()))
 }
+
+// The coordinator and keeper have different in-memory snapshots. Only an
+// active, committed client lease authorizes forwarding to the owned host TUN.
+pub(super) fn ipv6_target(data: &Path, private: &str, capture: &str) -> Result<Option<u64>> {
+    let journal = Journal::read(&data.join("tun-sharing-lease.json"))?
+        .ok_or_else(|| error("ICS_INACTIVE", "No active sharing session."))?;
+    if journal.private.id != private
+        || journal.owned_public != capture
+        || journal.conflicted
+        || journal.intent != LeaseIntent::Managed
+        || journal.pending().is_some()
+    {
+        return Err(error(
+            "ICS_CONFLICT",
+            "Sharing ownership changed before activation.",
+        ));
+    }
+    journal.ipv6_target(data)
+}
+
+impl Journal {
+    fn ipv6_target(&self, data: &Path) -> Result<Option<u64>> {
+        self.ipv6_clients
+            .as_ref()
+            .filter(|lease| lease.phase == clients::Phase::Active)
+            .map(|_| super::adapters::Store::new(data).host_luid())
+            .transpose()
+    }
+}
 fn changed(roles: &[Role], change: &Change) -> Vec<Role> {
     let mut next: Vec<_> = roles
         .iter()
@@ -836,8 +882,8 @@ pub(super) struct Status {
     restore_native_on_boot: Option<bool>,
     upstream: Option<String>,
     private: Option<String>,
-    ipv6_forwarding: Value,
-    ipv6_clients: Value,
+    ipv6_forwarding: Option<Value>,
+    ipv6_clients: Option<Value>,
 }
 
 pub struct Manager {
@@ -1058,14 +1104,15 @@ impl Manager {
                     )
             })
             .unwrap_or_else(|| logical.clone());
+        let describe = |c: &Connection| json!({"id":c.id, "name":c.display_name(Some(snapshot))});
         json!({"version":version(&fingerprint), "connections":snapshot.connections,
-            "pair":pair.map(|(a,b)| json!({"public":{"id":a.id,"name":a.name},"private":{"id":b.id,"name":b.name}})),
+            "pair":pair.map(|(a,b)| json!({"public":describe(a),"private":describe(b)})),
             "supported":supported,"problem":saved_problem.or_else(|| checked.and_then(|r|r.err())).map(|e|e.message),
             "source":if self.journal.as_ref().is_some_and(|j| j.intent == LeaseIntent::RememberedPair) { "remembered" } else if self.journal.is_some() { "managed" } else if saved.is_some() && supported { "remembered" } else { "native" },
             "hasSavedPair":self.remembered.is_some(),"restoreNativeOnBoot":self.remembered.as_ref().is_some_and(|p| p.restore_native),"windowsSharingActive":!snapshot.roles().is_empty(),
             "managed":self.journal.is_some(),"recoveryPending":self.last_error.is_some(),"lastError":self.last_error,"monitorError":self.idle.error,
             "restartRequired":restart_required(self.journal.as_ref(), snapshot, self.last_error.as_ref()),
-            "ipv6Forwarding":self.ipv6_status(),"ipv6Clients":self.client_status()})
+            "ipv6Forwarding":self.ipv6_status(Some(snapshot)),"ipv6Clients":self.client_status(Some(snapshot))})
     }
     pub fn inspect(&mut self) -> Result<Value> {
         self.finish_previous_keeper()?;
@@ -1143,9 +1190,21 @@ impl Manager {
     pub fn released(&mut self, id: &str) -> Result<bool> {
         Ok(!self.path.exists() && self.read()?.connection(id).is_none_or(|c| c.role.is_none()))
     }
-    fn ipv6_status(&self) -> Value {
-        self.journal.as_ref().and_then(|j| j.ipv6_forwarding.as_ref()).map_or(Value::Null, |lease|
-            json!({"upstream":self.journal.as_ref().unwrap().original_public.name,"original":lease.original,"phase":lease.phase}))
+    fn ipv6_status(&self, live: Option<&Snapshot>) -> Option<Value> {
+        let j = self.journal.as_ref()?;
+        let lease = j.ipv6_forwarding.as_ref()?;
+        Some(json!({
+            "upstream": j.original_public.display_name(live),
+            "original": lease.original, "phase": lease.phase
+        }))
+    }
+    fn client_status(&self, live: Option<&Snapshot>) -> Option<Value> {
+        let j = self.journal.as_ref()?;
+        let lease = j.ipv6_clients.as_ref()?;
+        Some(json!({
+            "private": j.private.display_name(live),
+            "prefix": format!("{}/64", clients::prefix(&j.private.id)), "phase": lease.phase
+        }))
     }
     pub(super) fn recovery_pending(&self) -> bool {
         self.last_error.is_some()
@@ -1162,8 +1221,8 @@ impl Manager {
                 .as_ref()
                 .map(|j| j.original_public.name.clone()),
             private: self.journal.as_ref().map(|j| j.private.name.clone()),
-            ipv6_forwarding: self.ipv6_status(),
-            ipv6_clients: self.client_status(),
+            ipv6_forwarding: self.ipv6_status(None),
+            ipv6_clients: self.client_status(None),
         }
     }
     pub fn status(&self) -> Value {
@@ -1356,8 +1415,8 @@ impl Manager {
         super::sharing_guard::arm(self.data(), &private.id, owned_public)?;
         self.recovery_until = None;
         let moved: Result<()> = (|| {
-            // Windows requires the private role to be released before the public
-            // handoff. The native worker waits for IP/DHCP changes to settle before
+            // Release both roles before enabling the new public interface.
+            // The native worker waits for IP/DHCP changes to settle before
             // returning each private checkpoint, and restores its saved services.
             for change in handoff(&public.id, owned_public, &private.id) {
                 self.set(&change.id, change.role)?;
@@ -1440,9 +1499,6 @@ impl Manager {
         j.ipv6_clients.as_mut().unwrap().phase = clients::Phase::Active;
         j.write(&self.path)?;
         Ok(id)
-    }
-    pub(super) fn client_status(&self) -> Value {
-        self.journal.as_ref().and_then(|j|j.ipv6_clients.as_ref().map(|l|json!({"prefix":format!("{}/64",clients::prefix(&j.private.id)),"phase":l.phase,"private":j.private.name}))).unwrap_or(Value::Null)
     }
     fn begin_ipv6_restore(&mut self) -> Result<()> {
         let Some(mut next) = self.journal.clone() else {
@@ -2147,7 +2203,8 @@ mod tests {
     fn saved_native_pair_remains_a_confirmed_selection_without_active_ics() {
         let pair = saved_pair();
         assert!(pair.valid());
-        let snapshot = inactive(&pair);
+        let mut snapshot = inactive(&pair);
+        snapshot.connections[1].name = "Living room".into();
         let manager = Manager {
             path: PathBuf::new(),
             remembered_path: PathBuf::new(),
@@ -2164,6 +2221,7 @@ mod tests {
         };
         let inspected = manager.inspection(&snapshot);
         assert_eq!(inspected["source"], "remembered");
+        assert_eq!(inspected["pair"]["private"]["name"], "Living room");
         assert_eq!(inspected["supported"], true);
         assert_eq!(inspected["version"], version(&pair.snapshot()));
         assert!(snapshot.roles().is_empty());
@@ -2806,10 +2864,10 @@ mod tests {
         std::fs::remove_dir_all(data).unwrap();
     }
     #[test]
-    fn handoff_releases_private_before_public_and_restores_it_last() {
+    fn handoff_releases_both_roles_before_enabling_public_then_private() {
         let mut j = journal();
         j.checkpoint.roles = baseline(&j);
-        for (from, to) in [("public", "owned"), ("owned", "public")] {
+        for (from, to) in [("public", "owned"), ("owned", "owned"), ("owned", "public")] {
             for (index, change) in handoff(from, to, "private").into_iter().enumerate() {
                 j.checkpoint.roles = changed(&j.checkpoint.roles, &change);
                 assert_eq!(

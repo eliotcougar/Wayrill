@@ -7,6 +7,7 @@ fn request_timeout(method: &str) -> u64 {
         // Includes adapter readiness, ICS handoff and recovery. Progress renews the wait.
         "config.applyAndStart"
         | "config.rebuildRouting"
+        | "tun.sharing.repair"
         | "config.refreshOutbounds"
         | "core.start"
         | "core.restart" => 480,

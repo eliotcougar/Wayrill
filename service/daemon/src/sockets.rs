@@ -338,6 +338,21 @@ impl OwnerTable {
     }
 }
 
+pub(crate) fn sharing_listeners(pid: u32, gateway: Ipv4Addr) -> Result<(bool, bool)> {
+    let mut dhcp = false;
+    let mut dns = false;
+    let mut buffer = Vec::new();
+    for row in UDP4.query(&mut buffer)? {
+        let address = row.endpoint.address;
+        if row.pid == pid && (address.ip().is_unspecified() || address.ip() == IpAddr::V4(gateway))
+        {
+            dhcp |= address.port() == 67;
+            dns |= address.port() == 53;
+        }
+    }
+    Ok((dhcp, dns))
+}
+
 pub fn listeners() -> Result<Vec<OwnedEndpoint>> {
     let mut result = Vec::new();
     let mut buffer = Vec::new();

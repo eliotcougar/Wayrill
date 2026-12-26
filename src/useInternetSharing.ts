@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from 'react';
-import { desktopServiceAvailable, errorText, serviceCall } from './serviceClient';
+import { desktopServiceAvailable, errorText, isServiceBusy, serviceCall } from './serviceClient';
 import type { SharingInspection } from './graph/internetSharing';
 
 export default function useInternetSharing(refreshKey: unknown) {
@@ -21,7 +21,7 @@ export default function useInternetSharing(refreshKey: unknown) {
         if (!current) return;
         // Apply owns the service during transitions. A rejected read says
         // nothing about whether sharing exists, and must be retried afterward.
-        if (error && typeof error === 'object' && 'code' in error && error.code === 'BUSY') {
+        if (isServiceBusy(error)) {
           timer = setTimeout(() => void inspect(), retryDelay);
           retryDelay = Math.min(retryDelay * 2, 5000);
         } else setState({ error: errorText(error), busy: false });

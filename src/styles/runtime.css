@@ -68,6 +68,51 @@
   color: var(--text-secondary);
   font-size: 10px;
 }
+.sharing-health,
+.sharing-links,
+.sharing-links > div {
+  display: grid;
+  gap: var(--space-3);
+  overflow-wrap: anywhere;
+}
+.sharing-health {
+  font-size: var(--control-text-size);
+  line-height: 1.5;
+}
+.sharing-links {
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 260px), 1fr));
+}
+.sharing-links > div {
+  gap: var(--space-1);
+  padding: var(--space-3);
+  border: 1px solid var(--border);
+  background: var(--surface-raised);
+  border-radius: var(--control-radius);
+  font-variant-numeric: tabular-nums;
+}
+.sharing-checks,
+.sharing-check {
+  display: flex;
+  align-items: center;
+  gap: var(--space-1);
+  color: var(--text-secondary);
+}
+.sharing-checks {
+  flex-wrap: wrap;
+  column-gap: var(--space-4);
+}
+.sharing-check[data-ok='true'] svg {
+  color: var(--success);
+}
+.sharing-check[data-ok='false'] {
+  color: var(--warning);
+}
+.sharing-health [role='status']:empty {
+  display: none;
+}
+.sharing-repair {
+  margin-inline-start: auto;
+}
 .runtime-section {
   margin-top: 22px;
   border-top: 1px solid var(--border);

@@ -155,6 +155,9 @@ export type ServiceMessage =
       };
     };
 export type TransportState = { connected: boolean; error?: ServiceError };
+export function isServiceBusy(error: unknown): boolean {
+  return typeof error === 'object' && error !== null && 'code' in error && error.code === 'BUSY';
+}
 export function errorText(error: unknown): string {
   if (error && typeof error === 'object' && 'message' in error) return String(error.message);
   return String(error);

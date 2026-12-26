@@ -411,7 +411,10 @@ impl Adapter {
         let row = Interface::Luid(luid)
             .link()
             .map_err(|code| interface_error("Verify owned TUN identity", code))?;
-        Ok(row.InterfaceIndex == self.index && row.AdminStatus == 1 && alias(&luid)? == self.name)
+        Ok(luid_id(luid) == self.luid
+            && row.InterfaceIndex == self.index
+            && row.AdminStatus == 1
+            && alias(&luid)? == self.name)
     }
 }
 impl Drop for Adapter {
@@ -951,13 +954,6 @@ fn ensure_existing_owned_route(row: &MIB_IPFORWARD_ROW2, action: &str) -> Result
         return Err(invalid(
             "Windows did not retain the owned TUN route priority.",
         ));
-    }
-    Ok(())
-}
-fn add_routes(index: u32, routes: &BTreeSet<Prefix>, metric: u32) -> Result<()> {
-    for &(ip, bits) in routes {
-        let row = configuration::CaptureRoute::on_link(ip, bits, metric).row(index);
-        ensure_owned_route(&row, "Add owned TUN route")?;
     }
     Ok(())
 }
@@ -1766,6 +1762,18 @@ impl Manager {
             keeper.call("inspect", json!({}))
         } else {
             self.sharing.inspect()
+        }
+    }
+    pub fn sharing_health(&mut self, repair: Option<sharing::Repair>) -> Result<Value> {
+        let keeper = self.keeper.as_mut().ok_or_else(|| {
+            ApiError::new(
+                "ICS_INACTIVE",
+                "Start routing with ICS TUN before checking Internet sharing.",
+            )
+        })?;
+        match repair {
+            Some(request) => keeper.call("repair", json!(request)),
+            None => keeper.call("health", json!({})),
         }
     }
     // Before replacing a running graph, automatic selection reuses its known

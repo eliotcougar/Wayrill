@@ -13,6 +13,7 @@ import { oneOf, jsonEqual, jsonRecord } from './graph/xrayJson';
 import type { CapturePlan } from './graph/capture';
 import type { DisplayNames } from './graph/displayNames';
 import {
+  isServiceBusy,
   mutationOutcomeUnknown,
   errorText,
   type ResourceScheduleVersion,
@@ -102,10 +103,6 @@ function commandNotice(method: string, snapshot: ServiceSnapshot | null): string
 }
 
 const syncRetryDelays = [250, 500, 1000, 2000, 4000];
-
-function isServiceBusy(error: unknown): boolean {
-  return typeof error === 'object' && error !== null && 'code' in error && error.code === 'BUSY';
-}
 
 function changedFields<T>(before: T, patch: Partial<T>) {
   for (const key in patch)

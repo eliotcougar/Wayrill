@@ -942,6 +942,7 @@ impl Kernel {
             "config.apply"
                 | "config.applyAndStart"
                 | "config.refreshOutbounds"
+                | "tun.sharing.repair"
                 | "core.start"
                 | "core.restart"
         ) && crate::upgrade::pending(&self.profile_path)
@@ -1147,6 +1148,22 @@ impl Kernel {
             "tun.sharing.get" => {
                 let _: Empty = params(input)?;
                 self.tun.sharing_inspect()
+            }
+            "tun.sharing.health" => {
+                let _: Empty = params(input)?;
+                self.tun.sharing_health(None)
+            }
+            "tun.sharing.repair" => {
+                let repair = params(input)?;
+                if self.core.is_none() || self.core_state != CoreState::Running {
+                    return Err(ApiError::new(
+                        "ICS_INACTIVE",
+                        "Repair requires a running ICS TUN.",
+                    ));
+                }
+                let result = self.tun.sharing_health(Some(repair));
+                self.changed("tun.sharing.changed");
+                result
             }
             "tun.sharing.keep" => {
                 let p: crate::tun::sharing::Keep = params(input)?;
