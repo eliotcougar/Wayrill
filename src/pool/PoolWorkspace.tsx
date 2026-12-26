@@ -16,7 +16,6 @@ import {
   mayHaveDelivery,
   putLayer,
   removeLayer,
-  reserveDelivery,
   setLayerUsers,
 } from './management';
 import { exportFile } from '../exportFile';
@@ -31,20 +30,14 @@ import {
 import PoolViews, { userCount, type PoolView } from './PoolViews';
 import PoolLayerAssignments from './PoolLayerAssignments';
 import PoolInbox from './PoolInbox';
-import { accountRevision, readObservedServers, type ObservedServer } from './accounts';
+import { readObservedServers, type ObservedServer } from './accounts';
+import { changeDeliveries } from './deliveries';
 import {
   copyPoolInvitation,
   simulatePoolInvitation,
-  createPoolInvite,
-  prepareDelivery,
-  preparePublication,
-  completeDelivery,
-  readDeliveryDigest,
   recoverDelivery,
   readPublishers,
-  writeDelivery,
   writePublishers,
-  type DeliveryTransition,
   type Member,
   type Publisher,
 } from './publisher';
@@ -89,10 +82,14 @@ const navigation = [
   { key: 'publish', name: 'Publishing', Icon: Send },
 ] as const;
 const inboxIds = () => invoke<string[]>('pool_inbox');
-const withMember = (pool: Publisher, member: Member): Publisher => ({
-  ...pool,
-  members: pool.members.map((item) => (item.id === member.id ? member : item)),
-});
+function reportDeliveryFailures(failures: { member: Member; reason: unknown }[], prefix = '') {
+  if (!failures.length) return;
+  const messages = failures
+    .slice(0, 5)
+    .map(({ member, reason }) => `${member.name} — ${errorText(reason)}`);
+  if (failures.length > 5) messages.push('And ' + (failures.length - 5) + ' more.');
+  throw new Error(prefix + messages.join('\n'));
+}
 
 export default function PoolWorkspace() {
   const [pools, setPools] = useState<Publisher[]>();
@@ -171,20 +168,20 @@ export default function PoolWorkspace() {
         const errors: string[] = [];
         let changed = false;
         for (const item of items) {
-          let pool = item;
-          for (const member of item.members) {
+          const members = [...item.members];
+          for (const [index, member] of item.members.entries()) {
             if (!lifetime.active()) return;
             try {
-              const next = await recoverDelivery(pool, member);
+              const next = await recoverDelivery(item, member);
               if (next !== member) {
-                pool = withMember(pool, next);
+                members[index] = next;
                 changed = true;
               }
             } catch (reason) {
               errors.push(`${member.name} — ${errorText(reason)}`);
             }
           }
-          recovered.push(pool);
+          recovered.push({ ...item, members });
         }
         if (!lifetime.active()) return;
         try {
@@ -311,27 +308,8 @@ export default function PoolWorkspace() {
     if (!fromFile) await refreshInbox().catch(() => {});
   }
 
-  async function recoverMember(target: Publisher, member: Member) {
-    const recovered = await recoverDelivery(target, member);
-    const next = recovered === member ? target : withMember(target, recovered);
-    if (next !== target) await save(next);
-    return { target: next, member: recovered };
-  }
-
-  async function changeDelivery(
-    target: Publisher,
-    member: Member,
-    transition: DeliveryTransition,
-    text: string | null,
-  ) {
-    const staged = {
-      ...member,
-      deliveryChanged: transition.phase === 'publishing' ? false : member.deliveryChanged,
-      deliveryTransition: transition,
-    };
-    await save(withMember(target, staged));
-    await writeDelivery(target, member, text, transition.before);
-    await save(withMember(target, completeDelivery(staged, transition)));
+  function latestPool(target: Publisher) {
+    return savedPools.current.find((item) => item.id === target.id) ?? target;
   }
 
   async function publish(members: Member[]) {
@@ -340,57 +318,24 @@ export default function PoolWorkspace() {
       ? await readObservedServers()
       : servers;
     setServers(latest);
-    const failures: string[] = [];
-    let published = 0;
-    for (const selected of members) {
-      const current = savedPools.current.find((item) => item.id === pool.id) ?? pool;
-      const saved = current.members.find((item) => item.id === selected.id);
-      if (!saved) continue;
-      try {
-        const { target, member } = await recoverMember(current, saved);
-        const reserved = reserveDelivery(member);
-        const bundle = prepareDelivery(target, member, latest);
-        const { transition, text } = await preparePublication(
-          target,
-          reserved,
-          bundle,
-          accountRevision(latest, member.accounts),
-        );
-        await changeDelivery(target, reserved, transition, text);
-        published++;
-      } catch (reason) {
-        failures.push(`${saved.name} — ${errorText(reason)}`);
-      }
-    }
-    if (published) setMessage(`Published ${userCount(published)}.`);
-    if (failures.length)
-      throw new Error(
-        failures.slice(0, 5).join('\n') +
-          (failures.length > 5 ? `\nAnd ${failures.length - 5} more.` : ''),
-      );
+    const { completed, failures } = await changeDeliveries(
+      latestPool(pool),
+      members,
+      { kind: 'publish', servers: latest },
+      save,
+    );
+    if (completed) setMessage(`Published ${userCount(completed)}.`);
+    reportDeliveryFailures(failures);
   }
 
   async function withdraw(target: Publisher, members: readonly Member[]) {
-    let removed = 0;
-    const failures: string[] = [];
-    for (const selected of members) {
-      const current = savedPools.current.find((item) => item.id === target.id) ?? target;
-      const saved = current.members.find((item) => item.id === selected.id);
-      if (!saved || !mayHaveDelivery(saved)) continue;
-      try {
-        const { target, member } = await recoverMember(current, saved);
-        if (mayHaveDelivery(member)) {
-          const before = await readDeliveryDigest(target, member);
-          await changeDelivery(target, member, { phase: 'withdrawing', before }, null);
-        }
-        removed++;
-      } catch (reason) {
-        failures.push(`${saved.name} — ${errorText(reason)}`);
-      }
-    }
-    if (failures.length)
-      throw new Error(`Withdrew ${userCount(removed)}.\n${failures.slice(0, 5).join('\n')}`);
-    return savedPools.current.find((item) => item.id === target.id) ?? target;
+    const {
+      pool: updated,
+      completed,
+      failures,
+    } = await changeDeliveries(latestPool(target), members, { kind: 'withdraw' }, save);
+    reportDeliveryFailures(failures, `Withdrew ${userCount(completed)}.\n`);
+    return updated;
   }
 
   const close = () => {
@@ -656,7 +601,13 @@ export default function PoolWorkspace() {
                 publish={(members) => void run(() => publish(members))}
                 recheck={(member) =>
                   void run(async () => {
-                    await recoverMember(pool, member);
+                    const { failures } = await changeDeliveries(
+                      latestPool(pool),
+                      [member],
+                      { kind: 'recover' },
+                      save,
+                    );
+                    reportDeliveryFailures(failures);
                     setMessage(`Delivery for ${member.name} checked.`);
                   })
                 }
@@ -1157,21 +1108,13 @@ export default function PoolWorkspace() {
           onClose={close}
           onConfirm={() =>
             void run(async () => {
-              const current = savedPools.current.find((item) => item.id === pool.id) ?? pool;
-              const saved = current.members.find((item) => item.id === modal.member.id);
-              if (!saved) return;
-              const { target, member } = await recoverMember(current, saved);
-              // A retry of the confirmation completes the saved rotation.
-              if (saved.deliveryTransition?.phase !== 'rotating') {
-                const hasDelivery = mayHaveDelivery(member);
-                const transition: DeliveryTransition = {
-                  phase: 'rotating',
-                  before: hasDelivery ? await readDeliveryDigest(target, member) : null,
-                  invite: createPoolInvite(),
-                };
-                if (hasDelivery) await changeDelivery(target, member, transition, null);
-                else await save(withMember(target, completeDelivery(member, transition)));
-              }
+              const { failures } = await changeDeliveries(
+                latestPool(pool),
+                [modal.member],
+                { kind: 'rotate' },
+                save,
+              );
+              reportDeliveryFailures(failures);
               setModal(undefined);
               setMessage(
                 'New invitation prepared. Publish the delivery, then copy the invitation.',

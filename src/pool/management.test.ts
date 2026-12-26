@@ -15,7 +15,8 @@ import {
   setLayerUsers,
 } from './management';
 import type { Member, Publisher } from './publisher';
-import { reconcileDelivery, recoverDelivery } from './publisher';
+import { createPoolInvite, reconcileDelivery, recoverDelivery } from './publisher';
+import { changeDeliveries } from './deliveries';
 
 vi.mock('@tauri-apps/api/core', () => ({ invoke: vi.fn() }));
 
@@ -93,6 +94,80 @@ it('recovers delivery status only from the recorded file states and preserves la
     deliveryTransition: undefined,
   });
   expect(() => reconcileDelivery(withdrawing, 'external')).toThrow('publishing folder');
+});
+
+it('journals a publication batch before writing and retains only the conflicted intent', async () => {
+  const { pool } = fixture();
+  pool.members = pool.members.map((member) => ({ ...member, invite: createPoolInvite() }));
+  const native = vi.mocked(invoke).mockReset();
+  const checkpoints: Publisher[] = [];
+  const writes: number[] = [];
+  native
+    .mockResolvedValueOnce(null)
+    .mockResolvedValueOnce(null)
+    .mockImplementationOnce(async () => {
+      writes.push(checkpoints.length);
+      throw new Error('Concurrent change');
+    })
+    .mockImplementationOnce(async () => {
+      writes.push(checkpoints.length);
+      return undefined;
+    });
+  const result = await changeDeliveries(
+    pool,
+    pool.members,
+    { kind: 'publish', servers: [] },
+    async (next) => {
+      checkpoints.push(next);
+    },
+  );
+  expect(writes).toEqual([1, 1]);
+  expect(checkpoints).toHaveLength(2);
+  const [alice, bob] = checkpoints[0].members;
+  expect([alice, bob].map((m) => m.deliveryTransition?.phase)).toEqual([
+    'publishing',
+    'publishing',
+  ]);
+  expect(result.failures.map((f) => f.member.id)).toEqual([alice.id]);
+  expect(checkpoints[1].members[0]).toEqual(alice);
+  expect(checkpoints[1].members[1]).toMatchObject({
+    invite: bob.invite,
+    publication: 3,
+    deliveryTransition: undefined,
+    deliveryChanged: false,
+  });
+
+  native.mockReset().mockResolvedValue(null);
+  await expect(
+    changeDeliveries(pool, pool.members, { kind: 'withdraw' }, async () => {
+      throw new Error('Vault unavailable');
+    }),
+  ).rejects.toThrow('Vault unavailable');
+  expect(native.mock.calls.some(([method]) => method === 'pool_publish')).toBe(false);
+  native.mockReset();
+});
+
+it('keeps a user withdrawn when recovery finishes a pending invitation rotation', async () => {
+  const { pool, user } = fixture();
+  const invite = createPoolInvite();
+  const rotating: Member = {
+    ...user,
+    invite: createPoolInvite(),
+    deliveryTransition: { phase: 'rotating', before: 'previous', invite },
+  };
+  pool.members = [rotating];
+  const native = vi.mocked(invoke).mockReset().mockResolvedValue(null);
+  const checkpoints: Publisher[] = [];
+  const result = await changeDeliveries(pool, [rotating], { kind: 'withdraw' }, async (next) => {
+    checkpoints.push(next);
+  });
+  expect(result.failures).toEqual([]);
+  const saved = checkpoints.at(-1)!.members[0];
+  expect(saved.invite).toBe(invite);
+  expect(saved.withdrawn).toBe(true);
+  expect(deliveryPending(saved, [])).toBe(false);
+  expect(native.mock.calls.some(([method]) => method === 'pool_publish')).toBe(false);
+  native.mockReset();
 });
 
 it('resumes rotation on either side of withdrawal using the same new invitation', async () => {
