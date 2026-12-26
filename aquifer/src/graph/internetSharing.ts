@@ -24,7 +24,7 @@ const populated = (value: unknown) =>
 export function sharedRuleVariants(
   row: TableRule,
   host: boolean,
-  warnings: string[],
+  warnings: Diagnostic[],
   node: RuleNode,
 ) {
   const variants = captureRuleVariants(row, 'capture');
@@ -37,14 +37,20 @@ export function sharedRuleVariants(
   if (eligible.length !== variants.length) {
     const message = `${node.data.label}: ${row.name} — process and source identity conditions are unsupported for shared traffic.`;
     if (!eligible.length && !host) {
-      const error = new RoutingPathError(
+      throw new RoutingPathError(
         node.id,
         `${message} Disable this rule or use destination conditions.`,
+        'rules',
+        row.id,
       );
-      Object.assign(error, { rowId: row.id });
-      throw error;
     }
-    warnings.push(`${message} Only eligible destination alternatives apply to ICS.`);
+    warnings.push({
+      severity: 'warning',
+      nodeId: node.id,
+      rowId: row.id,
+      fieldKey: 'rules',
+      message: `${message} Only eligible destination alternatives apply to ICS.`,
+    });
   }
   return eligible;
 }
@@ -81,9 +87,8 @@ export function sharedRuleProblems(graph: GraphState, node: RuleNode): Diagnosti
   if (!scope.shared) return [];
   const problems: Diagnostic[] = [];
   for (const row of readRuleTable(node.data.settings).rules.filter((r) => r.enabled)) {
-    const warnings: string[] = [];
     try {
-      sharedRuleVariants(row, scope.host, warnings, node);
+      sharedRuleVariants(row, scope.host, problems, node);
     } catch (error) {
       problems.push({
         severity: 'error',
@@ -93,15 +98,6 @@ export function sharedRuleProblems(graph: GraphState, node: RuleNode): Diagnosti
         message: error instanceof Error ? error.message : String(error),
       });
     }
-    problems.push(
-      ...warnings.map((message) => ({
-        severity: 'warning' as const,
-        nodeId: node.id,
-        rowId: row.id,
-        fieldKey: 'rules',
-        message,
-      })),
-    );
   }
   return problems;
 }

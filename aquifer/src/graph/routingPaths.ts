@@ -1,21 +1,11 @@
-import {
-  intersectPredicates as intersect,
-  routingPredicateKeys as predicates,
-} from '@wayrill/core/routingPredicates';
+import { RoutingPathAnalysis, RoutingPathError } from '@wayrill/core/routingPaths';
+import { intersectPredicates as intersect } from '@wayrill/core/routingPredicates';
 import { LIMITS } from '../limits';
 import { readRuleTable, type TableRule } from './rules';
 import type { GraphState, RuleNode } from './types';
 
 type Fields = Record<string, unknown>;
-export class RoutingPathError extends Error {
-  constructor(
-    public nodeId: string,
-    message: string,
-    public fieldKey = 'ruleTable',
-  ) {
-    super(message);
-  }
-}
+export { RoutingPathError };
 export const intersectPredicates = (a: Fields, b: Fields): Fields | null =>
   intersect(a, b, LIMITS.maxPredicateTerms);
 
@@ -40,7 +30,7 @@ export function routingPaths(graph: GraphState) {
   const tables = new Map<RuleNode, ReturnType<typeof readRuleTable>>();
   let visits = 0,
     emitted = 0;
-  const warnings: string[] = [];
+  const analysis = new RoutingPathAnalysis(LIMITS.maxPredicateTerms);
   function expand(
     start: RuleNode,
     scope: Fields,
@@ -82,45 +72,23 @@ export function routingPaths(graph: GraphState) {
         table = readRuleTable(node.data.settings);
         tables.set(node, table);
       }
+      const path = { node, guard, entering };
       let matchedAll = false;
       for (const row of table.rules) {
         if (!row.enabled) continue;
         const variants = options.project(node, row);
         if (!variants.length) continue;
         const child = connected(node, row.output);
-        for (const projected of variants) {
-          if (child.data.kind === 'routing-filter') {
-            const extra = Object.keys(projected).filter(
-              (k) =>
-                !predicates.has(k) &&
-                !['type', 'domainMatcher', 'outboundTag', 'balancerTag'].includes(k),
-            );
-            if (extra.length)
-              throw new RoutingPathError(
-                node.id,
-                `${node.data.label}: ${row.name} has native ${extra.join(', ')} metadata that cannot be expanded across a child filter.`,
-              );
-          }
-          const fields = { ...projected };
-          delete fields.outboundTag;
-          delete fields.balancerTag;
-          let intersection: Fields | null;
-          try {
-            intersection = intersectPredicates(guard, fields);
-          } catch (e) {
-            throw new RoutingPathError(
-              node.id,
-              `${node.data.label}: ${row.name} cannot combine its predicate with the path from ${entering} (${e instanceof Error ? e.message : String(e)}). Use different fields, identical opaque predicates, or compatible full/domain names and literal IP ranges.`,
-            );
-          }
-          if (intersection) {
+        analysis.forEachMatch(
+          path,
+          row,
+          variants,
+          child.data.kind === 'routing-filter',
+          (intersection) => {
             const output = table.outputs.find((o) => o.id === row.output)?.name ?? row.output;
             visit(child, intersection, false, `${node.data.label} / ${row.name} → ${output}`);
-          } else
-            warnings.push(
-              `${node.data.label}: ${row.name} cannot match the path from ${entering} (${JSON.stringify(guard)}); its predicates are disjoint. Other entering paths may still match.`,
-            );
-        }
+          },
+        );
         if (row.matchAll) {
           matchedAll = true;
           break;
@@ -138,5 +106,5 @@ export function routingPaths(graph: GraphState) {
     visit(start, scope, true);
     return rules;
   }
-  return { connected, expand, warnings };
+  return { connected, expand, warnings: () => analysis.warnings() };
 }

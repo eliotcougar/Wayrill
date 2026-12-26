@@ -122,6 +122,24 @@ export function vlessLinkSettings(text: string): Record<string, SettingValue> {
   if (q.has('fm')) s.finalmask = json(parseJson(q.get('fm')!));
   return s;
 }
+function realitySettings(raw: unknown): Record<string, unknown> {
+  const settings = { ...record(raw) };
+  const take = (name: string) => {
+    const matches = Object.keys(settings).filter((key) => key.toLowerCase() === name.toLowerCase());
+    if (matches.length > 1) throw new Error(`Resolve competing REALITY ${name} spellings.`);
+    if (!matches.length) return '';
+    const [key] = matches;
+    const value = settings[key];
+    if (typeof value !== 'string') throw new Error(`REALITY ${name} must be a string.`);
+    delete settings[key];
+    return value;
+  };
+  // Consume both aliases even when Xray will only use the nonempty password.
+  const password = take('password');
+  const publicKey = take('publicKey');
+  return { ...settings, password: password || publicKey };
+}
+
 // Parse portable settings only; each app supplies its own defaults and validation.
 export function basicOutboundSettings(raw: unknown, canonical: string): BasicOutboundProfile {
   const o = record(raw),
@@ -367,7 +385,10 @@ export function basicOutboundSettings(raw: unknown, canonical: string): BasicOut
       (stream.realitySettings && s.security !== 'reality')
     )
       throw new Error('Inactive security settings are retained but cannot be mapped to this node.');
-    const secure = record(s.security === 'reality' ? stream.realitySettings : stream.tlsSettings);
+    const secure =
+      s.security === 'reality'
+        ? realitySettings(stream.realitySettings)
+        : record(stream.tlsSettings);
     if (secure.allowInsecure === true)
       throw new Error('Insecure TLS cannot be represented by the pinned core.');
     const m: Record<string, string> =
@@ -376,7 +397,6 @@ export function basicOutboundSettings(raw: unknown, canonical: string): BasicOut
             serverName: 'serverName',
             fingerprint: 'fingerprint',
             password: 'realityPassword',
-            publicKey: 'realityPassword',
             shortId: 'shortId',
             spiderX: 'spiderX',
             show: 'realityShow',

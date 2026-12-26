@@ -1,4 +1,4 @@
-import { jsonEqual, ownValue, parseJson, patchProjection } from './xrayJson';
+import { jsonArray, jsonEqual, ownValue, parseJson, patchProjection } from './xrayJson';
 import type { NativeProjection } from './nativeProjection';
 
 /** The pinned core gives `domains` precedence, but `sourceIP` precedence over `source`. */
@@ -14,6 +14,7 @@ export function effectiveRoutingFields(raw: Record<string, unknown>): Record<str
 export function projectNativeRule(
   rule: { native?: NativeProjection },
   fields: Record<string, unknown>,
+  inboundTagMap?: ReadonlyMap<string, string>,
 ): Record<string, unknown> {
   if (!rule.native) return fields;
   const result = patchProjection(rule.native.original, rule.native.projection, fields);
@@ -22,6 +23,16 @@ export function projectNativeRule(
     ['sourceIP', 'source'],
   ])
     if (!jsonEqual(rule.native.projection[key], fields[key])) delete result[alias];
+  // Follow renamed inputs only for untouched predicates. An edited list already
+  // names the current inputs, including when two names have traded places.
+  if (
+    inboundTagMap?.size &&
+    jsonArray(result.inboundTag) &&
+    jsonEqual(fields.inboundTag, rule.native.projection.inboundTag)
+  )
+    result.inboundTag = result.inboundTag.map((tag) =>
+      typeof tag === 'string' ? (inboundTagMap.get(tag) ?? tag) : tag,
+    );
   return result;
 }
 

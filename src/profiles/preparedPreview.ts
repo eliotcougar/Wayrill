@@ -40,5 +40,5 @@ export function preparedPreview(graph: GraphState, node: RuleNode) {
     throw new Error('Prepared outbound exceeds the executable outbound budget.');
   if (new TextEncoder().encode(JSON.stringify(config)).length > LIMITS.configBytes)
     throw new Error('Prepared outbound exceeds the 16 MiB configuration budget.');
-  return { config, warnings: policy.warnings };
+  return { config, warnings: policy.warnings.map((issue) => issue.message) };
 }

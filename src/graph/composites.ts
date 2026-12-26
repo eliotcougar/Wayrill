@@ -22,7 +22,7 @@ import { jsonEqual, jsonRecord, checkJson, parseJson, parseJsonObject } from './
 import { fieldProblem } from './settingValidation';
 import { isOutboundKind, outboundPreview, outboundProblems } from './outbounds';
 import { LIMITS } from '../limits';
-import type { GraphState, RuleNode, RuleNodeData, Diagnostic } from './types';
+import type { GraphState, RuleNode, RuleNodeData } from './types';
 
 export {
   readProxyChain,
@@ -278,35 +278,8 @@ export interface CompositeExpansion {
   references: Set<string>;
   changed: boolean;
 }
-/** Internal relay nodes have no canvas wires. Report real problems on their owning card. */
-export function graphError(error: unknown) {
-  const data = error !== null && typeof error === 'object' ? error : {};
-  return {
-    message: 'message' in data && typeof data.message === 'string' ? data.message : String(error),
-    nodeId: 'nodeId' in data && typeof data.nodeId === 'string' ? data.nodeId : undefined,
-    fieldKey: 'fieldKey' in data && typeof data.fieldKey === 'string' ? data.fieldKey : undefined,
-  };
-}
-export function compositeDiagnostics(
-  expansion: CompositeExpansion,
-  issues: Diagnostic[],
-): Diagnostic[] {
-  return issues
-    .filter(
-      (issue) =>
-        !(
-          issue.severity === 'warning' &&
-          issue.nodeId &&
-          (expansion.origins.has(issue.nodeId) || expansion.references.has(issue.nodeId)) &&
-          (issue.message.endsWith('has no incoming path.') ||
-            issue.message.includes('unreachable from any runtime inbound'))
-        ),
-    )
-    .map((issue) => ({
-      ...issue,
-      nodeId: issue.nodeId ? (expansion.origins.get(issue.nodeId) ?? issue.nodeId) : undefined,
-    }));
-}
+export { graphError, compositeDiagnostics } from '@wayrill/core/graphDiagnostics';
+
 export function expandCompositeOutbounds(source: GraphState): CompositeExpansion {
   const original = allOutboundNodes(source);
   const byId = new Map(original.map((n) => [n.id, n]));

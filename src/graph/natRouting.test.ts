@@ -2,6 +2,7 @@ import { expect, it } from 'vitest';
 import { makeNode } from './catalog';
 import { factoryDefaults } from './defaults';
 import { compileRuntimeGraph } from './runtime';
+import { importXrayConfig } from './xrayImport';
 import { tableSettings, type TableRule } from './rules';
 import { NAT_ROUTING_TAG } from './tun';
 import type { GraphState } from './types';
@@ -110,7 +111,9 @@ it('warns about application conditions only on a dedicated NAT path', () => {
   ];
 
   const shared = compileRuntimeGraph(g);
-  expect(shared.warnings.join('\n')).not.toContain('do not match Windows NAT traffic');
+  expect(shared.warnings.map((w) => w.message).join('\n')).not.toContain(
+    'do not match Windows NAT traffic',
+  );
   expect(shared.config.routing).toMatchObject({
     rules: expect.arrayContaining([
       expect.objectContaining({ inboundTag: [NAT_ROUTING_TAG], outboundTag: 'block' }),
@@ -119,7 +122,53 @@ it('warns about application conditions only on a dedicated NAT path', () => {
 
   g.nodes[0].data.settings.separateNatTraffic = true;
   g.edges.push(edge('tun', 'nat-data', 'filter'));
-  expect(compileRuntimeGraph(g).warnings.join('\n')).toContain(
+  expect(
+    compileRuntimeGraph(g)
+      .warnings.map((w) => w.message)
+      .join('\n'),
+  ).toContain(
     'Specific app — host application and account conditions do not match Windows NAT traffic.',
+  );
+});
+
+it('keeps the NAT branch of a renamed native TUN scoped to its original rules', () => {
+  const graph = importXrayConfig(
+    JSON.stringify({
+      inbounds: [
+        {
+          Tag: 'host',
+          protocol: 'tun',
+          settings: { name: 'Wayrill-TUN', gateway: ['10.90.0.1/30'] },
+        },
+        { tag: 'proxy', protocol: 'socks', listen: '127.0.0.1', port: 1080 },
+      ],
+      outbounds: [
+        { tag: 'block', protocol: 'blackhole' },
+        { tag: 'direct', protocol: 'freedom' },
+      ],
+      routing: {
+        rules: [
+          { type: 'field', inboundTag: ['proxy'], port: '80', outboundTag: 'direct' },
+          { type: 'field', inboundTag: ['host'], port: '443', outboundTag: 'direct' },
+        ],
+      },
+    }),
+  );
+  const tun = graph.nodes.find((n) => n.data.kind === 'tun-inbound')!;
+  const proxy = graph.nodes.find((n) => n.data.settings.tag === 'proxy')!;
+  tun.data.settings.tag = 'proxy';
+  proxy.data.settings.tag = 'host';
+  const direct = rules(graph).filter((r) => r.outboundTag === 'direct');
+  expect(direct).toHaveLength(3);
+  expect(direct).toEqual(
+    expect.arrayContaining([
+      expect.objectContaining({
+        inboundTag: [NAT_ROUTING_TAG],
+        port: '443',
+        outboundTag: 'direct',
+      }),
+      expect.objectContaining({ inboundTag: ['proxy'], port: '443' }),
+      expect.objectContaining({ inboundTag: ['host'], port: '80' }),
+    ]),
   );
 });

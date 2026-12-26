@@ -11,7 +11,7 @@ import { compileRuntimeGraph } from './runtime';
 import { parseGraph, serializeGraph } from './model';
 import { canDuplicateNode } from './editing';
 import { tableSettings, readRuleTable, type TableRule } from './rules';
-import type { GraphState } from './types';
+import type { Diagnostic, GraphState } from './types';
 import { protocolProblems } from './protocols';
 
 const sharing: SharingInspection = {
@@ -102,7 +102,7 @@ const row = (all: boolean): TableRule => ({
 });
 it('keeps eligible OR destinations and common conditions; never broadens an unsupported AND variant', () => {
   const node = makeNode('routing-filter', { x: 0, y: 0 }),
-    warnings: string[] = [];
+    warnings: Diagnostic[] = [];
   expect(sharedRuleVariants(row(false), false, warnings, node)).toEqual([
     { domain: ['full:example.com'], port: '443', network: 'tcp' },
   ]);

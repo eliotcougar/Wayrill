@@ -77,14 +77,4 @@ export interface NodeDefinition {
   fields: SettingDefinition[];
   sections?: SettingSection[];
 }
-export interface Diagnostic {
-  severity: 'error' | 'warning';
-  message: string;
-  nodeId?: string;
-  fieldKey?: string;
-  rowId?: string;
-  controlId?: string;
-  outputId?: string;
-  portId?: string;
-  scope?: 'defaults';
-}
+export type { Diagnostic } from '@wayrill/core/graphDiagnostics';

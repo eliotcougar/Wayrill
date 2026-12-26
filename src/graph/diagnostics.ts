@@ -1,9 +1,8 @@
-import { ownValue } from './xrayJson';
+import { uniqueDiagnostics } from '@wayrill/core/graphDiagnostics';
 import { settingText } from '@wayrill/core/settings';
 import { listenerProblem, listenerEndpointsConflict } from './listeners';
 import { isGeneratedTag } from './tags';
 import { enabledInboundGraph, isGraphInbound, isDisabledInbound } from './inboundState';
-import { RoutingPathError } from './routingPaths';
 import { policyCandidates, readPolicySources, resolvePolicyReference } from './policySources';
 import { diagnoseXrayGraph } from './xrayCompiler';
 import { loopbackProblems, outboundDependencyProblems } from './protocols';
@@ -14,7 +13,7 @@ import { inboundPreview, inboundEndpoints, isInboundKind } from './inbounds';
 import { isExecutableOutboundKind } from './outbounds';
 import { isXrayOutbound } from './xrayNodes';
 import { isNativeDnsHandler } from './dns';
-import { listEntries, readRuleTable, resolveRuleApplications } from './rules';
+import { readRuleTable, resolveRuleApplications } from './rules';
 import { effectivePoolApplications, selectorKey } from './applications';
 import { resolveGraph } from './defaults';
 import type { Diagnostic, GraphState, RuleNode } from './types';
@@ -99,6 +98,7 @@ function checkRuntimeGraph(
       fieldKey,
       message: node ? `${node.data.label}: ${message}` : message,
     });
+  const applicationBindings = effectivePoolApplications(graph);
   const inputs = graph.nodes.filter((n) => isInboundKind(n.data.kind));
   if (!inputs.length)
     add(undefined, 'Enable at least one inbound or local capture source before running.');
@@ -183,7 +183,7 @@ function checkRuntimeGraph(
         let catchAll = false;
         const predicates = new Set<string>();
         for (const rule of active) {
-          const row = resolveRuleApplications(rule, effectivePoolApplications(graph));
+          const row = resolveRuleApplications(rule, applicationBindings);
           if (!row.enabled) continue;
           const predicate = JSON.stringify({
             conditions: Object.entries(row.conditions)
@@ -202,27 +202,6 @@ function checkRuntimeGraph(
             );
           if (row.matchAll) catchAll = true;
           else predicates.add(predicate);
-          const inbound = ownValue(row.conditions, 'inboundTag');
-          if (inbound?.trim()) {
-            const incoming = graph.edges
-              .filter(
-                (e) => e.target === node.id && ['data', 'traffic'].includes(e.sourceHandle ?? ''),
-              )
-              .map((e) => byId.get(e.source))
-              .filter((n): n is RuleNode => !!n && isInboundKind(n.data.kind));
-            const tags = listEntries(inbound);
-            if (
-              incoming.length &&
-              !incoming.some((n) => tags.includes(String(n.data.settings.tag)))
-            )
-              add(
-                node,
-                `${row.name} excludes every inbound connected to this filter.`,
-                'inboundTag',
-                'warning',
-                { rowId: row.id },
-              );
-          }
         }
       } catch {
         /* Field validation already reports malformed rule tables. */
@@ -268,6 +247,7 @@ function checkRuntimeGraph(
         'This node is unreachable from any runtime inbound or global DNS path.',
         undefined,
         'warning',
+        { code: 'unreachable' },
       );
   if (!issues.some((i) => i.severity === 'error')) {
     try {
@@ -287,37 +267,15 @@ function checkRuntimeGraph(
           'json',
           issue.severity,
         );
-      for (const warning of compiled.warnings)
-        if (!issues.some((i) => i.severity === 'warning' && i.message === warning))
-          issues.push({
-            severity: 'warning',
-            message: warning,
-            nodeId: graph.nodes.find((n) => warning.startsWith(`${n.data.label}:`))?.id,
-          });
+      for (const warning of compiled.warnings) issues.push(warning);
     } catch (e) {
-      const message = e instanceof Error ? e.message : String(e);
-      issues.push({
-        severity: 'error',
-        message,
-        nodeId:
-          e instanceof RoutingPathError
-            ? e.nodeId
-            : graph.nodes.find((n) => message.startsWith(`${n.data.label}:`))?.id,
-        fieldKey: e instanceof RoutingPathError ? e.fieldKey : undefined,
-      });
+      const issue = graphError(e);
+      if (!issue.nodeId) {
+        const owners = graph.nodes.filter((n) => issue.message.startsWith(n.data.label + ':'));
+        if (owners.length === 1) issue.nodeId = owners[0].id;
+      }
+      issues.push({ severity: 'error', ...issue });
     }
   }
-  return issues.filter(
-    (issue, index, all) =>
-      all.findIndex(
-        (i) =>
-          i.severity === issue.severity &&
-          i.nodeId === issue.nodeId &&
-          i.message === issue.message &&
-          i.fieldKey === issue.fieldKey &&
-          i.rowId === issue.rowId &&
-          i.outputId === issue.outputId &&
-          i.portId === issue.portId,
-      ) === index,
-  );
+  return uniqueDiagnostics(issues);
 }

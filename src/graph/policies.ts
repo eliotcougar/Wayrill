@@ -1,3 +1,4 @@
+import { uniqueDiagnostics } from '@wayrill/core/graphDiagnostics';
 import { settingText } from '@wayrill/core/settings';
 import { validWeights, policyWeight } from '@wayrill/core/policyWeights';
 import { jsonText, jsonArray, parseJson } from './xrayJson';
@@ -476,7 +477,7 @@ export interface PolicyCompilation {
   balancers: Record<string, unknown>[];
   outbounds: Record<string, unknown>[];
   observation: Record<string, unknown>;
-  warnings: string[];
+  warnings: Diagnostic[];
 }
 export function compilePolicies(
   graph: GraphState,
@@ -490,7 +491,7 @@ export function compilePolicies(
     aliases = new Map<string, string>(),
     observedGroups = new Map<string, string>(),
     tagSet = new Set<string>(),
-    warnings: string[] = [];
+    warnings: Diagnostic[] = [];
   const destination = (id: string, port: string) => {
     const matches = graph.edges.filter((e) => e.source === id && e.sourceHandle === port);
     const target = matches.length === 1 && graph.nodes.find((n) => n.id === matches[0].target);
@@ -568,11 +569,7 @@ export function compilePolicies(
     tagSet.add(tag);
     const candidates = groupCandidates.get(group.id)!,
       targets = candidates.map((c) => c.node);
-    warnings.push(
-      ...policySourceProblems(graph, group)
-        .filter((p) => p.severity === 'warning')
-        .map((p) => p.message),
-    );
+    warnings.push(...policySourceProblems(graph, group).filter((p) => p.severity === 'warning'));
     if (targets.some((n) => !isXrayOutbound(n)))
       throw new Error(
         `${data.label}: candidates must be executable outbound nodes; nested policy groups are unsupported by Xray.`,
@@ -614,9 +611,11 @@ export function compilePolicies(
           rewriteBundle(n, alias);
           aliases.set(n.id, alias);
         }
-        warnings.push(
-          `${data.label}: a separate core destination preserves exact membership for ${n.data.label}.`,
-        );
+        warnings.push({
+          severity: 'warning',
+          nodeId: group.id,
+          message: `${data.label}: a separate core destination preserves exact membership for ${n.data.label}.`,
+        });
         return alias;
       });
     }
@@ -732,7 +731,11 @@ export function compilePolicies(
       s = data.settings;
     const observerSubjects = subjectsByObserver.get(observer.id)!;
     if (s.subjects === 'groups' && !observerSubjects.length) {
-      warnings.push(`${data.label}: no observed outbounds are connected; observation is inactive.`);
+      warnings.push({
+        severity: 'warning',
+        nodeId: observer.id,
+        message: `${data.label}: no observed outbounds are connected; observation is inactive.`,
+      });
       continue;
     }
     const problems = policyProblems(data).filter((p) => p.severity === 'error');
@@ -820,6 +823,6 @@ export function compilePolicies(
     outbounds: extraOutbounds,
     displayNames: Object.fromEntries(displayNames),
     observation,
-    warnings: [...new Set(warnings)],
+    warnings: uniqueDiagnostics(warnings),
   };
 }

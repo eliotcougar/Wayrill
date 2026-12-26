@@ -1,9 +1,14 @@
+import { nativeValue } from '@wayrill/core/nativeProperties';
+import {
+  nativeTagChanges,
+  nativeTags,
+  remapOutboundReferences,
+} from '@wayrill/core/outboundReferences';
+import { uniqueDiagnostics } from '@wayrill/core/graphDiagnostics';
 import { parseListenEndpoint } from '@wayrill/core/addressValidation';
 import { settingText } from '@wayrill/core/settings';
 import { sharedConfigRules, icsNodeProblems, sharedRuleVariants } from './internetSharing';
 import { compileNatRouting } from './natRouting';
-import { outboundReferences } from '@wayrill/core/outboundReferences';
-import { getNativePath } from '@wayrill/core/nativeProperties';
 import { listenerProblem, listenerEndpointsConflict } from './listeners';
 import { isDisabledInbound } from './inboundState';
 import { udpDnsPolicyWarnings } from './dnsTransport';
@@ -345,7 +350,14 @@ export function compileXrayGraph(
     }
   }
   const inbounds = inputNodes.map((n) => xrayInboundConfig(n.data));
-  let outbounds = outputNodes.map((n) => xrayOutboundConfig(n.data));
+  const inboundTagMap = nativeTagChanges(allInputNodes);
+  const outboundTagMap = nativeTagChanges(outputNodes);
+  let outbounds = outputNodes.map(({ data }) => {
+    const outbound = xrayOutboundConfig(data);
+    if (data.native)
+      remapOutboundReferences(outbound, outboundTagMap, inboundTagMap, data.native.original);
+    return outbound;
+  });
   if (outbounds.length) {
     const fallback = fallbackNode!;
     if (!isXrayOutbound(fallback) && fallback.data.kind !== 'policy-group')
@@ -358,42 +370,9 @@ export function compileXrayGraph(
       outbounds = [outbounds[index], ...outbounds.filter((_, i) => i !== index)];
     }
   }
-  const tagSet = new Set<string>();
-  for (const o of outbounds) {
-    const tag = jsonText(o.tag ?? '');
-    if (tag && tagSet.has(tag)) throw new Error('Duplicate native outbound tag.');
-    if (tag) tagSet.add(tag);
-  }
-  const inboundTags = new Set<string>();
-  for (const i of inbounds) {
-    const tag = jsonText(i.tag ?? '');
-    if (tag && inboundTags.has(tag)) throw new Error('Duplicate native inbound tag.');
-    if (tag) inboundTags.add(tag);
-  }
-  const tags = (nodes: RuleNode[]) =>
-    new Map(
-      nodes
-        .filter(
-          (n) =>
-            n.data.native &&
-            typeof n.data.native.original.tag === 'string' &&
-            n.data.native.original.tag &&
-            n.data.settings.tag,
-        )
-        .map((n) => [String(n.data.native!.original.tag), String(n.data.settings.tag)]),
-    );
-  const inboundTagMap = tags(allInputNodes),
-    outboundTagMap = tags(outputNodes);
-  const outputByTag = new Map(outputNodes.map((n) => [n.data.settings.tag, n]));
-  for (const o of outbounds) {
-    const node = outputByTag.get(String(o.tag)),
-      old = node?.data.native?.original;
-    for (const ref of outboundReferences(o, 'all'))
-      if (old && getNativePath(old, ref.path) === ref.tag)
-        ref.object[ref.key] =
-          (ref.namespace === 'outbound' ? outboundTagMap : inboundTagMap).get(ref.tag) ?? ref.tag;
-  }
-  const applicationWarnings: string[] = [];
+  nativeTags(outbounds, 'outbound');
+  nativeTags(inbounds, 'inbound');
+  const applicationWarnings: Diagnostic[] = [];
   const captureAvailable = inputNodes.some((n) => n.data.kind === 'tun-inbound');
   const ordinaryAvailable = inputNodes.some((n) => n.data.kind !== 'tun-inbound');
   const rules = paths.expand(
@@ -415,21 +394,16 @@ export function compileXrayGraph(
       },
       project: (_node, row) => {
         if (captureAvailable && ordinaryAvailable && hasCaptureOnlyApplications(row))
-          applicationWarnings.push(
-            `${_node.data.label}: ${row.name} — child-process, app and service matching applies only to local capture; proxy requests use supported conditions and fallback.`,
-          );
-        return captureRuleVariants(row, captureAvailable ? 'shared' : 'native').map((projected) => {
-          const raw = projectNativeRule(row, projected);
-          if (
-            jsonArray(raw.inboundTag) &&
-            row.native &&
-            jsonEqual(projected.inboundTag, row.native.projection.inboundTag)
-          )
-            raw.inboundTag = raw.inboundTag.map((tag) =>
-              typeof tag === 'string' ? (inboundTagMap.get(tag) ?? tag) : tag,
-            );
-          return raw;
-        });
+          applicationWarnings.push({
+            severity: 'warning',
+            nodeId: _node.id,
+            rowId: row.id,
+            fieldKey: 'applications',
+            message: `${_node.data.label}: ${row.name} — child-process, app and service matching applies only to local capture; proxy requests use supported conditions and fallback.`,
+          });
+        return captureRuleVariants(row, captureAvailable ? 'shared' : 'native').map((fields) =>
+          projectNativeRule(row, fields, inboundTagMap),
+        );
       },
     },
   );
@@ -451,6 +425,7 @@ export function compileXrayGraph(
           };
         },
         applicationWarnings,
+        inboundTagMap,
       ),
     );
   for (const input of inputNodes.filter((n) => n.data.kind === 'ics-tun')) {
@@ -472,7 +447,7 @@ export function compileXrayGraph(
             applicationWarnings,
             node,
           ).map((variant) => {
-            const fields = projectNativeRule(row, variant);
+            const fields = projectNativeRule(row, variant, inboundTagMap);
             // This is a derived copy; retain the native ruleTag on the host rule.
             delete fields.ruleTag;
             return fields;
@@ -621,14 +596,15 @@ export function compileXrayGraph(
       trafficRuleCount: requireRecords(requireRecord(config.routing ?? {}).rules ?? []).length,
       dnsServerCount: dnsServers,
     },
-    warnings: [
-      ...new Set(applicationWarnings),
-      ...paths.warnings,
-      ...fakeIssues.filter((i) => i.severity === 'warning').map((i) => i.message),
-      ...requiredXrayAssets(config).map(
-        (a) => `Xray needs the matching ${a} asset for this configuration.`,
-      ),
-    ],
+    warnings: uniqueDiagnostics([
+      ...applicationWarnings,
+      ...paths.warnings(),
+      ...fakeIssues.filter((i) => i.severity === 'warning'),
+      ...requiredXrayAssets(config).map((a): Diagnostic => ({
+        severity: 'warning',
+        message: `Xray needs the matching ${a} asset for this configuration.`,
+      })),
+    ]),
   };
 }
 export function requiredXrayAssets(config: Record<string, unknown>): string[] {
@@ -762,7 +738,7 @@ export function diagnoseXrayGraph(
   )) {
     try {
       const inbound = xrayInboundConfig(node.data),
-        tag = jsonText(inbound.tag ?? '');
+        tag = jsonText(nativeValue(inbound, 'tag') ?? '');
       if (tag && inputTags.has(tag)) {
         add(node, 'Another inbound uses this inbound tag.', 'error', 'tag');
         add(inputTags.get(tag), 'Another inbound uses this inbound tag.', 'error', 'tag');
@@ -793,7 +769,7 @@ export function diagnoseXrayGraph(
   }
   try {
     const compiled = compile ? compile() : compileXrayGraph(graph);
-    for (const warning of compiled.warnings) add(undefined, warning, 'warning');
+    for (const warning of compiled.warnings) issues.push(warning);
     for (const issue of outboundDependencyProblems(compiled.config))
       add(
         graph.nodes.find((n) => isXrayOutbound(n) && n.data.settings.tag === issue.tag),
@@ -863,7 +839,7 @@ export function diagnoseXrayGraph(
         'warning',
       );
   } catch (e) {
-    add(undefined, e instanceof Error ? e.message : String(e));
+    issues.push({ severity: 'error', ...graphError(e) });
   }
-  return issues;
+  return uniqueDiagnostics(issues);
 }

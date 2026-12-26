@@ -28,7 +28,9 @@ describe('FakeDNS pools and resolver graph', () => {
     ]);
     expect(getOutputPorts('fakedns')).toEqual([]);
     expect(parseGraph(serializeGraph(graph)).nodes.map((n) => n.data.kind)).toContain('fakedns');
-    expect(compiled.warnings).not.toContainEqual(expect.stringContaining('no inbound'));
+    expect(compiled.warnings.map((w) => w.message)).not.toContainEqual(
+      expect.stringContaining('no inbound'),
+    );
     expect(compiled.config.routing).toEqual(
       expect.objectContaining({
         rules: expect.arrayContaining([

@@ -187,6 +187,43 @@ describe.each([
     },
   ],
 ] as const)('%s outbound import/export', (_app, importOutbound, render) => {
+  it('uses Xray REALITY password precedence when importing JSON with legacy publicKey', () => {
+    const password = Buffer.alloc(32, 1).toString('base64url');
+    const publicKey = Buffer.alloc(32, 2).toString('base64url');
+    const outbound = (keys: Record<string, unknown>) => ({
+      protocol: 'vless',
+      settings: { address: 'edge.example', port: 443, id: fixtureId, encryption: 'none' },
+      streamSettings: {
+        network: 'raw',
+        security: 'reality',
+        realitySettings: { serverName: 'edge.example', fingerprint: 'chrome', ...keys },
+      },
+    });
+    for (const keys of [
+      { password, publicKey },
+      { publicKey, password },
+      { password, publicKey: '' },
+      { password },
+      { password: '', publicKey },
+      { publicKey },
+    ]) {
+      const config = render(outbound(keys));
+      expect(config).toMatchObject({
+        streamSettings: {
+          realitySettings: { password: keys.password || publicKey, serverName: 'edge.example' },
+        },
+      });
+      expect(config).not.toHaveProperty('streamSettings.realitySettings.publicKey');
+    }
+    const mixed = render(outbound({ Password: password, publickey: publicKey }));
+    expect(mixed).toHaveProperty('streamSettings.realitySettings.password', password);
+    expect(mixed).not.toHaveProperty('streamSettings.realitySettings.Password');
+    expect(mixed).not.toHaveProperty('streamSettings.realitySettings.publickey');
+    expect(() => importOutbound(outbound({ password, Password: publicKey }))).toThrow();
+    expect(() => importOutbound(outbound({ password: false, publicKey }))).toThrow();
+    expect(() => importOutbound(outbound({ password, publicKey: [] }))).toThrow();
+  });
+
   it('keeps TLS values across empty or equivalent aliases and retains conflicting links unresolved', () => {
     const base = 'trojan://qa@proxy.example:443?';
     const pin = 'ab'.repeat(32);

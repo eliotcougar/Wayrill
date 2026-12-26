@@ -196,7 +196,9 @@ describe('internal outbound sources', () => {
     expect(readPolicySources(groupNode(absent).data).subscriptions[0].missing).toBe(true);
     expect(compileRuntimeGraph(absent).config).toEqual(compileRuntimeGraph(next).config);
     expect(
-      compileRuntimeGraph(absent).warnings.some((w) => w.includes('saved outbound snapshot')),
+      compileRuntimeGraph(absent).warnings.some((w) =>
+        w.message.includes('saved outbound snapshot'),
+      ),
     ).toBe(true);
   });
   it('uses a configured fallback for an empty filtered set and reports an unprotected empty set', () => {

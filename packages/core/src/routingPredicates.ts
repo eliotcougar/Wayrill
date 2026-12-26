@@ -129,6 +129,12 @@ function intersectLists(
   return result.size ? [...result] : null;
 }
 export function intersectPredicates(a: Fields, b: Fields, maxTerms: number): Fields | null {
+  const result = predicateIntersection(a, b, maxTerms);
+  return typeof result === 'string' ? null : result;
+}
+
+/** Return the combined fields, or the first field that rules out this path. */
+export function predicateIntersection(a: Fields, b: Fields, maxTerms: number): Fields | string {
   // A native alias must not override a parent condition after flattening. Keep
   // untouched root rules exact; canonicalize only when combining that predicate.
   if (
@@ -187,7 +193,7 @@ export function intersectPredicates(a: Fields, b: Fields, maxTerms: number): Fie
     } else if (ips.has(key) || key === 'domain')
       intersection = intersectLists(array(old), array(value), key, maxTerms);
     else throw new Error(`Different native ${key} values`);
-    if (intersection === null) return null;
+    if (intersection === null) return key;
     result.set(key, intersection);
   }
   return Object.fromEntries(result);

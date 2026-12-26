@@ -485,6 +485,15 @@ export const hasCaptureOnlyApplications = (rule: TableRule, bindings?: PoolAppli
     (r) => r.enabled && (r.kind === 'pool' || isCaptureOnlyApplication(r)),
   );
 
+export class RuleFieldError extends Error {
+  constructor(
+    public fieldKey: string,
+    message: string,
+  ) {
+    super(message);
+  }
+}
+
 /** Shared filters retain identity predicates until the compiler separates source scopes. */
 export function captureRuleVariants(
   rule: TableRule,
@@ -495,7 +504,8 @@ export function captureRuleVariants(
   if (!rule.enabled) return [];
   if (scope === 'capture') return fieldVariants(rule, captureRuleFields(rule, true));
   if (scope === 'native' && hasCaptureOnlyApplications(rule))
-    throw new Error(
+    throw new RuleFieldError(
+      'applications',
       `${rule.name}: package, service and child-process matching requires TUN capture connected to this filter.`,
     );
   return fieldVariants(rule, captureRuleFields(rule));

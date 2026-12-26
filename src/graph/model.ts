@@ -562,6 +562,7 @@ export function diagnoseGraph(graph: GraphState): Diagnostic[] {
         severity: 'warning',
         nodeId: node.id,
         portId: 'in',
+        code: 'no-input',
         message: `${node.data.label} has no incoming path.`,
       });
     for (const port of getOutputPorts(node.data.kind, node.data))

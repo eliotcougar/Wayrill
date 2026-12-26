@@ -2,31 +2,17 @@ import { NAT_ROUTING_TAG } from './tun';
 import { captureRuleVariants, projectNativeRule, type TableRule } from './rules';
 import { isDisabledInbound } from './inboundState';
 import type { routingPaths } from './routingPaths';
-import type { GraphState, RuleNode } from './types';
+import type { Diagnostic, GraphState, RuleNode } from './types';
 
 /** Forwarded clients have a recovered source, but no host application/account identity. */
-export function natRuleVariants(row: TableRule, inputTags?: string[]): Record<string, unknown>[] {
-  return captureRuleVariants(row, 'capture')
-    .map((variant) => projectNativeRule(row, variant))
-    .filter(
-      (variant) =>
-        !['_wayrillApplications', 'process', 'user', 'localOS'].some((key) =>
-          Object.hasOwn(variant, key),
-        ),
-    )
-    .flatMap((variant) => {
-      if (!inputTags || !Array.isArray(variant.inboundTag)) return [variant];
-      return variant.inboundTag.some((tag) => inputTags.includes(String(tag)))
-        ? [{ ...variant, inboundTag: [NAT_ROUTING_TAG] }]
-        : [];
-    });
-}
+const hostConditions = ['_wayrillApplications', 'process', 'user', 'localOS'];
 
 export function compileNatRouting(
   graph: GraphState,
   paths: ReturnType<typeof routingPaths>,
   terminal: (node: RuleNode, allowDns: boolean) => Record<string, string>,
-  warnings: string[],
+  warnings: Diagnostic[],
+  inboundTagMap?: ReadonlyMap<string, string>,
 ): Record<string, unknown>[] {
   const rules: Record<string, unknown>[] = [];
   for (const input of graph.nodes.filter(
@@ -35,21 +21,31 @@ export function compileNatRouting(
     const separate = input.data.settings.separateNatTraffic === true;
     const dataPort = separate ? 'nat-data' : 'traffic',
       dnsPort = separate ? 'nat-dns' : 'dns';
+    const inputTag = String(input.data.settings.tag);
     const project = (node: RuleNode, row: TableRule) => {
-      const variants = natRuleVariants(row, [
-        String(input.data.settings.tag),
-        typeof input.data.native?.original.tag === 'string' ? input.data.native.original.tag : '',
-      ]);
-      if (separate && natRuleVariants(row).length !== captureRuleVariants(row, 'capture').length)
-        warnings.push(
-          `${node.data.label}: ${row.name} — host application and account conditions do not match Windows NAT traffic.`,
-        );
+      const variants = captureRuleVariants(row, 'capture').map((fields) =>
+        projectNativeRule(row, fields, inboundTagMap),
+      );
+      const eligible = variants.filter(
+        (variant) => !hostConditions.some((key) => Object.hasOwn(variant, key)),
+      );
+      if (separate && eligible.length !== variants.length)
+        warnings.push({
+          severity: 'warning',
+          nodeId: node.id,
+          rowId: row.id,
+          fieldKey: 'applications',
+          message: `${node.data.label}: ${row.name} — host application and account conditions do not match Windows NAT traffic.`,
+        });
       // This branch is a derived copy; keep an imported ruleTag on its original
       // host rule only. The routing trace still identifies the editor's rule.
-      return variants.map((variant) => {
-        const fields = { ...variant };
+      return eligible.flatMap((fields) => {
+        if (Array.isArray(fields.inboundTag)) {
+          if (!fields.inboundTag.includes(inputTag)) return [];
+          fields.inboundTag = [NAT_ROUTING_TAG];
+        }
         delete fields.ruleTag;
-        return fields;
+        return [fields];
       });
     };
     if (graph.edges.some((edge) => edge.source === input.id && edge.sourceHandle === dnsPort))

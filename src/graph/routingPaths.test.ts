@@ -27,6 +27,20 @@ const rule = (
   output = 'shared',
   matchAll = false,
 ): TableRule => ({ id, name: id, conditions, output, enabled: true, matchAll });
+function addSecondInput(graph: GraphState, target: string) {
+  const http = makeProxyInbound('http', { x: 0, y: 0 }, 'second-input');
+  Object.assign(http.data.settings, { tag: 'second', port: 2081 });
+  graph.nodes.push(http);
+  for (const port of ['dns', 'data'])
+    graph.edges.push({
+      id: `second-${port}`,
+      source: http.id,
+      sourceHandle: port,
+      target: port === 'dns' ? 'test-block' : target,
+      targetHandle: 'in',
+    });
+  return http;
+}
 function assertEquivalent(graph: GraphState) {
   const config = compileRuntimeGraph(parseGraph(serializeGraph(graph))).config;
   const inputs = graph.nodes.filter(
@@ -51,6 +65,30 @@ function assertEquivalent(graph: GraphState) {
 }
 
 describe('Flattened routing paths', () => {
+  it('identifies an unsupported application rule on an imported graph', () => {
+    const graph = importXrayConfig(
+      JSON.stringify({
+        inbounds: [{ tag: 'in', protocol: 'socks', listen: '127.0.0.1', port: 1080 }],
+        outbounds: [{ tag: 'direct', protocol: 'freedom' }],
+        routing: { rules: [{ type: 'field', port: '443', outboundTag: 'direct' }] },
+      }),
+    );
+    const filter = graph.nodes.find((n) => n.id === graph.xray!.routingNodeId)!;
+    const table = readRuleTable(filter.data.settings);
+    const row = table.rules[0];
+    row.applications = [
+      { kind: 'service', value: 'Svc', mode: 'name', children: false, enabled: true },
+    ];
+    Object.assign(filter.data.settings, tableSettings(table));
+    expect(
+      diagnoseRuntimeGraph(graph).find((issue) => issue.message.includes('requires TUN')),
+    ).toMatchObject({
+      nodeId: filter.id,
+      rowId: row.id,
+      fieldKey: 'applications',
+    });
+  });
+
   const packets = routingPackets();
   it.each([
     { native: false, seed: 42 },
@@ -80,23 +118,64 @@ describe('Flattened routing paths', () => {
       rule('later', { protocol: 'tls' }, 'blocked'),
       rule('udp', { network: 'udp' }),
     ]);
-    const http = makeProxyInbound('http', { x: 0, y: 0 }, 'second-input');
-    Object.assign(http.data.settings, { tag: 'second', port: 2081 });
-    graph.nodes.push(http);
-    for (const port of ['dns', 'data'])
-      graph.edges.push({
-        id: `second-${port}`,
-        source: http.id,
-        sourceHandle: port,
-        target: port === 'dns' ? 'test-block' : root.id,
-        targetHandle: 'in',
-      });
+    addSecondInput(graph, root.id);
     const config = assertEquivalent(graph);
     const rules = (config.routing as { rules: Fields[] }).rules;
     expect(rules.slice(2, 4)).toMatchObject([
       { port: '80,443', domain: ['domain:example.net'], balancerTag: 'policy-group' },
       { port: '80,443', outboundTag: 'block' },
     ]);
+  });
+  it('distinguishes a disjoint input from an unreachable row even with identical filter labels', () => {
+    const graph = createChainedExample();
+    const first = graph.nodes.find((n) => n.id === 'policy-input')!;
+    const root = graph.nodes.find((n) => n.id === 'entry-filter')!;
+    const child = graph.nodes.find((n) => n.id === 'shared-filter')!;
+    root.data.label = child.data.label;
+    const second = addSecondInput(graph, child.id);
+    const inboundTag = String(first.data.settings.tag);
+    change(child, [rule('limited', { inboundTag, domain: 'domain:example.net' }, 'group')]);
+    const issues = diagnoseRuntimeGraph(graph);
+    expect(issues).toEqual([
+      expect.objectContaining({
+        nodeId: child.id,
+        rowId: 'limited',
+        code: 'disjoint-path',
+        severity: 'warning',
+        message: expect.stringContaining('second'),
+      }),
+    ]);
+    const config = compileRuntimeGraph(graph).config;
+    const packet = {
+      inboundTag,
+      port: 443,
+      domain: 'example.net',
+      network: 'tcp',
+      protocol: 'tls',
+    };
+    expect(actual(config, packet)).toBe('policy-group');
+    expect(actual(config, { ...packet, inboundTag: 'second' })).toBe('block');
+
+    second.data.enabled = false;
+    expect(diagnoseRuntimeGraph(graph).filter((issue) => issue.rowId === 'limited')).toEqual([]);
+    second.data.enabled = true;
+    change(child, [rule('limited', { inboundTag: 'absent' }, 'group')]);
+    expect(diagnoseRuntimeGraph(graph)).toEqual([
+      expect.objectContaining({
+        nodeId: child.id,
+        rowId: 'limited',
+        code: 'excluded-inbounds',
+        fieldKey: 'inboundTag',
+      }),
+    ]);
+  });
+  it('keeps a path reachable if any alternative of the same rule can match', () => {
+    const graph = createChainedExample();
+    const root = graph.nodes.find((n) => n.id === 'entry-filter')!;
+    const child = graph.nodes.find((n) => n.id === 'shared-filter')!;
+    change(root, [rule('parent', { domain: 'full:example.net' })]);
+    change(child, [rule('child', { domain: 'full:other.test', ip: '192.0.2.1' }, 'group')]);
+    expect(diagnoseRuntimeGraph(graph)).toEqual([]);
   });
   it('keeps native network arrays effective when an imported rule becomes a child filter', () => {
     const graph = importXrayConfig(
@@ -157,6 +236,7 @@ describe('Flattened routing paths', () => {
     expect(issues).toContainEqual(
       expect.objectContaining({
         nodeId: child.id,
+        rowId: 'child',
         severity: 'error',
         message: expect.stringContaining('cannot combine'),
       }),

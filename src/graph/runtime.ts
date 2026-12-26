@@ -1,3 +1,4 @@
+import { uniqueDiagnostics } from '@wayrill/core/graphDiagnostics';
 import { settingText } from '@wayrill/core/settings';
 import { effectivePoolApplications } from './applications';
 import {
@@ -12,7 +13,7 @@ import { enabledInboundGraph, isDisabledInbound, isGraphInbound } from './inboun
 import { listenerProblem, listenerEndpointsConflict } from './listeners';
 import { resourceCompilationGraph, resourcePlans, type ResourceFilePlan } from './resources';
 import { captureReachableFilters, compileCaptureRouting, type CapturePlan } from './capture';
-import { routingPaths, RoutingPathError } from './routingPaths';
+import { routingPaths } from './routingPaths';
 import { LIMITS, CONFIG_LIMIT_LABEL, OUTBOUND_LIMIT_LABEL } from '../limits';
 import {
   compileFakeDnsPools,
@@ -36,7 +37,7 @@ import { isExecutableOutboundKind } from './outbounds';
 import { captureRuleVariants, hasCaptureOnlyApplications, type TableRule } from './rules';
 import { effectiveDefaults, factoryDefaults } from './defaults';
 import { udpListenerEnvironment } from './udpListeners';
-import type { GraphState, RuleNode } from './types';
+import type { Diagnostic, GraphState, RuleNode } from './types';
 import { getRoutingInput, markIPFallbacks, type RoutingInput } from './routingTrace';
 import { jsonRecord } from './xrayJson';
 
@@ -55,7 +56,7 @@ export interface RuntimeCompilation {
     trafficRuleCount: number;
     dnsServerCount: number;
   };
-  warnings: string[];
+  warnings: Diagnostic[];
 }
 
 // Xray evaluates one ordered rule list. Every client path gets an explicit fallback;
@@ -133,7 +134,7 @@ function compileActiveRuntimeGraph(source: GraphState, generated: boolean): Runt
   const diagnostics = compositeDiagnostics(expansion, diagnoseGraph(graph));
   const errors = diagnostics.filter((i) => i.severity === 'error');
   if (errors.length) throw new Error(errors.map((i) => i.message).join('\n'));
-  const warnings = diagnostics.filter((i) => i.severity === 'warning').map((i) => i.message);
+  const warnings = diagnostics.filter((i) => i.severity === 'warning');
   const inputs = graph.nodes.filter((n) => isInboundKind(n.data.kind));
   if (!inputs.length || inputs.length > 16)
     throw new Error('A runtime graph needs 1–16 configured Xray inbounds.');
@@ -219,31 +220,25 @@ function compileActiveRuntimeGraph(source: GraphState, generated: boolean): Runt
   const poolTunFilters = new Set(graph.poolId ? graph.poolTunFilters : undefined);
   const applicationBindings = effectivePoolApplications(graph);
   const project = (input: RuleNode, node: RuleNode, row: TableRule) => {
-    try {
-      if (input.data.kind === 'ics-tun')
-        return sharedRuleVariants(row, sharedFilterSources(graph, node.id).host, warnings, node);
-      const captured = input.data.kind === 'tun-inbound';
-      const shared =
-        !captured &&
-        (captureFilters.has(node.id) || (!row.poolPlacement && poolTunFilters.has(node.id)));
-      if (shared && hasCaptureOnlyApplications(row, applicationBindings))
-        warnings.push(
-          `${node.data.label}: ${row.name} — child-process, app and service matching is unavailable for ${input.data.label}; supported conditions and fallback still apply.`,
-        );
-      return captureRuleVariants(
-        row,
-        captured ? 'capture' : shared ? 'shared' : 'native',
-        applicationBindings,
-      );
-    } catch (error) {
-      const issue = new RoutingPathError(
-        node.id,
-        error instanceof Error ? error.message : String(error),
-        'applications',
-      );
-      Object.assign(issue, { rowId: row.id });
-      throw issue;
-    }
+    if (input.data.kind === 'ics-tun')
+      return sharedRuleVariants(row, sharedFilterSources(graph, node.id).host, warnings, node);
+    const captured = input.data.kind === 'tun-inbound';
+    const shared =
+      !captured &&
+      (captureFilters.has(node.id) || (!row.poolPlacement && poolTunFilters.has(node.id)));
+    if (shared && hasCaptureOnlyApplications(row, applicationBindings))
+      warnings.push({
+        severity: 'warning',
+        nodeId: node.id,
+        rowId: row.id,
+        fieldKey: 'applications',
+        message: `${node.data.label}: ${row.name} — child-process, app and service matching is unavailable for ${input.data.label}; supported conditions and fallback still apply.`,
+      });
+    return captureRuleVariants(
+      row,
+      captured ? 'capture' : shared ? 'shared' : 'native',
+      applicationBindings,
+    );
   };
   // DNS preclassification is global priority, before every input's Data branch.
   for (const input of inputs.filter(
@@ -277,14 +272,18 @@ function compileActiveRuntimeGraph(source: GraphState, generated: boolean): Runt
             (fields.protocol || fields.attrs) &&
             (!input.data.settings.sniffing || input.data.settings.metadataOnly)
           )
-            warnings.push(
-              `${input.data.label}: ${node.data.label} / ${row.name} needs payload inspection for protocol/HTTP attributes.`,
-            );
+            warnings.push({
+              severity: 'warning',
+              nodeId: node.id,
+              rowId: row.id,
+              fieldKey: fields.protocol ? 'protocol' : 'attrs',
+              message: `${input.data.label}: ${node.data.label} / ${row.name} needs payload inspection for protocol/HTTP attributes.`,
+            });
         },
       }),
     );
   }
-  warnings.push(...paths.warnings);
+  for (const issue of paths.warnings()) warnings.push(issue);
   const localDefaults = graph.defaults ?? factoryDefaults();
   const defaultSource = graph.poolSettings
     ? {
@@ -336,7 +335,7 @@ function compileActiveRuntimeGraph(source: GraphState, generated: boolean): Runt
   applyAutomaticFakeDnsSettings(graph, config);
   for (const issue of fakeDnsConfigProblems(config)) {
     if (issue.severity === 'error') throw new Error(issue.message);
-    warnings.push(issue.message);
+    warnings.push(issue);
   }
   sharedConfigRules(graph, config);
   const capture = compileCaptureRouting(graph, config);
@@ -363,6 +362,6 @@ function compileActiveRuntimeGraph(source: GraphState, generated: boolean): Runt
       trafficRuleCount: (config.routing as { rules: unknown[] }).rules.length,
       dnsServerCount: dns?.dns.servers.length ?? 0,
     },
-    warnings: [...new Set(warnings)],
+    warnings: uniqueDiagnostics(warnings),
   };
 }

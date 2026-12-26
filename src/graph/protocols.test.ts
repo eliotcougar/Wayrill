@@ -11,6 +11,22 @@ import { compileXrayGraph } from './xrayCompiler';
 import { importXrayConfig } from './xrayImport';
 import { importXrayConfig as importAquifer } from '../../aquifer/src/graph/xrayImport';
 import { compileXrayGraph as compileAquifer } from '../../aquifer/src/graph/xrayCompiler';
+const compilers = [
+  {
+    name: 'Wayrill',
+    open(source: string) {
+      const graph = importXrayConfig(source);
+      return { nodes: graph.nodes, compile: () => compileXrayGraph(graph).config };
+    },
+  },
+  {
+    name: 'Aquifer',
+    open(source: string) {
+      const graph = importAquifer(source);
+      return { nodes: graph.nodes, compile: () => compileAquifer(graph).config };
+    },
+  },
+];
 const wrap = (outbound: Record<string, unknown>) => ({
   inbounds: [
     {
@@ -77,28 +93,66 @@ describe('Native protocol configuration', () => {
     },
   );
 
-  it.each([
-    [
-      'Wayrill',
-      (source: string) => {
-        const graph = importXrayConfig(source);
-        graph.nodes.find((node) => node.data.kind === 'vmess-inbound')!.data.settings.sniffHttp =
-          false;
-        return compileXrayGraph(graph).config;
-      },
-    ],
-    [
-      'Aquifer',
-      (source: string) => {
-        const graph = importAquifer(source);
-        graph.nodes.find((node) => node.data.kind === 'vmess-inbound')!.data.settings.sniffHttp =
-          false;
-        return compileAquifer(graph).config;
-      },
-    ],
-  ] as const)(
-    '%s retains custom sniffing protocols when toggling HTTP sniffing',
-    (_app, editAndCompile) => {
+  it.each(compilers)(
+    '$name follows a mixed-case native tag and rejects collisions after edits',
+    ({ open }) => {
+      const config = wrap({ tag: 'first', protocol: 'freedom', proxySettings: { tag: 'link' } });
+      config.outbounds.push({ Tag: 'link', protocol: 'freedom', settings: {} });
+      const { nodes, compile } = open(JSON.stringify(config));
+      const link = nodes.find((n) => n.data.settings.tag === 'link')!;
+      link.data.settings.tag = 'renamed';
+      expect(compile().outbounds).toMatchObject([
+        { proxySettings: { tag: 'renamed' } },
+        { Tag: 'renamed' },
+      ]);
+      link.data.settings.tag = 'first';
+      expect(compile).toThrow(/duplicate native outbound tag/i);
+    },
+  );
+  it.each(compilers)(
+    '$name follows imported references through a tag swap while preserving explicit edits',
+    ({ open }) => {
+      const config = wrap({
+        tag: 'vless',
+        protocol: 'vless',
+        settings: { address: 'example.test', port: 443, id: fixtureId, encryption: 'none' },
+        streamSettings: {
+          network: 'xhttp',
+          security: 'tls',
+          sockopt: { dialerProxy: 'other' },
+          xhttpSettings: {
+            extra: { downloadSettings: { network: 'raw', sockopt: { dialerProxy: 'uplink' } } },
+          },
+        },
+      });
+      config.outbounds.push(
+        { tag: 'uplink', protocol: 'freedom', settings: {} },
+        { tag: 'other', protocol: 'freedom', settings: {} },
+        { tag: 'loop', protocol: 'loopback', settings: { inboundTag: 'in' } },
+      );
+      const { nodes, compile } = open(JSON.stringify(config));
+      const byTag = new Map(nodes.map(({ data }) => [data.settings.tag, data.settings]));
+      byTag.get('in')!.tag = 'incoming';
+      byTag.get('uplink')!.tag = 'other';
+      byTag.get('other')!.tag = 'uplink';
+      byTag.get('vless')!.dialerProxy = 'uplink';
+      expect(compile().outbounds).toMatchObject([
+        {
+          streamSettings: {
+            sockopt: { dialerProxy: 'uplink' },
+            xhttpSettings: { extra: { downloadSettings: { sockopt: { dialerProxy: 'other' } } } },
+          },
+        },
+        { tag: 'other' },
+        { tag: 'uplink' },
+        { settings: { inboundTag: 'incoming' } },
+      ]);
+    },
+  );
+
+  it.each(compilers)(
+    '$name retains custom sniffing protocols when toggling HTTP sniffing',
+    ({ open }) => {
       const config = {
         inbounds: [
           {
@@ -111,7 +165,9 @@ describe('Native protocol configuration', () => {
         ],
         outbounds: [{ tag: 'direct', protocol: 'freedom' }],
       };
-      const result = editAndCompile(JSON.stringify(config));
+      const { nodes, compile } = open(JSON.stringify(config));
+      nodes.find((node) => node.data.kind === 'vmess-inbound')!.data.settings.sniffHttp = false;
+      const result = compile();
       expect(result.inbounds).toEqual([
         {
           ...config.inbounds[0],

@@ -20,6 +20,8 @@
     "./profileImport": "./src/profileImport.ts",
     "./subscriptionImport": "./src/subscriptionImport.ts",
     "./base64": "./src/base64.ts",
+    "./graphDiagnostics": "./src/graphDiagnostics.ts",
+    "./routingPaths": "./src/routingPaths.ts",
     "./routingPredicates": "./src/routingPredicates.ts",
     "./nativePredicates": "./src/nativePredicates.ts",
     "./routingFields": "./src/routingFields.ts",

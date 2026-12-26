@@ -1,5 +1,6 @@
 import { cloneJson, jsonRecord, jsonText } from './xrayJson';
-import { nativeKey, nativeValue } from './nativeProperties';
+import { getNativePath, nativeKey, nativeValue } from './nativeProperties';
+import type { NativeProjection } from './nativeProjection';
 
 export interface OutboundReference {
   object: Record<string, unknown>;
@@ -134,14 +135,54 @@ export function outboundReferences(
   return refs;
 }
 
-/** The caller owns this JSON object. Remaps are simultaneous, including tag swaps. */
+export function nativeTags(
+  nodes: readonly Record<string, unknown>[],
+  kind: 'inbound' | 'outbound',
+) {
+  const tags = new Set<string>();
+  for (const node of nodes) {
+    const tag = jsonText(nativeValue(node, 'tag') ?? '');
+    if (!tag) continue;
+    if (tags.has(tag)) throw new Error(`Duplicate native ${kind} tag.`);
+    tags.add(tag);
+  }
+  return tags;
+}
+
+export function nativeTagChanges(
+  nodes: readonly { data: { settings: Record<string, unknown>; native?: NativeProjection } }[],
+) {
+  const changes = new Map<string, string>();
+  for (const { data } of nodes) {
+    if (!data.native) continue;
+    const before = nativeValue(data.native.original, 'tag');
+    const after = data.settings.tag;
+    if (
+      typeof before === 'string' &&
+      before &&
+      typeof after === 'string' &&
+      after &&
+      before !== after
+    )
+      changes.set(before, after);
+  }
+  return changes;
+}
+
+/** Remap in place, including tag swaps. When compiling an imported graph,
+ * only follow renames for references unchanged at the same native path. */
 export function remapOutboundReferences(
   outbound: Record<string, unknown>,
   outputs: ReadonlyMap<string, string>,
   inputs: ReadonlyMap<string, string> = new Map(),
+  original?: Record<string, unknown>,
 ): void {
-  for (const ref of outboundReferences(outbound, 'all'))
-    ref.object[ref.key] = (ref.namespace === 'outbound' ? outputs : inputs).get(ref.tag) ?? ref.tag;
+  if (!outputs.size && !inputs.size) return;
+  for (const ref of outboundReferences(outbound, 'all')) {
+    const tag = (ref.namespace === 'outbound' ? outputs : inputs).get(ref.tag);
+    if (tag !== undefined && (!original || getNativePath(original, ref.path) === ref.tag))
+      ref.object[ref.key] = tag;
+  }
 }
 
 /** Copy an executable bundle into a new tag namespace. Only active, external
