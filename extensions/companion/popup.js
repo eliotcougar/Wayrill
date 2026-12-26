@@ -15,7 +15,11 @@ let editClient = /** @type {NativeClient|null} */ (null);
 const domains = element('domains');
 /** @type {Omit<import('./capture.js').Page, 'pending'>|null} */
 let page = null;
-/** @type {import('./native.js').Routes|null} */
+/** @typedef {import('./native.js').Routes} Routes */
+/** @typedef {Routes['hosts'][number]} Evidence */
+/** @typedef {import('./capture.js').Domain} Domain */
+/** @typedef {Omit<Routes, 'hosts'> & {hosts: Map<string, Evidence>}} IndexedRoutes */
+/** @type {IndexedRoutes|null} */
 let routes = null;
 let serviceStartedAtMs = 0;
 let busy = false;
@@ -37,6 +41,21 @@ function showConnection(state, label) {
   indicator.title = label;
   const status = element('status');
   if (status.textContent !== label) status.textContent = label;
+}
+
+// A service with a start time owns its own history. Older bridges rely on
+// capture expiry, so retain the observing instance on the match itself.
+/** @param {Routes} next @returns {IndexedRoutes} */
+function indexRoutes(next) {
+  /** @type {Map<string, Evidence>} */
+  const hosts = new Map();
+  const retain = next.instanceId === routes?.instanceId || next.serviceStartedAtMs === undefined;
+  for (const host of next.hosts) {
+    for (const match of host.matches) match.instanceId = next.instanceId;
+    const known = retain && !host.matches.length ? routes?.hosts.get(host.host) : undefined;
+    hosts.set(host.host, known ?? host);
+  }
+  return { ...next, hosts };
 }
 
 function recentDomains() {
@@ -150,26 +169,35 @@ function routeLine(matches) {
   route.append(paths);
   return route;
 }
-/** @param {import('./capture.js').Domain} domain */
-function domainRow(domain) {
-  const row = document.createElement('details');
-  row.className = 'domain';
-  row.dataset.host = domain.host;
-  const summary = document.createElement('summary');
-  const evidence = routes?.hosts.find((item) => item.host === domain.host);
+/** @param {Evidence['matches']} a @param {Evidence['matches']} b */
+function samePaths(a, b) {
+  return (
+    a === b ||
+    (a.length === b.length &&
+      a.every((match, i) => {
+        const other = b[i];
+        return (
+          match.action === other.action &&
+          match.outbound === other.outbound &&
+          match.pathTruncated === other.pathTruncated &&
+          match.path.length === other.path.length &&
+          match.path.every((hop, j) => {
+            const next = other.path[j];
+            return (
+              hop.filterId === next.filterId &&
+              hop.ruleId === next.ruleId &&
+              hop.rule === next.rule &&
+              hop.output === next.output
+            );
+          })
+        );
+      }))
+  );
+}
+
+/** @param {Domain} domain @param {Evidence|undefined} evidence */
+function details(domain, evidence) {
   const matches = evidence?.matches ?? [];
-  const title = node('div', '', 'domain-title');
-  title.append(node('span', domain.host, 'domain-name'));
-  const transports = new Set(matches.map((match) => match.transport.toLowerCase()));
-  const protocols = node('span', '', 'protocols');
-  for (const protocol of ['tcp', 'udp'])
-    if (transports.has(protocol))
-      protocols.append(node('span', protocol.toUpperCase(), `protocol-badge ${protocol}`));
-  if (protocols.childElementCount) title.append(protocols);
-  const heading = node('div', '', 'domain-heading');
-  heading.append(title, routeLine(matches));
-  summary.append(heading, node('span', `${domain.count} req`, 'request-count'));
-  const body = node('div', '', 'domain-body');
   const observations = node('div', '', 'domain-observations');
   observations.append(node('p', `Requests: ${domain.types.join(', ').replaceAll('_', ' ')}`));
   observations.append(node('p', `First ${time(domain.firstSeen)} · Last ${time(domain.lastSeen)}`));
@@ -203,52 +231,135 @@ function domainRow(domain) {
         'This may be cached, outside Wayrill capture, or logged by IP instead of domain. No observation does not establish a direct route.',
       ),
     );
-  body.append(observations);
+  return observations;
+}
+
+/** @param {Domain} domain */
+function domainRow(domain) {
+  const row = document.createElement('details');
+  row.className = 'domain';
+  row.dataset.host = domain.host;
+  const summary = document.createElement('summary');
+  const title = node('div', '', 'domain-title');
+  const protocols = node('span', '', 'protocols');
+  title.append(node('span', domain.host, 'domain-name'), protocols);
+  const heading = node('div', '', 'domain-heading');
+  heading.append(title);
+  const count = node('span', '', 'request-count');
+  summary.append(heading, count);
+  const body = node('div', '', 'domain-body');
+  /** @type {HTMLButtonElement|undefined} */
+  let add;
   if (!domain.host.includes(':') && !/^[\d.]+$/.test(domain.host)) {
-    const add = node('button', 'Add to rule…', 'quiet add-domain');
+    add = node('button', 'Add to rule…', 'quiet add-domain');
     add.type = 'button';
     add.dataset.domain = domain.host;
-    add.disabled = editClient !== null;
     body.append(add);
   }
   row.append(summary, body);
-  return row;
+
+  let detailKey = '';
+  function showDetails() {
+    if (!row.open) return;
+    const evidence = routes?.hosts.get(domain.host);
+    const key = JSON.stringify([
+      domain.types,
+      domain.firstSeen,
+      domain.lastSeen,
+      domain.cached,
+      domain.errors,
+      evidence,
+      connected,
+      routes?.state,
+      routes?.instanceId,
+      routes?.revision,
+      routes?.generation,
+    ]);
+    if (key === detailKey) return;
+    const observations = details(domain, evidence);
+    if (detailKey) body.firstElementChild?.replaceWith(observations);
+    else body.prepend(observations);
+    detailKey = key;
+  }
+  row.addEventListener('toggle', showDetails);
+
+  /** @type {Evidence['matches']|undefined} */
+  let previous;
+  let badges = '';
+  /** @param {Domain} next */
+  function update(next) {
+    if (!previous || next.count !== domain.count) count.textContent = `${next.count} req`;
+    domain = next;
+    if (add && add.disabled !== (editClient !== null)) add.disabled = editClient !== null;
+    const matches = routes?.hosts.get(domain.host)?.matches ?? [];
+    if (!previous || !samePaths(previous, matches)) {
+      const line = routeLine(matches);
+      if (previous) heading.lastElementChild?.replaceWith(line);
+      else heading.append(line);
+    }
+    if (previous !== matches) {
+      const transports = ['tcp', 'udp'].filter((protocol) =>
+        matches.some((m) => m.transport.toLowerCase() === protocol),
+      );
+      const key = transports.join();
+      if (badges !== key) {
+        badges = key;
+        protocols.replaceChildren(
+          ...transports.map((protocol) =>
+            node('span', protocol.toUpperCase(), 'protocol-badge ' + protocol),
+          ),
+        );
+      }
+    }
+    previous = matches;
+    showDetails();
+  }
+  return { row, update };
 }
-function render() {
-  const existing = new Map(
-    [...domains.querySelectorAll('details')].map((row) => [row.dataset.host, row]),
-  );
+
+/** @param {HTMLDetailsElement} row @param {Element|null} before */
+function placeRow(row, before) {
+  if (!row.isConnected) {
+    domains.insertBefore(row, before);
+    return;
+  }
+  if (typeof domains.moveBefore === 'function') return domains.moveBefore(row, before);
+
+  // Older engines detach the row on reorder. Restore focus before selection.
   const focused = document.activeElement;
+  const selection = document.getSelection();
+  const { anchorNode, anchorOffset = 0, focusNode, focusOffset = 0 } = selection ?? {};
+  domains.insertBefore(row, before);
+  if (focused instanceof HTMLElement && row.contains(focused))
+    focused.focus({ preventScroll: true });
+  if (selection && anchorNode && focusNode && row.contains(anchorNode) && row.contains(focusNode))
+    selection.setBaseAndExtent(anchorNode, anchorOffset, focusNode, focusOffset);
+}
+
+/** @type {Map<string, ReturnType<typeof domainRow>>} */
+const visible = new Map();
+function render() {
   const rows = recentDomains().sort((a, b) => b.count - a.count || a.host.localeCompare(b.host));
+  // Remove expired hosts first so their surviving neighbours stay attached.
+  const active = new Set(rows.map(({ host }) => host));
+  for (const [host, { row }] of visible) {
+    if (active.has(host)) continue;
+    row.remove();
+    visible.delete(host);
+  }
+
   let cursor = domains.firstElementChild;
   for (const domain of rows) {
-    const next = domainRow(domain);
-    const row = existing.get(domain.host) ?? next;
-    // Keep details/summary identity, focus and unchanged text selections while
-    // counts and route observations update. Do not rebuild unrelated cards.
-    if (row !== next) {
-      for (let index = 0; index < next.children.length; index++) {
-        const current = index === 1 ? row.children[index].firstElementChild : row.children[index];
-        const replacement =
-          index === 1 ? next.children[index].firstElementChild : next.children[index];
-        if (!current || !replacement) continue;
-        if (current.innerHTML !== replacement.innerHTML)
-          current.replaceChildren(...replacement.childNodes);
-      }
-      const add = row.querySelector('button');
-      if (add) add.disabled = editClient !== null;
+    let view = visible.get(domain.host);
+    if (!view) {
+      view = domainRow(domain);
+      visible.set(domain.host, view);
     }
-    if (row !== cursor) domains.insertBefore(row, cursor);
+    view.update(domain);
+    const { row } = view;
+    if (row !== cursor) placeRow(row, cursor);
     cursor = row.nextElementSibling;
-    existing.delete(domain.host);
   }
-  for (const row of existing.values()) row.remove();
-  if (
-    focused instanceof HTMLElement &&
-    domains.contains(focused) &&
-    document.activeElement !== focused
-  )
-    focused.focus({ preventScroll: true });
   element('empty').hidden = rows.length > 0;
   element('empty').textContent =
     'No recent requests for this page. Reload it to capture its domains.';
@@ -281,6 +392,7 @@ async function refresh() {
     const key = `${tab.id}/${page?.startedAt ?? 0}`;
     if (key !== pageKey) {
       domains.replaceChildren();
+      visible.clear();
       pageKey = key;
       routes = null;
     }
@@ -300,18 +412,7 @@ async function refresh() {
       if (isClosed()) return;
       if ((await tryReloadBundle(next.extensionVersion)) || isClosed()) return;
       serviceStartedAtMs = serviceCutoff(next.serviceStartedAtMs ?? 0);
-      const sameService = routes?.instanceId === next.instanceId;
-      for (const host of next.hosts)
-        for (const match of host.matches) match.instanceId = next.instanceId;
-      // Keep known routes through log rollover within a service instance.
-      // Older services omit the start time, so their history still ages out with capture.
-      for (const host of next.hosts) {
-        if (host.matches.length || (!sameService && next.serviceStartedAtMs !== undefined))
-          continue;
-        const known = routes?.hosts.find((item) => item.host === host.host);
-        if (known) Object.assign(host, known);
-      }
-      routes = next;
+      routes = indexRoutes(next);
       element('connection-error').hidden = true;
       showConnection(
         'connected',
@@ -355,7 +456,7 @@ domains.addEventListener('click', (event) => {
   if (!host || editClient || closed) return;
   const filterIds = [
     ...new Set(
-      (routes?.hosts.find((row) => row.host === host)?.matches ?? [])
+      (routes?.hosts.get(host)?.matches ?? [])
         .flatMap((match) =>
           match.path.filter((hop) => hop.ruleId === null).map((hop) => hop.filterId),
         )

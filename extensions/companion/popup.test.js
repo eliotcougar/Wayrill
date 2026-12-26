@@ -14,6 +14,8 @@ test('current-tab popup retains last known Block, preserves focus, and recovers 
   let failed = false;
   let empty = false;
   let blocked = false;
+  let requests = 2;
+  let others = [];
   let transports = ['udp', 'tcp', 'udp'];
   let routeVariants = [];
   let instanceId = 'instance-a';
@@ -48,13 +50,14 @@ test('current-tab popup retains last known Block, preserves focus, and recovers 
             domains: [
               {
                 host,
-                count: 2,
+                count: requests,
                 types: ['main_frame', 'script'],
                 firstSeen: 1,
                 lastSeen: 3,
                 cached: 0,
                 errors: 0,
               },
+              ...others,
               ...(serviceStartedAtMs
                 ? [
                     {
@@ -199,8 +202,42 @@ test('current-tab popup retains last known Block, preserves focus, and recovers 
     );
     assert.equal(shared.nextElementSibling.textContent, 'Local sites → Direct → Direct');
     assert.equal(document.querySelectorAll('#domains img').length, 0);
-    routeVariants = [];
+    const row = document.querySelector('.domain');
+    assert.equal(row.querySelector('.domain-observations'), null);
+    row.open = true;
+    row.dispatchEvent(new dom.window.Event('toggle'));
+    assert.match(
+      row.querySelector('.domain-observations').textContent,
+      /Requests: main frame, script/,
+    );
     const add = document.querySelector('.add-domain');
+    const pathText = row.querySelector('.route-branching span').firstChild;
+    const selection = dom.window.getSelection();
+    add.focus();
+    selection.setBaseAndExtent(pathText, 0, pathText, 9);
+    others = [{ host: 'static.test', count: 3, firstSeen: 1, lastSeen: 3, types: ['script'] }];
+    await poll();
+    assert.equal(row.previousElementSibling.dataset.host, 'static.test');
+    requests = 4;
+    await poll();
+    assert.equal(document.querySelector('.domain'), row);
+    assert.equal(row.open, true);
+    assert.equal(row.querySelector('.request-count').textContent, '4 req');
+    assert.equal(document.activeElement, add);
+    assert.equal(selection.toString(), 'Unmatched');
+
+    // Expiring a different host must not detach either end of a text selection.
+    const active = others;
+    others = [...active, { ...active[0], host: 'expired.test', count: 5 }];
+    await poll();
+    const end = row.nextElementSibling.querySelector('.request-count').firstChild;
+    selection.setBaseAndExtent(pathText, 0, end, 1);
+    const selected = selection.toString();
+    others = active;
+    await poll();
+    assert.equal(selection.toString(), selected);
+    others = [];
+    routeVariants = [];
     add.click();
     await settle();
     assert.deepEqual(editRequest.params, { host: 'page.test', filterIds: ['filter'] });
