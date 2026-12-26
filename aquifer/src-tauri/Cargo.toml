@@ -1,6 +1,6 @@
 [package]
 name = "wayrill-aquifer"
-version = "0.2.26"
+version = "0.2.27"
 description = "Remote Xray graph and server management"
 edition = "2021"
 
