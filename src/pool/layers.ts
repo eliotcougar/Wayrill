@@ -1,12 +1,11 @@
-import { dnsFilterSettings, readDnsFilter, type DnsFilter } from '../graph/dns';
+import { dnsFilterSettings, readDnsFilter } from '../graph/dns';
 import { detachDnsSource } from '../graph/dnsRuleSource';
-import { parseGraph, toDocument } from '../graph/model';
+import { parseGraph } from '../graph/model';
 import type { GraphState } from '../graph/types';
 import { jsonRecord, parseJson } from '../graph/xrayJson';
 import { parseStash, serializeStash } from '../profiles/import';
 import { syncStashEdits } from '../profiles/workspace';
-import { poolFilterTargets, poolOutputMap, withPoolFilter, type FilterExport } from './exports';
-import { remapSourceOutputs } from '../graph/ruleSourceRemap';
+import { checkedPoolGraph, planPoolFilter, poolFilterTargets, type FilterLayer } from './exports';
 import {
   parsePoolBundle,
   editablePoolGraph,
@@ -18,11 +17,7 @@ import { detachTrafficSource } from '../graph/trafficRuleSource';
 import { isDeviceLayer, readDeviceLayer, type DeviceLayerData } from './deviceLayers';
 import { generatedTag } from '../graph/tags';
 
-export type LayerData =
-  | { kind: 'stash'; stash: string }
-  | DeviceLayerData
-  | { kind: 'traffic'; filter: FilterExport }
-  | { kind: 'dns'; nodeId: string; filter: DnsFilter };
+export type LayerData = { kind: 'stash'; stash: string } | DeviceLayerData | FilterLayer;
 export type PoolLayer = { id: string; name: string; data: LayerData };
 export type LayerAssignment = { id: string; target?: string };
 export type PoolTransfer = { name: string } & ({ kind: 'graph'; bundle: PoolBundle } | LayerData);
@@ -127,14 +122,9 @@ export function layerTargets(
 ) {
   if (data.kind === 'stash' || isDeviceLayer(data)) return [];
   if (data.kind === 'traffic') return poolFilterTargets(bundle, data.filter, byName, graph);
-  const ids = new Set(data.filter.outputs.map((output) => output.id));
-  return (graph ?? parseGraph(bundle.graph)).nodes.filter((node) => {
-    if (node.data.kind !== 'dns-routing-filter') return false;
-    const outputs = readDnsFilter(node.data.settings).outputs;
-    return byName
-      ? !!poolOutputMap(data.filter.outputs, outputs)
-      : outputs.length === ids.size && outputs.every((output) => ids.has(output.id));
-  });
+  return (graph ?? parseGraph(bundle.graph)).nodes.filter((node) =>
+    planPoolFilter(node, data, byName),
+  );
 }
 
 export function defaultLayerTarget(bundle: PoolBundle, data: LayerData) {
@@ -158,13 +148,13 @@ export function composePoolLayers(
     if (!aliases.includes(to)) aliases.push(to);
     stashAliases.set(from, aliases);
   }
-  let result = bundle;
-  const filterTargets = new Set<string>(),
+  const byId = new Map(layers.map((layer) => [layer.id, layer]));
+  const filters = new Map<string, { name: string; data: FilterLayer }>(),
     stashGroups = new Set<string>();
   const base = parseStash(bundle.stash);
   const groups = new Map(base.groups.map((group) => [group.id, group]));
   for (const assignment of assignments) {
-    const layer = layers.find((item) => item.id === assignment.id);
+    const layer = byId.get(assignment.id);
     if (!layer) throw new Error('An assigned layer is missing.');
     const { data } = layer;
     if (isDeviceLayer(data)) continue;
@@ -199,29 +189,24 @@ export function composePoolLayers(
       continue;
     }
     const target = assignment.target;
-    if (!target || !layerTargets(result, data, true).some((node) => node.id === target))
-      throw new Error(`Choose a compatible destination filter for ${layer.name}.`);
-    if (filterTargets.has(target)) throw new Error('Choose one layer for each destination filter.');
-    filterTargets.add(target);
-    if (data.kind === 'traffic') result = withPoolFilter(result, data.filter, target, true);
-    else {
-      const graph = parseGraph(result.graph);
-      const node = graph.nodes.find((node) => node.id === target)!;
-      const outputs = readDnsFilter(node.data.settings).outputs;
-      const map = poolOutputMap(data.filter.outputs, outputs)!;
-      node.data.settings = {
-        ...node.data.settings,
-        ...dnsFilterSettings({ ...remapSourceOutputs(detachDnsSource(data.filter), map), outputs }),
-      };
-      const document = JSON.stringify(toDocument(graph));
-      parseGraph(document);
-      result = { ...result, graph: document };
-    }
+    if (!target) throw new Error(`Choose a compatible destination filter for ${layer.name}.`);
+    if (filters.has(target)) throw new Error('Choose one layer for each destination filter.');
+    filters.set(target, { name: layer.name, data });
   }
+  if (!filters.size && !stashGroups.size) return { bundle, stashAliases };
+  let graph = parseGraph(bundle.graph);
+  const nodes = new Map(graph.nodes.map((node) => [node.id, node]));
+  for (const [target, { name, data }] of filters) {
+    const node = nodes.get(target);
+    const apply = node && planPoolFilter(node, data, true);
+    if (!apply) throw new Error(`Choose a compatible destination filter for ${name}.`);
+    apply();
+  }
+  let stash = bundle.stash;
   if (stashGroups.size) {
-    const stash = { ...base, groups: [...groups.values()] };
-    const graph = syncStashEdits(parseGraph(result.graph), base, stash, stashGroups);
-    result = { ...result, graph: JSON.stringify(toDocument(graph)), stash: serializeStash(stash) };
+    const merged = { ...base, groups: [...groups.values()] };
+    graph = syncStashEdits(graph, base, merged, stashGroups);
+    stash = serializeStash(merged);
   }
-  return { bundle: result, stashAliases };
+  return { bundle: { ...bundle, graph: checkedPoolGraph(graph), stash }, stashAliases };
 }

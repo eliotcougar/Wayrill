@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { parseTrafficRules, selectV2rayNMatch } from './trafficRuleImport';
+import { exportWayrillRules } from './trafficRuleExport';
 import {
   readRuleTable,
   tableSettings,
@@ -48,6 +49,37 @@ const row = (id: string, domain = ['domain:source.example']) => ({
 const attach = (rules: unknown, base = table) =>
   attachTrafficSource(base, parse(rules), bindings, 'replace', location);
 const update = (current: RuleTable, rules: unknown) => refreshTrafficSource(current, parse(rules));
+it('refreshes native port identities independently of editor choices and object properties', () => {
+  const output = '__proto__';
+  const local = '__new_output__';
+  const current = { ...table, outputs: [...outputs, { id: local, name: 'Extra' }] };
+  const incoming = parseTrafficRules(
+    exportWayrillRules(
+      {
+        outputs: [{ id: output, name: 'Source' }],
+        defaultOutput: output,
+        rules: [
+          {
+            id: 'web',
+            enabled: true,
+            matchAll: false,
+            name: 'Web',
+            output,
+            conditions: { domain: 'example.org' },
+          },
+        ],
+      },
+      'Source',
+    ),
+  );
+  const attached = attachTrafficSource(current, incoming, { [output]: local }, 'replace', location);
+  const saved = readRuleTable(tableSettings(attached));
+  const updated = refreshTrafficSource(saved, incoming);
+  expect(updated.outputs).toEqual(current.outputs);
+  expect(updated.rules[0].output).toBe(local);
+  expect(updated.defaultOutput).toBe(local);
+});
+
 it('remembers an unversioned source choice across save and refresh, but respects explicit versions', () => {
   const list = [{ ...row('web'), ip: ['192.0.2.0/24'] }];
   const source = selectV2rayNMatch(parse(list), 'all');

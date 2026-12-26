@@ -1,3 +1,4 @@
+import type { TrafficRole } from './routingOutputs';
 import { boundedText } from '../text';
 import { LIMITS } from '../limits';
 import { oneOf, stringArray, parseXrayJson, jsonRecord, jsonText, jsonArray } from './xrayJson';
@@ -25,7 +26,7 @@ export interface ImportedTrafficRules {
   unversioned?: 'simple' | 'combined';
   rules: (Omit<TableRule, 'id'> & { sourceId?: string; sourceName?: boolean })[];
   source?: RuleSource;
-  roles: { id: string; name: string; tag: string; kind: 'outbound' | 'balancer' }[];
+  roles: TrafficRole[];
   defaultOutput?: string;
   domainStrategy?: string;
   tunAmbiguity?: RuleTable['tunAmbiguity'];
@@ -194,10 +195,12 @@ export function parseTrafficRules(textValue: string): ImportedTrafficRules {
     return {
       format: 'wayrill',
       rules: table.rules.map(({ id, ...rule }) => ({ ...rule, sourceId: id, sourceName: true })),
-      roles: table.outputs.map((output) => ({ ...output, tag: output.name, kind: 'outbound' })),
+      roles: table.outputs.map((output) => ({ ...output, kind: 'port' })),
       defaultOutput: table.defaultOutput,
       ...(table.source ? { source: table.source } : {}),
-      ...(table.tunAmbiguity ? { tunAmbiguity: table.tunAmbiguity } : {}),
+      // Native files own this policy even when they omit the default. Foreign
+      // rule lists have no such setting and leave the local policy alone.
+      tunAmbiguity: table.tunAmbiguity ?? { action: 'block', output: '' },
       notes: table.source
         ? ['Replace can retain the saved source and overrides; Append uses the effective rules.']
         : [],
@@ -377,13 +380,11 @@ export function parseTrafficRules(textValue: string): ImportedTrafficRules {
 }
 
 export function rolesForTrafficImport(source: ImportedTrafficRules, mode: PresetMode) {
-  return source.roles.filter(
-    (role) =>
-      source.rules.some((rule) => rule.output === role.id) ||
-      (mode === 'replace' && source.format === 'wayrill') ||
-      (mode === 'replace' &&
-        (role.id === source.defaultOutput || role.id === source.tunAmbiguity?.output)),
-  );
+  if (mode === 'replace' && source.format === 'wayrill') return source.roles;
+  const used = new Set(source.rules.map((rule) => rule.output));
+  if (mode === 'replace' && source.defaultOutput) used.add(source.defaultOutput);
+  if (mode === 'replace' && source.tunAmbiguity) used.add(source.tunAmbiguity.output);
+  return source.roles.filter((role) => used.has(role.id));
 }
 
 export function importTrafficRules(
@@ -413,7 +414,7 @@ export function importTrafficRules(
         }),
       ),
     },
-    new Map(Object.entries(ids)),
+    ids,
   );
   const rows = imported.rules;
   const rules = mode === 'append' ? [...table.rules, ...rows] : rows;
@@ -431,12 +432,14 @@ export function importTrafficRules(
     outputs,
     rules,
     defaultOutput:
-      mode === 'replace' && source.defaultOutput ? ids[source.defaultOutput] : table.defaultOutput,
+      mode === 'replace' && source.defaultOutput
+        ? ids.get(source.defaultOutput)!
+        : table.defaultOutput,
     ...(mode === 'replace' && source.tunAmbiguity
       ? {
           tunAmbiguity: {
             ...source.tunAmbiguity,
-            output: source.tunAmbiguity.output ? ids[source.tunAmbiguity.output] : '',
+            output: source.tunAmbiguity.output ? ids.get(source.tunAmbiguity.output)! : '',
           },
         }
       : {}),

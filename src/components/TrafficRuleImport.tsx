@@ -1,4 +1,5 @@
-import { useEffect, useRef, useState } from 'react';
+import RoutingOutputSelect from './RoutingOutputSelect';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import RuleSourceLoader, { type SourceLocation } from './RuleSourceLoader';
 import {
   attachTrafficSource,
@@ -13,12 +14,8 @@ import {
   rolesForTrafficImport,
   type ImportedTrafficRules,
 } from '../graph/trafficRuleImport';
-import {
-  inferTrafficOutput,
-  newPresetOutput,
-  type PresetBindings,
-  type PresetMode,
-} from '../graph/routingPresets';
+import { type PresetBindings, type PresetMode } from '../graph/routingPresets';
+import { indexRoutingOutputs, resolveTrafficOutputs } from '../graph/routingOutputs';
 import type { RuleTable } from '../graph/rules';
 import type { GraphState, RuleNode } from '../graph/types';
 import { ruleConditionSummary } from './editorSummaries';
@@ -56,32 +53,17 @@ export default function TrafficRuleImport({
     setBindings({});
     setProblem('');
   }
-  const destination = (id: string) =>
-    graph.nodes.find(
-      (n) =>
-        n.id === graph.edges.find((e) => e.source === node.id && e.sourceHandle === id)?.target,
-    );
-  const guess = (role: NonNullable<typeof source>['roles'][number]) =>
-    table.outputs.find(
-      (o) =>
-        o.name.toLowerCase() === role.tag.toLowerCase() ||
-        destination(o.id)?.data.settings.tag === role.tag,
-    )?.id ??
-    (role.kind === 'outbound'
-      ? inferTrafficOutput(table.outputs, destination, role.tag)
-      : undefined) ??
-    (fixedOutputs ? '' : newPresetOutput);
+  const { options, connected } = useMemo(
+    () => indexRoutingOutputs(graph, node.id, table.outputs),
+    [graph, node.id, table.outputs],
+  );
   const roles = source ? rolesForTrafficImport(source, refresh ? 'append' : mode) : [];
   const needsMatch = source?.unversioned === 'combined' && !source.v2rayNMatch;
-  const resolved = Object.fromEntries(
-    roles.map((r) => {
-      const saved = refresh ? table.source?.bindings[r.id] : undefined;
-      return [
-        r.id,
-        bindings[r.id] ?? (table.outputs.some((o) => o.id === saved) ? saved! : guess(r)),
-      ];
-    }),
-  );
+  const resolved = resolveTrafficOutputs(options, roles, bindings, {
+    saved: refresh ? table.source?.bindings : undefined,
+    fixed: fixedOutputs,
+  });
+  const roleNames = new Map(roles.map((role) => [role.id, role.name]));
   return (
     <div className="routing-presets traffic-rule-import">
       <RuleSourceLoader
@@ -160,7 +142,7 @@ export default function TrafficRuleImport({
                   source,
                   resolved,
                   refresh ? 'append' : mode,
-                  graph.edges.some((e) => e.source === node.id),
+                  connected,
                 );
                 onImport(
                   refresh
@@ -189,25 +171,14 @@ export default function TrafficRuleImport({
                   {role.name}
                   {role.kind === 'balancer' ? ' (policy group)' : ''}
                 </span>
-                <select
-                  aria-label={`${role.kind === 'balancer' ? 'Imported policy output' : 'Imported output'}: ${role.tag}`}
+                <RoutingOutputSelect
+                  label={`${role.kind === 'balancer' ? 'Imported policy output' : 'Imported output'}: ${role.kind === 'port' ? role.name : role.tag}`}
+                  role={role}
+                  options={options}
                   value={resolved[role.id]}
-                  onChange={(e) => setBindings((b) => ({ ...b, [role.id]: e.target.value }))}
-                >
-                  {fixedOutputs ? (
-                    <option value="" disabled>
-                      Select an existing output
-                    </option>
-                  ) : (
-                    <option value={newPresetOutput}>New output · {role.name}</option>
-                  )}
-                  {table.outputs.map((o) => (
-                    <option key={o.id} value={o.id}>
-                      {o.name || 'Unnamed output'} →{' '}
-                      {destination(o.id)?.data.label ?? 'Not connected'}
-                    </option>
-                  ))}
-                </select>
+                  fixed={fixedOutputs}
+                  onChange={(id) => setBindings((old) => ({ ...old, [role.id]: id }))}
+                />
               </label>
             ))}
           </div>
@@ -231,7 +202,7 @@ export default function TrafficRuleImport({
                       {r.enabled ? '' : ' (disabled)'}
                     </strong>
                     <span>
-                      {source.roles.find((o) => o.id === r.output)?.name} ·{' '}
+                      {roleNames.get(r.output)} ·{' '}
                       {ruleConditionSummary({ ...r, id: `preview-${i}` })}
                     </span>
                   </li>

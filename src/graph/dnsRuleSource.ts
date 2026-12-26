@@ -96,10 +96,10 @@ function mappedDnsRules(filter: DnsFilter, incoming: DnsFilter, bindings: Preset
     incoming.outputs.filter((output) => !output.fallback),
     bindings,
     (id, name) => ({ id, name, fallback: false }),
+    128,
   );
-  ids[incoming.outputs.find((output) => output.fallback)!.id] = fallback.id;
-  const mapped = remapDnsSource(incoming, new Map(Object.entries(ids)));
-  return { ...mapped, outputs, bindings: ids };
+  ids.set(incoming.outputs.find((output) => output.fallback)!.id, fallback.id);
+  return { ...remapDnsSource(incoming, ids), outputs, bindings: Object.fromEntries(ids) };
 }
 export function importDnsRules(
   filter: DnsFilter,

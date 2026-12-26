@@ -155,24 +155,20 @@ export function policyProfile(entry: StashEntry, source?: StashLink): PolicyProf
   };
 }
 
-const terms = (v: string) =>
-  v
-    .split(/\r?\n/)
-    .map((s) => s.trim().toLocaleLowerCase('en'))
-    .filter(Boolean);
-// Glob matching without a regular expression; user patterns cannot create regex backtracking.
+// Preserve the existing meaning of "?": one UTF-16 code unit. Only the last
+// star needs a retry position, even when the name itself contains stars.
 function glob(value: string, pattern: string): boolean {
   let i = 0,
     p = 0,
     star = -1,
     retry = 0;
   while (i < value.length) {
-    if (p < pattern.length && (pattern[p] === '?' || pattern[p] === value[i])) {
-      i++;
-      p++;
-    } else if (pattern[p] === '*') {
+    if (pattern[p] === '*') {
       star = p++;
       retry = i;
+    } else if (pattern[p] === '?' || pattern[p] === value[i]) {
+      i++;
+      p++;
     } else if (star >= 0) {
       p = star + 1;
       i = ++retry;
@@ -181,22 +177,30 @@ function glob(value: string, pattern: string): boolean {
   while (pattern[p] === '*') p++;
   return p === pattern.length;
 }
+
+function compilePatterns(text: string, mode: PolicyFilter['mode']) {
+  const terms = text
+    .split(/\r?\n/)
+    .map((line) => line.trim().toLocaleLowerCase('en'))
+    .filter(Boolean);
+  if (!terms.length) return;
+  if (mode === 'contains') return (value: string) => terms.some((term) => value.includes(term));
+  const patterns = terms.map((term) => term.replace(/\*{2,}/g, '*'));
+  return (value: string) => patterns.some((pattern) => glob(value, pattern));
+}
+
 export function filterPolicyEntries(group: StashGroup, filter: PolicyFilter): StashEntry[] {
-  const include = terms(filter.name),
-    exclude = terms(filter.exclude),
-    address = terms(filter.address);
-  const match = (v: string, patterns: string[]) =>
-    patterns.some((p) => (filter.mode === 'glob' ? glob(v, p) : v.includes(p)));
+  const include = compilePatterns(filter.name, filter.mode),
+    exclude = compilePatterns(filter.exclude, filter.mode),
+    address = compilePatterns(filter.address, filter.mode),
+    protocol = filter.protocol.toLowerCase();
   return group.entries.filter((entry) => {
-    if (entry.retained) return false;
-    const name = entry.name.toLocaleLowerCase('en'),
-      host = entry.address.toLocaleLowerCase('en');
-    return (
-      (!include.length || match(name, include)) &&
-      (!exclude.length || !match(name, exclude)) &&
-      (!address.length || match(host, address)) &&
-      (!filter.protocol || entry.protocol.toLowerCase() === filter.protocol.toLowerCase())
-    );
+    if (entry.retained || (protocol && entry.protocol.toLowerCase() !== protocol)) return false;
+    if (include || exclude) {
+      const name = entry.name.toLocaleLowerCase('en');
+      if ((include && !include(name)) || exclude?.(name)) return false;
+    }
+    return !address || address(entry.address.toLocaleLowerCase('en'));
   });
 }
 export function subscriptionSource(group: StashGroup): PolicySubscription {

@@ -4,6 +4,8 @@ import { factoryDefaults } from './defaults';
 import { readRuleTable, tableSettings, type RuleTable } from './rules';
 import { compileRuntimeGraph } from './runtime';
 import { getRoutingTrace } from './routingTrace';
+import { exportWayrillRules } from './trafficRuleExport';
+import { importTrafficRules, parseTrafficRules } from './trafficRuleImport';
 import { importXrayConfig } from './xrayImport';
 import type { GraphState } from './types';
 const edge = (source: string, sourceHandle: string, target: string) => ({
@@ -61,6 +63,41 @@ function policy(g: GraphState, value: RuleTable['tunAmbiguity'], id = 'filter') 
 const rulesOf = (g: GraphState) =>
   (compileRuntimeGraph(g).config.routing as { rules: Record<string, unknown>[] }).rules;
 describe('ambiguous TUN ownership policy', () => {
+  it('replaces the old allow route only when importing a complete Wayrill policy', () => {
+    const graph = fixture();
+    const filter = graph.nodes[1];
+    const incoming = readRuleTable(filter.data.settings);
+    const source = parseTrafficRules(exportWayrillRules(incoming, 'Default policy'));
+    policy(graph, { action: 'allow', output: 'default' });
+    const current = readRuleTable(filter.data.settings);
+    const bindings = { selected: 'selected', default: 'default' };
+    expect(importTrafficRules(current, source, bindings, 'append').tunAmbiguity).toEqual(
+      current.tunAmbiguity,
+    );
+    const foreign = parseTrafficRules('[{"domain":["example.org"],"outboundTag":"proxy"}]');
+    expect(
+      importTrafficRules(current, foreign, { 'outbound:proxy': 'selected' }, 'replace')
+        .tunAmbiguity,
+    ).toEqual(current.tunAmbiguity);
+    const replaced = importTrafficRules(current, source, bindings, 'replace');
+    filter.data.settings = tableSettings(replaced, filter.data.settings);
+    expect(compileRuntimeGraph(graph).capture!.inputs[0].ambiguousMask).toBeUndefined();
+    expect(
+      rulesOf(graph).some((rule) => getRoutingTrace(rule)?.[0].rule === 'Ambiguous TUN ownership'),
+    ).toBe(false);
+    const explicit = parseTrafficRules(exportWayrillRules(current, 'Custom policy'));
+    const mapped = importTrafficRules(
+      replaced,
+      explicit,
+      { selected: 'default', default: 'selected' },
+      'replace',
+    );
+    filter.data.settings = tableSettings(mapped, filter.data.settings);
+    const first = rulesOf(graph)[0];
+    expect(getRoutingTrace(first)?.[0].rule).toBe('Ambiguous TUN ownership');
+    expect(first.outboundTag).toBe('block');
+  });
+
   it('reserves a separate identity and routes directly to Unmatched, before matching domain rows', () => {
     const g = fixture();
     policy(g, { action: 'allow', output: '' });

@@ -257,8 +257,12 @@ function validateRules(
   }
 }
 
-export function tableSettings(table: RuleTable): Record<string, SettingValue> {
+export function tableSettings(
+  table: RuleTable,
+  { tunAmbiguity: _previousPolicy, ...settings }: Record<string, SettingValue> = {},
+): Record<string, SettingValue> {
   return {
+    ...settings,
     outputs: JSON.stringify(table.outputs),
     rules: JSON.stringify(orderTrafficRules(table.rules)),
     defaultOutput: table.defaultOutput,

@@ -7,7 +7,7 @@ import { parseGraph } from '../graph/model';
 import { readRuleTable } from '../graph/rules';
 import { parseEntry, parseStash, serializeStash, type Stash } from '../profiles/import';
 import { defaultGroup } from '../profiles/stashModel';
-import { defaultLayerTarget, type PoolLayer } from './layers';
+import { composePoolLayers, defaultLayerTarget, type PoolLayer } from './layers';
 import {
   capturePoolBundle,
   capturePoolGraph,
@@ -44,6 +44,10 @@ it('composes a delivery per user and keeps the base graph wiring and other users
   );
   const table = readRuleTable(traffic.data.settings);
   const filter = { ...readDnsFilter(dns.data.settings), parallel: true };
+  // Replacing the template's policies with layers that rely on implicit defaults
+  // must clear the old settings without changing any connections.
+  traffic.data.settings.tunAmbiguity = JSON.stringify({ action: 'allow', output: '' });
+  dns.data.settings.fallbackFirst = true;
   table.defaultOutput =
     table.outputs.find((output) => output.id !== table.defaultOutput)?.id ?? table.defaultOutput;
 
@@ -94,12 +98,12 @@ it('composes a delivery per user and keeps the base graph wiring and other users
   });
   const result = parseGraph(personalized.graph);
   expect(result.edges).toEqual(parseGraph(base.graph).edges);
-  expect(
-    readRuleTable(result.nodes.find((node) => node.id === traffic.id)!.data.settings).defaultOutput,
-  ).toBe(table.defaultOutput);
-  expect(
-    readDnsFilter(result.nodes.find((node) => node.id === dns.id)!.data.settings).parallel,
-  ).toBe(true);
+  const routes = readRuleTable(result.nodes.find((node) => node.id === traffic.id)!.data.settings);
+  const resolvers = readDnsFilter(result.nodes.find((node) => node.id === dns.id)!.data.settings);
+  expect(routes.defaultOutput).toBe(table.defaultOutput);
+  expect(routes.tunAmbiguity?.action).not.toBe('allow');
+  expect(resolvers.parallel).toBe(true);
+  expect(resolvers.fallbackFirst).toBeFalsy();
   expect(parseStash(personalized.stash).groups[0].entries[0].id).toBe(entry.id);
   expect(personalized.stash).not.toContain('private.example.test');
   expect(prepareMember(pool, plain)).toEqual(base);
@@ -139,6 +143,69 @@ it('composes a delivery per user and keeps the base graph wiring and other users
       ]),
     ),
   ).toBe(false);
+});
+
+it('maps renamed ports, detaches private sources and never mutates inputs on a late failure', () => {
+  const graph = bundledExamples.find((item) => item.id === 'traffic')!.create();
+  const target = graph.nodes.find((n) => n.data.kind === 'routing-filter')!;
+  const dns = makeNode('dns-routing-filter', { x: 0, y: 0 }, 'test-dns');
+  graph.nodes.push(dns);
+  const base = capturePoolBundle(
+    'Base',
+    graph,
+    { format: 'wayrill.stash', version: 3, groups: [] },
+    [],
+    poolInputs(graph)[0].id,
+  );
+  const table = readRuleTable(target.data.settings);
+  const filter = readDnsFilter(dns.data.settings);
+  const source = {
+    kind: 'url',
+    version: 1,
+    location: 'https://private.example.test',
+    allowHttp: false,
+    viaWayrill: false,
+    updatedAt: new Date().toISOString(),
+    bindings: {},
+  } as const;
+  const port = table.outputs[0];
+  const layerTable = {
+    ...table,
+    source,
+    outputs: [{ ...port, id: 'published' }],
+    defaultOutput: 'published',
+    rules: [{ ...table.rules[0], output: 'published' }],
+  };
+  const layers: PoolLayer[] = [
+    {
+      id: 'one',
+      name: 'Traffic',
+      data: { kind: 'traffic', filter: { nodeId: target.id, table: layerTable } },
+    },
+    {
+      id: 'two',
+      name: 'DNS',
+      data: { kind: 'dns', nodeId: dns.id, filter: { ...filter, source, parallel: true } },
+    },
+  ];
+  const original = structuredClone({ base, layers });
+  const compose = (second: string) =>
+    composePoolLayers(base, layers, [
+      { id: 'one', target: target.id },
+      { id: 'two', target: second },
+    ]);
+  expect(() => compose('missing')).toThrow('compatible destination filter for DNS');
+  const { bundle } = compose(dns.id);
+  expect({ base, layers }).toEqual(original);
+  expect(bundle.graph).not.toContain(source.location);
+  const result = parseGraph(bundle.graph);
+  const delivered = readRuleTable(result.nodes.find((n) => n.id === target.id)!.data.settings);
+  expect(delivered.outputs).toEqual(table.outputs);
+  expect(delivered.defaultOutput).toBe(port.id);
+  expect(delivered.rules[0].output).toBe(port.id);
+  expect(readDnsFilter(result.nodes.find((n) => n.id === dns.id)!.data.settings).parallel).toBe(
+    true,
+  );
 });
 
 it('publishes current graph-linked layers, keeps two default Stash groups distinct, and marks affected users', () => {

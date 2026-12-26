@@ -1,9 +1,11 @@
-import { useState } from 'react';
+import RoutingOutputSelect from './RoutingOutputSelect';
+import { ownValue } from '../graph/xrayJson';
+import { indexRoutingOutputs, resolveTrafficOutputs } from '../graph/routingOutputs';
+import { useMemo, useState } from 'react';
 import {
   dnsPresets,
   trafficPresets,
   rolesForTraffic,
-  inferTrafficOutput,
   newPresetOutput,
   type PresetBindings,
   type PresetMode,
@@ -34,24 +36,26 @@ export default function RoutingPresetPicker({ kind, outputs, graph, node, onImpo
   const roles: (NamedOutput & { servers?: string[] })[] =
     'roles' in preset ? preset.roles : rolesForTraffic(preset);
   const fallback = outputs.find((o) => 'fallback' in o && o.fallback);
-  const destination = (id: string) => {
-    const edge = graph.edges.find((e) => e.source === node.id && e.sourceHandle === id);
-    return graph.nodes.find((n) => n.id === edge?.target);
-  };
-  const guess = (role: string, name: string) => {
-    if (role === 'fallback' && kind === 'dns') return fallback?.id ?? '';
-    const named = outputs.find(
-      (o) => o !== fallback && o.name.toLowerCase() === name.toLowerCase(),
-    );
-    return (
-      named?.id ??
-      (kind === 'traffic' ? inferTrafficOutput(outputs, destination, role) : undefined) ??
-      newPresetOutput
-    );
-  };
-  const resolved = Object.fromEntries(
-    roles.map((r) => [r.id, bindings[r.id] ?? guess(r.id, r.name)]),
+  const { options } = useMemo(
+    () => indexRoutingOutputs(graph, node.id, outputs),
+    [graph, node.id, outputs],
   );
+  const resolved =
+    kind === 'traffic'
+      ? resolveTrafficOutputs(
+          options,
+          roles.map((role) => ({ ...role, kind: 'outbound', tag: role.id })),
+          bindings,
+        )
+      : Object.fromEntries(
+          roles.map(({ id, name }) => {
+            if (id === 'fallback') return [id, fallback?.id ?? ''];
+            const named = outputs.find(
+              (o) => o !== fallback && o.name.toLowerCase() === name.toLowerCase(),
+            );
+            return [id, ownValue(bindings, id) ?? named?.id ?? newPresetOutput];
+          }),
+        );
   const strategy = 'domainStrategy' in preset ? preset.domainStrategy : null;
   const rows = preset.rules;
   return (
@@ -97,21 +101,14 @@ export default function RoutingPresetPicker({ kind, outputs, graph, node, onImpo
         {roles.map((role) => (
           <label className="editor-field" key={role.id}>
             <span>{role.name}</span>
-            <select
-              aria-label={`Preset output: ${role.name}`}
+            <RoutingOutputSelect
+              label={`Preset output: ${role.name}`}
+              role={role}
+              options={options}
               value={resolved[role.id]}
               disabled={kind === 'dns' && role.id === 'fallback'}
-              onChange={(e) => setBindings((b) => ({ ...b, [role.id]: e.target.value }))}
-            >
-              {!(kind === 'dns' && role.id === 'fallback') && (
-                <option value={newPresetOutput}>New output · {role.name}</option>
-              )}
-              {outputs.map((o) => (
-                <option key={o.id} value={o.id}>
-                  {o.name || 'Unnamed output'} → {destination(o.id)?.data.label ?? 'Not connected'}
-                </option>
-              ))}
-            </select>
+              onChange={(id) => setBindings((old) => ({ ...old, [role.id]: id }))}
+            />
             {role.servers && <small>Servers: {role.servers.join(', ')}</small>}
           </label>
         ))}
@@ -133,6 +130,7 @@ export default function RoutingPresetPicker({ kind, outputs, graph, node, onImpo
       )}
       <button
         className="primary-button preset-import-button"
+        disabled={Object.values(resolved).includes('')}
         onClick={() => {
           try {
             if (kind === 'dns' && 'roles' in preset) onImport(preset, resolved, mode, null);

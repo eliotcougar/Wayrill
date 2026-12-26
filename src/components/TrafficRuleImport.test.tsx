@@ -93,6 +93,40 @@ it.each(['preset', 'file', 'proxy chain'])(
     expect(imported.rules.some((rule) => rule.output === 'preferred')).toBe(false);
   },
 );
+it('requires a choice for competing label and tag matches, and remembers it on refresh', async () => {
+  const graph = createDnsExample();
+  const filter = graph.nodes.find((n) => n.id === 'routes')!;
+  const table = readRuleTable(filter.data.settings);
+  table.outputs.find((o) => o.id === 'blocked')!.name = 'Proxy';
+  filter.data.settings = tableSettings(table, filter.data.settings);
+  graph.nodes.find((n) => n.id === 'preferred')!.data.settings.tag = 'proxy';
+  const { apply } = await editor(graph);
+  const input = JSON.stringify([{ id: 'test', domain: ['test.example'], outboundTag: 'proxy' }]);
+  const selection = () =>
+    host.querySelector<HTMLSelectElement>('[aria-label="Imported output: proxy"]')!;
+  const choose = async (id: string) =>
+    act(() => {
+      const select = selection();
+      select.value = id;
+      select.dispatchEvent(new Event('change', { bubbles: true }));
+    });
+  await file(input);
+  expect(selection().value).toBe('');
+  expect(button('Import rules').disabled).toBe(true);
+  await choose('preferred');
+  await act(() => button('Import rules').click());
+  await act(() => button('Import').click());
+  await act(() => button('Update from source').click());
+  await file(input);
+  expect(selection().value).toBe('preferred');
+  await choose('blocked');
+  await act(() => button('Update rules').click());
+  await act(() => button('Apply changes').click());
+  const saved = readRuleTable(apply.mock.calls[0][1].settings);
+  expect(saved.rules[0].output).toBe('blocked');
+  expect(saved.source?.bindings['outbound:proxy']).toBe('blocked');
+});
+
 it('stages an imported block rule and preserves existing connections on apply', async () => {
   const { graph, node, apply } = await editor(),
     original = structuredClone(graph);

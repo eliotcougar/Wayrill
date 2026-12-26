@@ -263,14 +263,11 @@ export default function DnsEditor({
   const [tab, setTab] = useState<'main' | 'settings' | 'preview' | 'presets' | 'import' | 'export'>(
     group ? 'main' : dnsDiagnosticTab(requested),
   );
-  const configured = {
-    ...settings,
-    ...(group
-      ? { servers: JSON.stringify(servers) }
-      : handler
-        ? { policyRules: JSON.stringify(policies) }
-        : dnsFilterSettings(filter)),
-  };
+  const configured = group
+    ? { ...settings, servers: JSON.stringify(servers) }
+    : handler
+      ? { ...settings, policyRules: JSON.stringify(policies) }
+      : dnsFilterSettings(filter, settings);
   const data: RuleNodeData = { ...node.data, settings: configured };
   const draft = { ...node, data };
   const unavailable = unavailableRuleIds(draft, graph, resourceWarnings);

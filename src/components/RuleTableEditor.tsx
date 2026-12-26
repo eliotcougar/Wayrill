@@ -140,7 +140,7 @@ export default function RuleTableEditor({
     'rules' | 'outputs' | 'preview' | 'presets' | 'import' | 'export' | 'log'
   >(initialTab ?? ruleDiagnosticTab(requested));
   const [presetStrategy, setPresetStrategy] = useState<string | null>(null);
-  const data = { ...node.data, settings: { ...node.data.settings, ...tableSettings(table) } };
+  const data = { ...node.data, settings: tableSettings(table, node.data.settings) };
   const unavailable = unavailableRuleIds({ ...node, data }, graph, resourceWarnings);
   const missingOutputs: import('../graph/types').Diagnostic[] = [];
   const hasOutput = (id: string) => table.outputs.some((output) => output.id === id);
@@ -1096,9 +1096,8 @@ export default function RuleTableEditor({
               return onApply(
                 node.id,
                 {
-                  settings: {
-                    ...data.settings,
-                    ...tableSettings({
+                  settings: tableSettings(
+                    {
                       ...table,
                       rules: table.rules.map((rule) =>
                         poolManaged &&
@@ -1107,8 +1106,9 @@ export default function RuleTableEditor({
                           ? rule
                           : deduplicateRule(normalizeRuleLists(rule)),
                       ),
-                    }),
-                  },
+                    },
+                    node.data.settings,
+                  ),
                 },
                 presetStrategy,
                 base,

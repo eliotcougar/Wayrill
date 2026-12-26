@@ -6,7 +6,9 @@ import { parseEntry, parseStash, serializeStash } from '../profiles/import';
 import { defaultGroup } from '../profiles/stashModel';
 import { graphDependencies } from '../profiles/workspaceDependencies';
 import { publishedTrafficTable, type PoolBundle } from './model';
-import type { GraphState } from '../graph/types';
+import { dnsFilterSettings, readDnsFilter, type DnsFilter } from '../graph/dns';
+import { detachDnsSource } from '../graph/dnsRuleSource';
+import type { GraphState, RuleNode } from '../graph/types';
 import { remapSourceOutputs } from '../graph/ruleSourceRemap';
 
 export type PoolUser = {
@@ -95,10 +97,15 @@ export function withPoolUser(bundle: PoolBundle, memberId: string, user: PoolUse
   };
 }
 
-export function poolOutputMap(
+export type FilterLayer =
+  { kind: 'traffic'; filter: FilterExport } | { kind: 'dns'; nodeId: string; filter: DnsFilter };
+
+function poolOutputMap(
   from: { id: string; name: string; fallback?: boolean }[],
   to: { id: string; name: string; fallback?: boolean }[],
+  byName: boolean,
 ) {
+  if (!byName && from.length !== to.length) return;
   const names = new Map<string, typeof to>();
   const byId = new Map(to.map((port) => [port.id, port]));
   const name = (port: (typeof to)[number]) => port.name.trim().toLowerCase();
@@ -107,9 +114,11 @@ export function poolOutputMap(
   const used = new Set<string>();
   for (const port of from) {
     const candidates = names.get(name(port));
-    const match = port.fallback
-      ? to.find((target) => target.fallback)
-      : (byId.get(port.id) ?? (candidates?.length === 1 ? candidates[0] : undefined));
+    const match = !byName
+      ? byId.get(port.id)
+      : port.fallback
+        ? to.find((target) => target.fallback)
+        : (byId.get(port.id) ?? (candidates?.length === 1 ? candidates[0] : undefined));
     if (!match || !!match.fallback !== !!port.fallback || used.has(match.id)) return;
     map.set(port.id, match.id);
     used.add(match.id);
@@ -117,49 +126,72 @@ export function poolOutputMap(
   return map;
 }
 
+/** Resolve wiring once. Only the selected targets are written, on a private parsed graph. */
+export function planPoolFilter(target: RuleNode, layer: FilterLayer, byName: boolean) {
+  const { data } = target;
+  if (layer.kind === 'dns') {
+    if (data.kind !== 'dns-routing-filter') return;
+    const outputs = readDnsFilter(data.settings).outputs;
+    const map = poolOutputMap(layer.filter.outputs, outputs, byName);
+    if (!map) return;
+    return () => {
+      const filter = remapSourceOutputs(detachDnsSource(layer.filter), map);
+      data.settings = dnsFilterSettings({ ...filter, outputs }, data.settings);
+    };
+  }
+  if (data.kind !== 'routing-filter') return;
+  const outputs = readRuleTable(data.settings).outputs;
+  const map = poolOutputMap(layer.filter.table.outputs, outputs, byName);
+  if (!map) return;
+  return () => {
+    const filter = remapSourceOutputs(
+      publishedTrafficTable(detachTrafficSource(layer.filter.table)),
+      map,
+    );
+    data.settings = tableSettings(
+      {
+        ...filter,
+        outputs,
+        defaultOutput: map.get(filter.defaultOutput)!,
+        ...(filter.tunAmbiguity?.output && {
+          tunAmbiguity: { ...filter.tunAmbiguity, output: map.get(filter.tunAmbiguity.output)! },
+        }),
+      },
+      data.settings,
+    );
+  };
+}
+
 export function poolFilterTargets(
   bundle: PoolBundle,
-  source: FilterExport,
+  filter: FilterExport,
   byName = false,
   graph?: GraphState,
 ) {
-  const ids = new Set(source.table.outputs.map((output) => output.id));
-  return (graph ?? parseGraph(bundle.graph)).nodes.filter((node) => {
-    if (node.data.kind !== 'routing-filter') return false;
-    const outputs = readRuleTable(node.data.settings).outputs;
-    return byName
-      ? !!poolOutputMap(source.table.outputs, outputs)
-      : outputs.length === ids.size && outputs.every((output) => ids.has(output.id));
-  });
+  return (graph ?? parseGraph(bundle.graph)).nodes.filter((node) =>
+    planPoolFilter(node, { kind: 'traffic', filter }, byName),
+  );
+}
+
+export function checkedPoolGraph(graph: GraphState) {
+  const document = JSON.stringify(toDocument(graph));
+  parseGraph(document);
+  return document;
 }
 
 export function withPoolFilter(
   bundle: PoolBundle,
-  source: FilterExport,
+  filter: FilterExport,
   targetId: string,
   byName = false,
 ): PoolBundle {
-  if (!poolFilterTargets(bundle, source, byName).some((node) => node.id === targetId))
+  const graph = parseGraph(bundle.graph);
+  const target = graph.nodes.find((node) => node.id === targetId);
+  const apply = target && planPoolFilter(target, { kind: 'traffic', filter }, byName);
+  if (!apply)
     throw new Error(
       'Choose a Pool filter with the same output IDs. Export the graph if its wiring changed.',
     );
-  const graph = parseGraph(bundle.graph);
-  const target = graph.nodes.find((node) => node.id === targetId)!;
-  const outputs = readRuleTable(target.data.settings).outputs;
-  const map = poolOutputMap(source.table.outputs, outputs)!;
-  const filter = remapSourceOutputs(publishedTrafficTable(detachTrafficSource(source.table)), map);
-  target.data.settings = {
-    ...target.data.settings,
-    ...tableSettings({
-      ...filter,
-      outputs,
-      defaultOutput: map.get(filter.defaultOutput)!,
-      ...(filter.tunAmbiguity?.output && {
-        tunAmbiguity: { ...filter.tunAmbiguity, output: map.get(filter.tunAmbiguity.output)! },
-      }),
-    }),
-  };
-  const document = JSON.stringify(toDocument(graph));
-  parseGraph(document);
-  return { ...bundle, graph: document };
+  apply();
+  return { ...bundle, graph: checkedPoolGraph(graph) };
 }

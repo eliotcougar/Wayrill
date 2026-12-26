@@ -357,8 +357,12 @@ export function readDnsFilter(settings: Record<string, SettingValue>): DnsFilter
     ...(fallbackFirst !== undefined ? { fallbackFirst } : {}),
   };
 }
-export function dnsFilterSettings(filter: DnsFilter): Record<string, SettingValue> {
+export function dnsFilterSettings(
+  filter: DnsFilter,
+  { fallbackFirst: _previousOrder, ...settings }: Record<string, SettingValue> = {},
+): Record<string, SettingValue> {
   return {
+    ...settings,
     outputs: JSON.stringify(filter.outputs),
     rules: JSON.stringify(filter.rules),
     fallbackMode: filter.fallbackMode,

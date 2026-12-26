@@ -1,4 +1,7 @@
-import { useEffect, useRef, useState } from 'react';
+import RoutingOutputSelect from './RoutingOutputSelect';
+import { indexRoutingOutputs } from '../graph/routingOutputs';
+import { ownValue } from '../graph/xrayJson';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import RuleSourceLoader, { type SourceLocation } from './RuleSourceLoader';
 import {
   parseDnsRules,
@@ -40,19 +43,17 @@ export default function DnsRuleImport({
     if (problem) alert.current?.focus();
     else if (incoming) heading.current?.focus();
   }, [incoming, problem]);
-  const destination = (id: string) =>
-    graph.nodes.find(
-      (n) =>
-        n.id ===
-        graph.edges.find((edge) => edge.source === node.id && edge.sourceHandle === id)?.target,
-    )?.data.label;
+  const { options } = useMemo(
+    () => indexRoutingOutputs(graph, node.id, filter.outputs),
+    [graph, node.id, filter.outputs],
+  );
   const roles = incoming?.outputs.filter((output) => !output.fallback) ?? [];
   const resolved = Object.fromEntries(
     roles.map((role) => {
-      const saved = refresh ? filter.source?.bindings[role.id] : undefined;
+      const saved = refresh ? ownValue(filter.source?.bindings, role.id) : undefined;
       return [
         role.id,
-        bindings[role.id] ??
+        ownValue(bindings, role.id) ??
           (filter.outputs.some((output) => output.id === saved)
             ? saved!
             : (filter.outputs.find(
@@ -145,26 +146,14 @@ export default function DnsRuleImport({
             {roles.map((role) => (
               <label key={role.id} className="editor-field">
                 <span>{role.name}</span>
-                <select
-                  aria-label={`Imported DNS output: ${role.name}`}
+                <RoutingOutputSelect
+                  label={`Imported DNS output: ${role.name}`}
+                  role={role}
+                  options={options}
                   value={resolved[role.id]}
-                  onChange={(event) =>
-                    setBindings((old) => ({ ...old, [role.id]: event.target.value }))
-                  }
-                >
-                  {fixedOutputs ? (
-                    <option value="" disabled>
-                      Select an existing output
-                    </option>
-                  ) : (
-                    <option value={newPresetOutput}>New output · {role.name}</option>
-                  )}
-                  {filter.outputs.map((output) => (
-                    <option key={output.id} value={output.id}>
-                      {output.name} → {destination(output.id) ?? 'Not connected'}
-                    </option>
-                  ))}
-                </select>
+                  fixed={fixedOutputs}
+                  onChange={(id) => setBindings((old) => ({ ...old, [role.id]: id }))}
+                />
               </label>
             ))}
           </div>

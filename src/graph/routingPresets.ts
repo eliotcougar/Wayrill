@@ -1,8 +1,8 @@
 import catalog from './routingPresets.json';
+import { suffixedName } from '../text';
+import { ownValue } from './xrayJson';
 import type { NamedOutput, RuleTable, TableRule } from './rules';
 import type { DnsFilter, DnsRoute } from './dns';
-import { isOutboundKind } from './outbounds';
-import type { RuleNode } from './types';
 
 export const trafficPresets = catalog.traffic;
 export const dnsPresets = catalog.dns;
@@ -10,7 +10,8 @@ export type TrafficPreset = (typeof trafficPresets)[number];
 export type DnsPreset = (typeof dnsPresets)[number];
 export type PresetBindings = Record<string, string>;
 export type PresetMode = 'replace' | 'append';
-export const newPresetOutput = '__new_output__';
+// The colon keeps this UI choice outside the set of valid port IDs.
+export const newPresetOutput = ':new';
 export const trafficRoles = [
   { id: 'proxy', name: 'Proxy' },
   { id: 'direct', name: 'Direct' },
@@ -21,45 +22,31 @@ export function rolesForTraffic(preset: TrafficPreset) {
     (role) => role.id === preset.defaultOutput || preset.rules.some((r) => r.output === role.id),
   );
 }
-export function inferTrafficOutput(
-  outputs: NamedOutput[],
-  destination: (id: string) => RuleNode | undefined,
-  role: string,
-): string | undefined {
-  return outputs.find(({ id }) => {
-    const kind = destination(id)?.data.kind;
-    if (role === 'direct') return kind === 'direct-outbound';
-    if (role === 'block') return kind === 'block-outbound';
-    return (
-      role === 'proxy' &&
-      kind !== undefined &&
-      isOutboundKind(kind) &&
-      kind !== 'direct-outbound' &&
-      kind !== 'block-outbound'
-    );
-  })?.id;
-}
 export function bindOutputs<O extends NamedOutput>(
   outputs: O[],
   roles: { id: string; name: string }[],
   bindings: PresetBindings,
   make: (id: string, name: string) => O,
+  nameLimit = 64,
 ) {
-  const next = [...outputs],
-    ids: PresetBindings = {};
+  const next = [...outputs];
+  const names = new Set(outputs.map((output) => output.name.trim().toLowerCase()));
+  const ids = new Map<string, string>();
   for (const role of roles) {
-    const bound = bindings[role.id];
+    const bound = ownValue(bindings, role.id);
     if (bound === newPresetOutput) {
       let name = role.name,
         suffix = 2;
-      while (next.some((o) => o.name.trim().toLowerCase() === name.toLowerCase()))
-        name = `${role.name} ${suffix++}`;
+      while (names.has(name.trim().toLowerCase()))
+        name = suffixedName(role.name, ` ${suffix++}`, nameLimit);
+      names.add(name.trim().toLowerCase());
       const id = crypto.randomUUID();
       next.push(make(id, name));
-      ids[role.id] = id;
+      ids.set(role.id, id);
     } else {
-      if (!next.some((o) => o.id === bound)) throw new Error(`Choose an output for ${role.name}.`);
-      ids[role.id] = bound;
+      if (!bound || !outputs.some((o) => o.id === bound))
+        throw new Error(`Choose an output for ${role.name}.`);
+      ids.set(role.id, bound);
     }
   }
   return { outputs: next, ids };
@@ -81,7 +68,7 @@ export function importTrafficPreset(
     name: r.name,
     enabled: true,
     matchAll: false,
-    output: ids[r.output],
+    output: ids.get(r.output)!,
     conditions: Object.fromEntries(
       Object.entries(r.conditions).filter(([, value]) => typeof value === 'string'),
     ),
@@ -95,7 +82,7 @@ export function importTrafficPreset(
     ...(mode === 'replace' ? { source: undefined } : {}),
     outputs,
     rules,
-    defaultOutput: mode === 'append' ? table.defaultOutput : ids[preset.defaultOutput],
+    defaultOutput: mode === 'append' ? table.defaultOutput : ids.get(preset.defaultOutput)!,
   };
 }
 export function importDnsPreset(
@@ -111,12 +98,13 @@ export function importDnsPreset(
     preset.roles.filter((r) => r.id !== 'fallback'),
     bindings,
     (id, name) => ({ id, name, fallback: false }),
+    128,
   );
-  ids.fallback = fallback.id;
+  ids.set('fallback', fallback.id);
   const rows: DnsRoute[] = preset.rules.map((r) => ({
     id: crypto.randomUUID(),
     enabled: true,
-    output: ids[r.output],
+    output: ids.get(r.output)!,
     unexpectedIPs: '',
     finalQuery: false,
     name: r.name,

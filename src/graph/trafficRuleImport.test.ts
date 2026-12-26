@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import fixture from './fixtures/v2rayN-lab-routing.json';
 import { parseTrafficRules, importTrafficRules } from './trafficRuleImport';
+import { newPresetOutput } from './routingPresets';
 import { routingRuleVariants, readRuleTable, tableSettings } from './rules';
 
 const table = {
@@ -28,6 +29,20 @@ const bindings = {
 };
 const parse = (value: unknown) => parseTrafficRules(JSON.stringify(value));
 describe('v2rayN traffic import', () => {
+  it('keeps a new output valid when the imported tag collides at the name limit', () => {
+    const tag = 'x'.repeat(61) + '🚀!';
+    const existing = { ...table, outputs: [...table.outputs, { id: 'old-port', name: tag }] };
+    const source = parse([{ domain: ['example.org'], outboundTag: tag }]);
+    const result = importTrafficRules(
+      existing,
+      source,
+      { [source.roles[0].id]: newPresetOutput },
+      'append',
+    );
+    const saved = readRuleTable(tableSettings(result));
+    expect(saved.outputs.at(-1)?.name).toBe('x'.repeat(61) + ' 2');
+    expect(saved.rules.at(-1)?.output).toBe(saved.outputs.at(-1)?.id);
+  });
   it('preserves the supplied lab rules in order and moves their final catch-all to the default', () => {
     const imported = parse(fixture),
       original = structuredClone(table),

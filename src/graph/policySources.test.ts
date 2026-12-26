@@ -9,6 +9,8 @@ import { importProfiles } from '../profiles/import';
 import type { Stash, StashEntry, StashGroup } from '../profiles/import';
 import {
   emptyPolicySources,
+  emptyPolicyFilter,
+  filterPolicyEntries,
   policyProfile,
   policyCandidates,
   policyReferenceSet,
@@ -25,7 +27,7 @@ const stash = (groups: StashGroup[]): Stash => ({
 
   groups,
 });
-const subscription = () =>
+const subscription = (): StashGroup =>
   importProfiles(
     [
       'vless://qa-a@a.example.net:443?security=tls#JP%20Tokyo%20fast',
@@ -51,6 +53,54 @@ const selectors = (config: Record<string, unknown>) =>
   (config.routing as { balancers: { selector: string[] }[] }).balancers[0].selector;
 
 describe('internal outbound sources', () => {
+  it('matches wildcard operators even when the server name contains a literal star', () => {
+    const group = subscription();
+    const names = ['', '*', '**', '* US East', 'US', 'A*B', 'A🚀B', 'a?', 'a*aa'];
+    group.entries = names.map((name) => ({ ...group.entries[0], name }));
+    // Small independent oracle: try both the zero- and one-character expansion.
+    function matches(text: string, pattern: string): boolean {
+      if (!pattern) return !text;
+      if (pattern[0] === '*')
+        return matches(text, pattern.slice(1)) || (!!text && matches(text.slice(1), pattern));
+      return (
+        !!text &&
+        (pattern[0] === '?' || text[0] === pattern[0]) &&
+        matches(text.slice(1), pattern.slice(1))
+      );
+    }
+    for (const pattern of ['*', '***', '*US*', '**?*', 'A?B', 'A??B', 'A*B', '*a*a', '?*?a']) {
+      const selected = names.filter((name) => matches(name.toLowerCase(), pattern.toLowerCase()));
+      const filter = { ...emptyPolicyFilter(), mode: 'glob' as const };
+      expect(filterPolicyEntries(group, { ...filter, name: pattern }).map((e) => e.name)).toEqual(
+        selected,
+      );
+      expect(
+        filterPolicyEntries(group, { ...filter, exclude: pattern }).map((e) => e.name),
+      ).toEqual(names.filter((name) => !selected.includes(name)));
+    }
+  });
+
+  it('refreshes wildcard membership by name and address while substring mode remains literal', () => {
+    const group = subscription(),
+      source = subscriptionSource(group);
+    group.entries[0].name = '* US East';
+    group.entries[0].address = '*East.example.net';
+    group.entries[1].name = 'US West';
+    group.entries[2].retained = true;
+    expect(filterPolicyEntries(group, { ...source.filter, name: '*' })).toEqual([group.entries[0]]);
+    source.filter = {
+      ...source.filter,
+      mode: 'glob',
+      name: '  *us** \r\n\n*Berlin',
+      address: '*st.*\nC.example.net',
+      exclude: '  ',
+    };
+    const refreshed = refreshPolicySources(
+      { ...emptyPolicySources(), subscriptions: [source] },
+      stash([group]),
+    );
+    expect(refreshed.subscriptions[0].entries.map((entry) => entry.name)).toEqual(['* US East']);
+  });
   it('links a subscription member’s separate XHTTP download to the selected profile in either order', () => {
     const [outer, underlay] = subscription().entries;
     const headers = { tag: 'underlay', dialerProxy: 'underlay' };

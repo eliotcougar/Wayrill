@@ -15,6 +15,7 @@ import {
 } from './rules';
 import {
   importTrafficRules,
+  rolesForTrafficImport,
   selectV2rayNMatch,
   type ImportedTrafficRules,
 } from './trafficRuleImport';
@@ -235,12 +236,12 @@ export function attachTrafficSource(
   checkIdentities(parsed);
   const imported = importTrafficRules(table, parsed, bindings, mode),
     start = mode === 'append' ? table.rules.length : 0;
-  const mapped: Record<string, string> = {};
+  const mapped = new Map<string, string>();
   const rules = imported.rules.map((row, index) => {
     if (index < start) return { ...row, source: undefined };
     const input = parsed.rules[index - start],
       base = plain(row);
-    mapped[input.output] = row.output;
+    mapped.set(input.output, row.output);
     return {
       ...base,
       id: row.id,
@@ -254,14 +255,14 @@ export function attachTrafficSource(
     };
   });
   if (parsed.defaultOutput && mode === 'replace')
-    mapped[parsed.defaultOutput] = imported.defaultOutput;
+    mapped.set(parsed.defaultOutput, imported.defaultOutput);
   return validate({
     ...imported,
     rules,
     source: {
       ...location,
       version: 1,
-      bindings: mapped,
+      bindings: Object.fromEntries(mapped),
       updatedAt: new Date().toISOString(),
       v2rayNMatch: parsed.v2rayNMatch,
     },
@@ -276,7 +277,7 @@ export function refreshTrafficSource(
   parsed = selectV2rayNMatch(parsed, parsed.v2rayNMatch ?? table.source.v2rayNMatch);
   checkIdentities(parsed);
   const resolved = { ...table.source.bindings, ...bindings };
-  const roles = parsed.roles.filter((r) => parsed.rules.some((row) => row.output === r.id));
+  const roles = rolesForTrafficImport(parsed, 'append');
   for (const role of roles)
     if (!table.outputs.some((o) => o.id === resolved[role.id]) && !Object.hasOwn(bindings, role.id))
       throw new Error(`Choose an output for “${role.name}”.`);
@@ -289,7 +290,7 @@ export function refreshTrafficSource(
     rules: parsed.rules.map((row) => ({
       ...plain(row),
       id: crypto.randomUUID(),
-      output: outputIds[row.output],
+      output: outputIds.get(row.output)!,
     })),
   };
   const matches = matchRows(

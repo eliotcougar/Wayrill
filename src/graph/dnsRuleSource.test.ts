@@ -48,6 +48,29 @@ const target = () => ({
 });
 const attach = () => importDnsRules(target(), source(), { local: 'regional' }, 'replace', location);
 
+it('keeps the provider fallback bound across a refresh even for object property names', () => {
+  const incoming = source();
+  incoming.outputs[0].id = '__proto__';
+  incoming.rules[0].output = '__proto__';
+  const provider = parseDnsRules(exportDnsRules(incoming, 'Provider'));
+  const saved = importDnsRules(target(), provider, { local: 'regional' }, 'replace', location);
+  const restored = readDnsFilter(dnsFilterSettings(saved));
+  expect(refreshDnsSource(restored, provider, {}).rules[0].output).toBe('default');
+});
+
+it('clears the old resolver order on replacement and keeps it on append and refresh', () => {
+  const current = { ...attach(), fallbackFirst: true };
+  const settings = dnsFilterSettings(current);
+  const incoming = parseDnsRules(exportDnsRules(source(), 'Provider'));
+  const apply = (filter: DnsFilter) => readDnsFilter(dnsFilterSettings(filter, settings));
+  const bindings = { local: 'regional' };
+  const replaced = apply(importDnsRules(current, incoming, bindings, 'replace'));
+  expect(replaced.fallbackFirst).toBeFalsy();
+  expect(replaced.source).toBeUndefined();
+  expect(apply(importDnsRules(current, incoming, bindings, 'append')).fallbackFirst).toBe(true);
+  expect(apply(refreshDnsSource(current, incoming, {})).fallbackFirst).toBe(true);
+});
+
 it('refreshes provider rows by identity while preserving local entries, switches, routing, order and removed customized rows', () => {
   const filter = attach();
   const initial = filter.rules[0];
