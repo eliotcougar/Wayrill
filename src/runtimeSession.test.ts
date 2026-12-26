@@ -523,7 +523,7 @@ describe('resource preparation before activation', () => {
         case 'service.operationPrepare':
           return { ticket: params?.method };
         case 'resources.scheduleVersion':
-          return { instanceId: 'service-a', revision: 4 };
+          return { instanceId: 'service-a', revision: 4, failureRevision: 7 };
         case 'resources.ensure':
           requested.resolve();
           return download.promise;
@@ -544,7 +544,7 @@ describe('resource preparation before activation', () => {
     expect(request).toHaveBeenCalledWith('resources.ensure', {
       files: [],
       required: ['geosite.dat'],
-      base: { instanceId: 'service-a', revision: 4 },
+      base: { instanceId: 'service-a', revision: 4, failureRevision: 7 },
       routingTicket: 'config.applyAndStart',
     });
     await session.run('core.stop');
@@ -574,6 +574,9 @@ describe('resource preparation before activation', () => {
     await vi.advanceTimersByTimeAsync(1000);
     await rejected;
     vi.useRealTimers();
+    expect(env.request.mock.calls.filter(([m]) => m === 'resources.scheduleVersion')).toHaveLength(
+      1,
+    );
     expect(env.request.mock.calls.some(([m]) => m === 'config.applyAndStart')).toBe(false);
     expect(env.session.getSnapshot().busy).toBe(false);
   });

@@ -131,7 +131,8 @@
       "type": "object",
       "properties": {
         "instanceId": { "type": "string" },
-        "revision": { "type": "integer", "minimum": 0 }
+        "revision": { "type": "integer", "minimum": 0 },
+        "failureRevision": { "type": "integer", "minimum": 0 }
       },
       "required": ["instanceId", "revision"],
       "additionalProperties": false

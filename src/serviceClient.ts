@@ -24,7 +24,11 @@ export type ResourceWarningReport = {
   skippedSelectorCount: number;
   skippedSelectors: { selector: string; context: string }[];
 };
-export type ResourceScheduleVersion = { instanceId: string; revision: number };
+export type ResourceScheduleVersion = {
+  instanceId: string;
+  revision: number;
+  failureRevision?: number;
+};
 export type ConfigValidationResult = { resourceWarnings?: ResourceWarningReport };
 export type ServiceSnapshot = {
   fakeDns?: {

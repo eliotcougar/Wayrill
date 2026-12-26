@@ -264,6 +264,37 @@ pub fn validate_dat(data: &[u8], kind: &str) -> Result<usize> {
     dat::scan(data, kind, || Ok(()), |_| Ok(()))
 }
 
+// The installed file is identified by its source URL. A failure also depends on
+// the download path and on which file we tried to validate and replace.
+#[derive(Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+struct DownloadAttempt {
+    #[serde(rename = "lastAttemptUrl")]
+    url: String,
+    #[serde(rename = "lastAttemptFile")]
+    file: String,
+    #[serde(rename = "lastAttemptKind")]
+    kind: String,
+    #[serde(rename = "lastAttemptThroughWayrill")]
+    through_wayrill: Option<bool>,
+}
+impl DownloadAttempt {
+    fn new(plan: &FilePlan) -> Self {
+        Self {
+            url: plan.url.clone(),
+            file: plan.file.clone(),
+            kind: plan.kind.clone(),
+            through_wayrill: Some(plan.through_wayrill),
+        }
+    }
+    fn matches(&self, plan: &FilePlan) -> bool {
+        self.url == plan.url
+            && self.file.eq_ignore_ascii_case(&plan.file)
+            && self.kind == plan.kind
+            && self.through_wayrill == Some(plan.through_wayrill)
+    }
+}
+
 #[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Metadata {
@@ -271,8 +302,10 @@ struct Metadata {
     #[serde(default)]
     content_generation: u64,
     last_attempt_ms: u64,
+    #[serde(flatten)]
+    attempt: DownloadAttempt,
     #[serde(default)]
-    last_attempt_url: String,
+    failure_revision: u64,
     bytes: usize,
     sha256: String,
     last_error: Option<String>,
@@ -280,7 +313,19 @@ struct Metadata {
 }
 impl Metadata {
     fn matches_schedule(&self, plan: &FilePlan) -> bool {
-        self.last_attempt_url.is_empty() || self.last_attempt_url == plan.url
+        // A new route only invalidates a failure. Installed content and
+        // pre-route records still pace automatic updates by URL.
+        if self.last_error.is_none() || self.attempt.through_wayrill.is_none() {
+            self.attempt.url.is_empty() || self.attempt.url == plan.url
+        } else {
+            self.attempt.matches(plan)
+        }
+    }
+    fn preparation_error(&self, plan: &FilePlan, observed: Option<u64>) -> Option<&str> {
+        self.last_error.as_deref().filter(|_| {
+            self.attempt.matches(plan)
+                && observed.is_none_or(|revision| self.failure_revision > revision)
+        })
     }
 }
 #[derive(Clone, Serialize, Deserialize)]
@@ -288,6 +333,7 @@ impl Metadata {
 struct Stored {
     files: Vec<FilePlan>,
     metadata: BTreeMap<String, Metadata>,
+    failure_revision: u64,
     generation: u64,
     reload_generation: u64,
     reload_after_auto_updates: bool,
@@ -298,6 +344,7 @@ impl Default for Stored {
         Self {
             files: Vec::new(),
             metadata: BTreeMap::new(),
+            failure_revision: 0,
             generation: 0,
             reload_generation: 0,
             reload_after_auto_updates: true,
@@ -320,6 +367,9 @@ pub struct Status {
 struct ScheduleVersion {
     instance_id: String,
     revision: u64,
+    // One snapshot is reused across every poll of a preparation, including
+    // validation commands which do not have a routing ticket.
+    failure_revision: Option<u64>,
 }
 
 fn schedule_changed() -> ApiError {
@@ -518,7 +568,8 @@ fn prepare(
                     source_url: plan.url.clone(),
                     updated_at_ms: now(),
                     last_attempt_ms: now(),
-                    last_attempt_url: plan.url.clone(),
+                    attempt: DownloadAttempt::new(plan),
+                    failure_revision: 0,
                     bytes: bytes.len(),
                     sha256: hash,
                     last_error: None,
@@ -655,10 +706,12 @@ impl RefreshBatch {
         }
         if !failed.is_empty() && !stop.load(Ordering::Acquire) {
             let completed_at = now();
+            stored.failure_revision += 1;
             for (plan, error) in &failed {
                 let metadata = stored.metadata.entry(plan.file.clone()).or_default();
                 metadata.last_attempt_ms = completed_at;
-                metadata.last_attempt_url.clone_from(&plan.url);
+                metadata.attempt = DownloadAttempt::new(plan);
+                metadata.failure_revision = stored.failure_revision;
                 metadata.last_error = Some(error.message.clone());
             }
             // A pending rollback owns the on-disk metadata until recovery completes.
@@ -878,11 +931,7 @@ impl Manager {
                     .files
                     .iter()
                     .find(|file| file.file.eq_ignore_ascii_case(&plan.file))
-                    .is_none_or(|file| {
-                        file.kind == plan.kind
-                            && file.url == plan.url
-                            && file.through_wayrill == plan.through_wayrill
-                    })
+                    .is_none_or(|file| DownloadAttempt::new(plan).matches(file))
                 && crate::resource_rules::uses_resources(&config, std::slice::from_ref(&plan.file))
         });
         if !files.is_empty() {
@@ -989,7 +1038,7 @@ impl Manager {
                 let source_error = m
                     .last_error
                     .as_deref()
-                    .filter(|_| plan.is_none_or(|p| m.matches_schedule(p)));
+                    .filter(|_| plan.is_none_or(|p| m.attempt.matches(p)));
                 json!({
                     "id": plan.map(|p| &p.id),
                     "file": file,
@@ -1044,10 +1093,7 @@ impl Manager {
             if state.stored.files.iter().any(|current| {
                 ((!plan.id.is_empty() && current.id == plan.id)
                     || current.file.eq_ignore_ascii_case(&plan.file))
-                    && (!current.file.eq_ignore_ascii_case(&plan.file)
-                        || current.kind != plan.kind
-                        || current.url != plan.url
-                        || current.through_wayrill != plan.through_wayrill)
+                    && !DownloadAttempt::new(plan).matches(current)
             }) {
                 return Err(schedule_changed());
             }
@@ -1432,6 +1478,7 @@ impl Manager {
                 Ok(json!(ScheduleVersion {
                     instance_id: self.events.instance_id.clone(),
                     revision: self.schedule_revision,
+                    failure_revision: Some(self.state.lock().unwrap().stored.failure_revision),
                 }))
             }
             "resources.configure" => {
@@ -1524,21 +1571,14 @@ impl Manager {
                             })
                     })
                     .collect::<Result<Vec<_>>>()?;
-                // A filename can be reused for a corrected provider URL while
-                // an older download is failing. Only that source's failure can
-                // terminate polling; a new source still needs its own attempt.
-                if let Some(message) = plans
-                    .iter()
-                    .filter_map(|plan| {
+                if !s.busy {
+                    let observed = p.base.as_ref().and_then(|base| base.failure_revision);
+                    if let Some(message) = plans.iter().find_map(|plan| {
                         s.stored
                             .metadata
-                            .get(&plan.file)
-                            .filter(|m| m.last_attempt_url == plan.url)
-                            .and_then(|m| m.last_error.as_ref())
-                    })
-                    .next()
-                {
-                    if !s.busy {
+                            .get(&plan.file)?
+                            .preparation_error(plan, observed)
+                    }) {
                         return Err(ApiError::new("RESOURCE_DOWNLOAD", message));
                     }
                 }
@@ -1954,7 +1994,10 @@ mod transactional_tests {
                     plan.file.clone(),
                     Metadata {
                         last_attempt_ms: now(),
-                        last_attempt_url: previous.into(),
+                        attempt: DownloadAttempt {
+                            url: previous.into(),
+                            ..Default::default()
+                        },
                         last_error: Some("Old source unavailable.".into()),
                         ..Default::default()
                     },
@@ -1977,7 +2020,9 @@ mod transactional_tests {
         manager.tick();
         manager.worker.take().unwrap().join().unwrap();
         assert_eq!(
-            manager.state.lock().unwrap().stored.metadata[&plan.file].last_attempt_url,
+            manager.state.lock().unwrap().stored.metadata[&plan.file]
+                .attempt
+                .url,
             current
         );
         manager.tick();
@@ -3098,10 +3143,10 @@ mod transactional_tests {
         m.worker.take().unwrap().join().unwrap();
         assert!(m.launch_retry.is_none());
         let s = m.state.lock().unwrap();
-        let attempt = &s.stored.metadata[&p.file];
-        assert!(attempt.last_attempt_ms > 0);
-        assert_eq!(attempt.last_attempt_url, p.url);
-        assert!(attempt
+        let metadata = &s.stored.metadata[&p.file];
+        assert!(metadata.last_attempt_ms > 0);
+        assert!(metadata.attempt.matches(&p));
+        assert!(metadata
             .last_error
             .as_deref()
             .unwrap()
@@ -3145,6 +3190,112 @@ mod transactional_tests {
         );
     }
     #[test]
+    fn resource_preparation_retries_once_per_fresh_request() {
+        let lab = Lab::new();
+        let mut m = lab.manager();
+        let mut p = plan();
+        p.url = "https://example.invalid/never-requested.dat".into();
+        p.through_wayrill = true;
+        p.auto_update = true;
+        m.configure(vec![p.clone()], true).unwrap();
+        for _ in 0..2 {
+            let base = m.handle("resources.scheduleVersion", json!({})).unwrap();
+            let request = json!({"base":base,"files":[p],"required":["qa.dat"]});
+            let response = m.handle("resources.ensure", request.clone()).unwrap();
+            assert_eq!(response["ready"], false);
+            m.worker.take().unwrap().join().unwrap();
+            for _ in 0..2 {
+                let err = m.handle("resources.ensure", request.clone()).unwrap_err();
+                assert_eq!(err.code, "RESOURCE_DOWNLOAD");
+                assert!(err.message.contains("loopback proxy"));
+            }
+            m.tick();
+            assert!(
+                m.worker.is_none(),
+                "neither polling nor the scheduler may spin"
+            );
+        }
+    }
+
+    #[test]
+    fn changing_download_route_does_not_reuse_a_failure_or_discard_good_content() {
+        for through_wayrill in [true, false] {
+            let lab = Lab::new();
+            let mut m = lab.manager();
+            let mut p = plan();
+            p.url = "https://example.invalid/never-requested.dat".into();
+            p.fetch_on_use = true;
+            p.through_wayrill = through_wayrill;
+            m.configure(vec![p.clone()], true).unwrap();
+            let batch =
+                RefreshBatch::download(vec![p.clone()], |_| Err(invalid("Old route failed.")));
+            batch.finish(
+                Ok(()),
+                &m.data,
+                &m.stop,
+                &mut m.state.lock().unwrap().stored,
+            );
+            drop(m);
+            let mut m = lab.manager();
+            p.through_wayrill = !through_wayrill;
+            m.configure(vec![p.clone()], true).unwrap();
+            let status = m.snapshot();
+            let row = status["files"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|row| row["file"] == p.file)
+                .unwrap();
+            assert!(row["lastError"].is_null());
+            let request = json!({"files":[p],"required":["qa.dat"]});
+            m.stop.store(true, Ordering::SeqCst);
+            m.handle("resources.ensure", request.clone()).unwrap();
+            m.worker.take().unwrap().join().unwrap();
+            fs::write(lab.root.join("assets/qa.dat"), dat()).unwrap();
+            m.state
+                .lock()
+                .unwrap()
+                .stored
+                .metadata
+                .get_mut(&p.file)
+                .unwrap()
+                .source_url = p.url;
+            assert_eq!(
+                m.handle("resources.ensure", request).unwrap()["ready"],
+                true
+            );
+            assert!(m.worker.is_none());
+        }
+    }
+
+    #[test]
+    fn a_legacy_error_has_no_known_route_and_cannot_block_preparation() {
+        let lab = Lab::new();
+        let mut p = plan();
+        p.url = "https://example.invalid/never-requested.dat".into();
+        p.through_wayrill = true;
+        p.auto_update = true;
+        storage::write(
+            &lab.root.join("state/resources.json"),
+            &json!({
+                "files":[p],"metadata":{"qa.dat":{
+                    "updatedAtMs":0,"lastAttemptMs":now(),"lastAttemptUrl":p.url,
+                    "lastError":"Legacy failure","bytes":0,"sha256":"","sourceUrl":""
+                }}
+            }),
+        )
+        .unwrap();
+        let mut m = lab.manager();
+        m.tick();
+        assert!(m.worker.is_none());
+        let request = json!({"files":[p],"required":["qa.dat"]});
+        m.handle("resources.ensure", request.clone()).unwrap();
+        m.worker.take().unwrap().join().unwrap();
+        let error = m.handle("resources.ensure", request).unwrap_err();
+        assert!(error.message.contains("loopback proxy"));
+    }
+
+    #[test]
     fn corrected_resource_source_does_not_inherit_another_urls_failure() {
         for configure_first in [false, true] {
             let lab = Lab::new();
@@ -3155,7 +3306,8 @@ mod transactional_tests {
                 &lab.root.join("state/resources.json"),
                 &json!({"files":[failed.clone()],"generation":0,"metadata":{"qa.dat":{
                     "updatedAtMs":0,"lastAttemptMs":123,"bytes":0,"sha256":"",
-                    "sourceUrl":"","lastAttemptUrl":failed.url,"lastError":"Old source unavailable."
+                    "sourceUrl":"","lastAttemptUrl":failed.url,"lastError":"Old source unavailable.",
+                    "lastAttemptThroughWayrill":false,"lastAttemptKind":failed.kind,"lastAttemptFile":failed.file
                 }}}),
             )
             .unwrap();
