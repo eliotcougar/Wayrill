@@ -4,9 +4,13 @@ pub(crate) use launch::{AdapterRole, Role};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
+    cell::OnceCell,
     fs::File,
     io::{BufRead, BufReader, Read, Write},
-    os::windows::io::{AsRawHandle, FromRawHandle},
+    os::windows::{
+        fs::OpenOptionsExt,
+        io::{AsRawHandle, FromRawHandle},
+    },
     path::Path,
     ptr,
     sync::{
@@ -158,7 +162,11 @@ impl<T> Drop for MibTable<T> {
     }
 }
 pub fn verify_hash(path: &Path, expected: &str) -> Result<()> {
-    let mut f = File::open(path).map_err(|e| ApiError::io("Open bundled dependency", e))?;
+    let f = File::open(path).map_err(|e| ApiError::io("Open bundled dependency", e))?;
+    verify_file_hash(&f, expected)
+}
+
+fn verify_file_hash(mut f: &File, expected: &str) -> Result<()> {
     let mut hash = Sha256::new();
     let mut buf = [0u8; 65536];
     loop {
@@ -1136,8 +1144,44 @@ pub(crate) fn spawn_with_token(
         .map_err(|e| ApiError::io("Start core input writer", e))?;
     Ok(core)
 }
-pub fn spawn_core(exe: &Path, identity: CoreIdentity<'_>, config: &Value) -> Result<CoreProcess> {
-    spawn_verified_core(exe, identity, config, Role::Standalone)
+/// Scoped to a single launch batch. Keep the verified executable open without
+/// write or delete sharing until the last child has been created.
+pub(crate) struct CoreLauncher<'a> {
+    exe: &'a Path,
+    image: OnceCell<Result<File>>,
+}
+
+impl<'a> CoreLauncher<'a> {
+    pub fn new(exe: &'a Path) -> Self {
+        Self {
+            exe,
+            image: OnceCell::new(),
+        }
+    }
+
+    fn open_image(&self) -> Result<File> {
+        let file = File::options()
+            .read(true)
+            .share_mode(windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ)
+            .open(self.exe)
+            .map_err(|e| ApiError::io("Open bundled dependency", e))?;
+        verify_file_hash(&file, XRAY_SHA)?;
+        Ok(file)
+    }
+
+    pub fn spawn(
+        &self,
+        identity: CoreIdentity<'_>,
+        config: &Value,
+        role: Role<'_>,
+    ) -> Result<CoreProcess> {
+        crate::sockets::validate_udp_buffers(config)?;
+        self.image
+            .get_or_init(|| self.open_image())
+            .as_ref()
+            .map_err(Clone::clone)?;
+        spawn_with_token(self.exe, identity.token()?, config, role)
+    }
 }
 
 pub(crate) struct PacketRouter {
@@ -1164,25 +1208,15 @@ pub fn spawn_core_with_dns(
         generation,
     };
     if router.is_none() {
-        return spawn_verified_core(exe, identity, config, role);
+        return CoreLauncher::new(exe).spawn(identity, config, role);
     }
     crate::sockets::validate_udp_buffers(config)?;
     let binary = crate::tun::worker_executable(assets.parent().unwrap())?;
     spawn_with_token(&binary, identity.token()?, config, role)
 }
 
-fn spawn_verified_core(
-    exe: &Path,
-    identity: CoreIdentity<'_>,
-    config: &Value,
-    role: Role<'_>,
-) -> Result<CoreProcess> {
-    crate::sockets::validate_udp_buffers(config)?;
-    verify_hash(exe, XRAY_SHA)?;
-    spawn_with_token(exe, identity.token()?, config, role)
-}
 pub fn validate_core(exe: &Path, identity: CoreIdentity<'_>, config: &Value) -> Result<()> {
-    let core = spawn_verified_core(exe, identity, config, Role::Validate)?;
+    let core = CoreLauncher::new(exe).spawn(identity, config, Role::Validate)?;
     let deadline = Instant::now() + XRAY_CONFIG_LOAD_TIMEOUT;
     loop {
         if let Some(code) = core.exit_code()? {

@@ -1250,10 +1250,6 @@ pub fn bootstrap_hosts(config: &Value) -> Result<Option<Value>> {
     bootstrap(&mut runtime)?;
     Ok(Some(runtime["dns"]["hosts"].clone()))
 }
-#[cfg(test)]
-pub fn prepare(config: &Value) -> Result<Option<Plan>> {
-    prepare_with_applications(config, false, None, None)
-}
 fn shared_ipv6_host(host: Option<&Value>) -> Result<&Value> {
     let host = host.ok_or_else(|| {
         ApiError::new(
@@ -1623,7 +1619,7 @@ fn reusable_settings(previous: &Value, next: &Value) -> bool {
 }
 
 /// Runtime-only socket selection shared by activation, probes and the interface UI.
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 pub(crate) struct OutboundEgress {
     pub uplink: String,
     pub loopback: String,
@@ -1870,6 +1866,14 @@ impl Manager {
         checked_uplinks(config, capture, self.owned_host_index()).map(|_| ())
     }
 
+    pub(crate) fn worker_egress(&self, cached: Option<&OutboundEgress>) -> Result<OutboundEgress> {
+        // A sharing keeper can outlive the main core. During recovery the
+        // core's Direct binding may describe a different capture state.
+        cached
+            .filter(|egress| !egress.captured && !self.has_capture())
+            .cloned()
+            .map_or_else(|| self.outbound_egress(), Ok)
+    }
     pub(crate) fn outbound_egress(&self) -> Result<OutboundEgress> {
         let captured = self.has_capture();
         let name = if captured {
@@ -2471,6 +2475,18 @@ mod tests {
     fn config() -> Value {
         json!({"inbounds":[{"tag":"tun","protocol":"tun","settings":{"gateway":["10.90.0.1/24"],"autoSystemRoutingTable":["0.0.0.0/1"]}}],"outbounds":[{"tag":"direct","protocol":"freedom"}],"routing":{"rules":[]}})
     }
+
+    // Plan tests must be independent of whether the machine is sharing its uplink.
+    fn host_plan(config: &Value, fake_dns: bool) -> Plan {
+        validate(config).unwrap();
+        let sources = TunSources {
+            host: Some((&config["inbounds"][0], "uplink".into())),
+            shared: None,
+        };
+        prepare_sources(config, fake_dns, None, sources)
+            .unwrap()
+            .unwrap()
+    }
     #[test]
     fn vpn_next_hop_is_a_distinct_usable_peer_in_the_owned_subnet() {
         for (gateway, expected) in [
@@ -2545,7 +2561,9 @@ mod tests {
     }
     #[test]
     fn empty_input_configs_do_not_panic_and_loopback_is_not_an_uplink() {
-        assert!(prepare(&json!({})).unwrap().is_none());
+        assert!(prepare_with_applications(&json!({}), false, None, None)
+            .unwrap()
+            .is_none());
         let luid = route_interface(IpAddr::V4(Ipv4Addr::LOCALHOST)).unwrap();
         assert!(usable_uplink(luid).is_err());
         assert!(
@@ -2586,7 +2604,7 @@ mod tests {
         let mut c = config();
         c["inbounds"][0]["settings"]["userLevel"] = json!(7);
         c["policy"] = json!({"levels":{"7":{"connIdle":37,"bufferSize":32}}});
-        let plan = prepare(&c).unwrap().unwrap();
+        let plan = host_plan(&c, false);
         assert_eq!(plan.main["policy"], c["policy"]);
         assert_eq!(plan.main["inbounds"][0]["settings"]["userLevel"], 7);
     }
@@ -2594,20 +2612,10 @@ mod tests {
     fn host_resolves_locally_and_only_exposes_authenticated_dns_when_needed() {
         let mut c = config();
         c["dns"] = json!({"tag":"resolver","disableFallback":true,"queryStrategy":"UseIPv4","hosts":{"example.net":"192.0.2.4"},"servers":[{"address":"tcp+local://192.0.2.53:53","domains":["full:inside.example"],"timeoutMs":4500},"1.1.1.1"]});
-        let plan = prepare(&c).unwrap().unwrap();
+        let plan = host_plan(&c, false);
         assert_eq!(plan.main["dns"], c["dns"]);
         assert!(plan.dns_reservation.is_none());
-        let shared = prepare_sources(
-            &c,
-            true,
-            None,
-            TunSources {
-                host: Some((&c["inbounds"][0], plan.primary.uplink)),
-                shared: None,
-            },
-        )
-        .unwrap()
-        .unwrap();
+        let shared = host_plan(&c, true);
         assert_eq!(shared.main["dns"], c["dns"]);
         assert!(shared.resolver_auth().is_some());
         assert!(shared.dns_reservation.is_some());
@@ -2624,7 +2632,7 @@ mod tests {
         c["outbounds"] = json!([{"tag":"direct","protocol":"freedom"},{"tag":"remote","protocol":"vless","settings":{"address":"192.0.2.1","port":443,"id":"secret-account"},"streamSettings":{"security":"tls","tlsSettings":{"certificates":[{"keyFile":"private.key"}]}}}]);
         c["routing"] = json!({"domainStrategy":"AsIs","balancers":[{"tag":"pool","selector":["remote"]}],"rules":[{"type":"field","inboundTag":["tun"],"process":["work.exe"],"sourceIP":["10.0.0.0/8"],"balancerTag":"pool"},{"type":"field","inboundTag":["tun"],"port":"53","outboundTag":"remote"}]});
         let original = c.clone();
-        let plan = prepare(&c).unwrap().unwrap();
+        let plan = host_plan(&c, false);
         assert_eq!(c, original);
         assert_eq!(plan.primary.adapter_settings, c["inbounds"][0]["settings"]);
         assert_eq!(plan.main["inbounds"][0]["protocol"], "tun");

@@ -1,5 +1,5 @@
 //! Isolated, bounded outbound checks. Never modify the applied runtime or system settings.
-use crate::native::{spawn_core, CoreIdentity, XRAY_CONFIG_LOAD_TIMEOUT};
+use crate::native::{CoreIdentity, CoreLauncher, Role, XRAY_CONFIG_LOAD_TIMEOUT};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
@@ -892,7 +892,7 @@ fn wait_for_test_listeners(
                 format!("Xray exited while starting the outbound test (code {code})."),
             ));
         }
-        if crate::sockets::owns_loopback_tcp_listeners(pid, ports.iter().copied())? {
+        if crate::sockets::LoopbackListeners::read()?.owns(pid, ports.iter().copied()) {
             return Ok(());
         }
         if Instant::now() >= deadline {
@@ -973,8 +973,7 @@ fn run(target: &Target, probe: &Probe<'_>, preview: impl Fn(&TestResult)) -> Res
         return Err(cancelled());
     }
     drop(reservation);
-    let core = spawn_core(
-        exe,
+    let core = CoreLauncher::new(exe).spawn(
         if owner.is_empty() {
             CoreIdentity::LocalService
         } else {
@@ -984,6 +983,7 @@ fn run(target: &Target, probe: &Probe<'_>, preview: impl Fn(&TestResult)) -> Res
             .as_ref()
             .map(|(_, _, control)| control.config.as_ref())
             .unwrap_or(&config),
+        Role::Standalone,
     )?;
     // The UDP SOCKS association and policy RPC also start through TCP listeners.
     let ports: Vec<_> = std::iter::once(port)

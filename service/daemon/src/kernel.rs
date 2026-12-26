@@ -920,12 +920,8 @@ impl Kernel {
         self.changed("runtime.progress");
     }
     fn outbound_egress(&self) -> Result<crate::tun::OutboundEgress> {
-        if self.core.is_some() {
-            if let Some(selection) = &self.direct_egress {
-                return Ok(selection.clone());
-            }
-        }
-        self.tun.outbound_egress()
+        self.tun
+            .worker_egress(self.core.as_ref().and(self.direct_egress.as_ref()))
     }
     pub fn handle(&mut self, method: &str, input: Value) -> Result<Value> {
         // Subscription maintenance already holds the background reservation.
@@ -2790,8 +2786,11 @@ impl Kernel {
     pub fn tick(&mut self) {
         let now = Instant::now();
         if self.private_forwarding.enabled() {
-            let egress = self.outbound_egress();
-            self.private_forwarding.tick(now, &self.exe, egress);
+            let cached = self.core.as_ref().and(self.direct_egress.as_ref());
+            self.private_forwarding
+                .tick(now, &self.exe, self.tun.has_capture(), || {
+                    self.tun.worker_egress(cached)
+                });
         }
         self.reconcile_pool_device(now);
         if self.protection.reconcile(now) {

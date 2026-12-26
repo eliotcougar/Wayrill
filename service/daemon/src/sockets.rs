@@ -1,7 +1,7 @@
 //! Query actual Windows listener owners. Binding a probe is not a UDP readiness
 //! test: Go's wildcard dual-stack socket may coexist with an IPv4 probe bind.
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashSet},
     mem::size_of,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, UdpSocket},
 };
@@ -362,18 +362,26 @@ pub fn listeners() -> Result<Vec<OwnedEndpoint>> {
     Ok(result)
 }
 
-pub(crate) fn owns_loopback_tcp_listeners(
-    pid: u32,
-    ports: impl IntoIterator<Item = u16>,
-) -> Result<bool> {
-    let mut buffer = Vec::new();
-    let listeners = TCP4.query(&mut buffer)?;
-    Ok(ports.into_iter().all(|port| {
-        let address = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
-        listeners
-            .clone()
-            .any(|row| row.pid == pid && row.endpoint.address == address)
-    }))
+/// One observation of exact 127.0.0.1 listeners. Wildcards and other
+/// loopback addresses do not establish ownership of the requested endpoint.
+pub(crate) struct LoopbackListeners(HashSet<(u32, u16)>);
+
+impl LoopbackListeners {
+    pub fn read() -> Result<Self> {
+        let mut buffer = Vec::new();
+        let owners = TCP4
+            .query(&mut buffer)?
+            .filter_map(|row| {
+                let addr = row.endpoint.address;
+                (addr.ip() == Ipv4Addr::LOCALHOST).then_some((row.pid, addr.port()))
+            })
+            .collect();
+        Ok(Self(owners))
+    }
+
+    pub fn owns(&self, pid: u32, ports: impl IntoIterator<Item = u16>) -> bool {
+        ports.into_iter().all(|port| self.0.contains(&(pid, port)))
+    }
 }
 
 #[cfg(test)]
@@ -442,6 +450,18 @@ mod tests {
         ] {
             let tcp = TcpListener::bind((ip, 0)).unwrap();
             let udp = UdpSocket::bind((ip, 0)).unwrap();
+            if ip.is_ipv4() {
+                let port = tcp.local_addr().unwrap().port();
+                let snapshot = LoopbackListeners::read().unwrap();
+                assert!(snapshot.owns(std::process::id(), [port]));
+                assert!(!snapshot.owns(0, [port]));
+                let later = TcpListener::bind((ip, 0)).unwrap();
+                let ports = [port, later.local_addr().unwrap().port()];
+                assert!(!snapshot.owns(std::process::id(), ports));
+                assert!(LoopbackListeners::read()
+                    .unwrap()
+                    .owns(std::process::id(), ports));
+            }
             let result = listeners().unwrap();
             for (address, network) in [
                 (tcp.local_addr().unwrap(), ListenerNetwork::Tcp),

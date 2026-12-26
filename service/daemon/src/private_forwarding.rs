@@ -1,11 +1,13 @@
 use crate::{
     native::{self, CoreIdentity, CoreProcess},
+    sockets::LoopbackListeners,
     storage,
     tun::OutboundEgress,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
+    cell::LazyCell,
     collections::{HashMap, HashSet},
     net::IpAddr,
     path::{Path, PathBuf},
@@ -348,39 +350,21 @@ impl Runtime {
     fn update(
         self,
         now: Instant,
-        profile: &Profile,
-        exe: &Path,
-        egress: &Result<OutboundEgress>,
+        launch: impl FnOnce() -> Result<CoreProcess>,
+        ready: impl FnOnce(&CoreProcess) -> Result<bool>,
     ) -> Self {
-        let launch = || {
-            let binding = egress.as_ref().map_err(Clone::clone)?;
-            let config = profile.config(Some(binding))?;
-            // The service only accepts typed profiles. The core executes with
-            // LocalService permissions and gets the generated configuration over stdin.
-            native::spawn_core(exe, CoreIdentity::LocalService, &config)
-        };
         let check = |core: &CoreProcess| {
             if let Some(code) = core.exit_code()? {
                 return Err(invalid(&format!("The private forwarding core stopped (exit {code}). Review the relay settings and local ports.")));
             }
             Ok(())
         };
-        let started = |core: &CoreProcess| {
-            check(core)?;
-            if profile.role == Role::Host {
-                return Ok(core.started());
-            }
-            crate::sockets::owns_loopback_tcp_listeners(
-                core.pid,
-                profile.services.iter().map(|s| s.local_port),
-            )
-        };
         match self {
             Self::Waiting { retry_at, .. } if now >= retry_at => match launch() {
                 Ok(core) => Self::Starting(core, now + native::XRAY_CONFIG_LOAD_TIMEOUT),
                 Err(error) => Self::failed(now, error),
             },
-            Self::Starting(core, deadline) => match started(&core) {
+            Self::Starting(core, deadline) => match check(&core).and_then(|()| ready(&core)) {
                 Ok(true) => Self::Running(core),
                 Ok(false) if now < deadline => Self::Starting(core, deadline),
                 Ok(false) => {
@@ -397,12 +381,20 @@ impl Runtime {
     }
 }
 
+// Losing the captured uplink must retire even a previously unbound worker.
+#[derive(PartialEq, Eq)]
+enum Binding {
+    System,
+    AwaitingUplink,
+    Captured(OutboundEgress),
+}
+
 pub struct Manager {
     path: PathBuf,
     saved: Saved,
     error: Option<ApiError>,
     workers: HashMap<String, Runtime>,
-    binding: Option<(String, String)>,
+    binding: Binding,
 }
 
 impl Manager {
@@ -439,7 +431,7 @@ impl Manager {
             saved,
             error,
             workers: HashMap::new(),
-            binding: None,
+            binding: Binding::System,
         }
     }
 
@@ -594,29 +586,56 @@ impl Manager {
         self.saved.entries.iter().any(|entry| entry.enabled)
     }
 
-    pub fn tick(&mut self, now: Instant, exe: &Path, egress: Result<OutboundEgress>) {
-        let binding = egress
-            .as_ref()
-            .ok()
-            .filter(|selection| selection.captured)
-            .map(|selection| (selection.uplink.clone(), selection.loopback.clone()));
+    pub fn tick(
+        &mut self,
+        now: Instant,
+        exe: &Path,
+        captured: bool,
+        resolve: impl FnOnce() -> Result<OutboundEgress>,
+    ) {
+        // Capture changes invalidate existing connections. Without capture,
+        // interface discovery is needed only when actually launching a worker.
+        let egress = LazyCell::new(resolve);
+        let binding = if captured {
+            match &*egress {
+                Ok(selection) => Binding::Captured(selection.clone()),
+                Err(_) => Binding::AwaitingUplink,
+            }
+        } else {
+            Binding::System
+        };
         if self.binding != binding {
             self.workers.clear();
             self.binding = binding;
         }
+        let listeners = LazyCell::new(LoopbackListeners::read);
+        let launcher = native::CoreLauncher::new(exe);
         for entry in self.saved.entries.iter().filter(|entry| entry.enabled) {
             let profile = &entry.profile;
             let worker = self
                 .workers
                 .remove(&profile.id)
-                .unwrap_or(Runtime::Waiting {
+                .unwrap_or_else(|| Runtime::Waiting {
                     error: invalid("Starting private forwarding."),
                     retry_at: now,
                 });
-            self.workers.insert(
-                profile.id.clone(),
-                worker.update(now, profile, exe, &egress),
-            );
+            let launch = || {
+                let config = profile.config(Some(egress.as_ref().map_err(Clone::clone)?))?;
+                launcher.spawn(
+                    CoreIdentity::LocalService,
+                    &config,
+                    native::Role::Standalone,
+                )
+            };
+            let ready = |core: &CoreProcess| match profile.role {
+                Role::Host => Ok(core.started()),
+                Role::Viewer => Ok(listeners
+                    .as_ref()
+                    .map_err(Clone::clone)?
+                    .owns(core.pid, profile.services.iter().map(|s| s.local_port))),
+            };
+            self.workers
+                .insert(profile.id.clone(), worker.update(now, launch, ready));
         }
     }
 
