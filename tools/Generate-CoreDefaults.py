@@ -23,7 +23,7 @@ for name,digest in audit['auditedFiles'].items():
     p=args.source/name
     if not p.is_file() or hashlib.sha256(p.read_bytes().replace(b'\r\n',b'\n')).hexdigest()!=digest:
         raise SystemExit('Source changed; review the defaults audit: '+name)
-schema_bytes=(root/'src/graph/protocolSource.ts').read_bytes().replace(b'\r\n',b'\n')
+schema_bytes=(root/'packages/core/src/protocolSource.ts').read_bytes().replace(b'\r\n',b'\n')
 text=schema_bytes.decode('utf-8')
 schema=json.loads(text[text.index('{'):text.rindex('}')+1])
 fields={}
@@ -50,7 +50,7 @@ for key,binding in audit['globals'].items():
     if binding['field'] not in fields:raise SystemExit('Uncatalogued global default: '+key)
 result={'version':1,'core':{'version':audit['coreVersion'],'sourceCommit':commit,'executableSha256':audit['executableSha256'],'platform':audit['platform']},'auditSha256':hashlib.sha256(audit_bytes.replace(b'\r\n',b'\n')).hexdigest(),'schemaSha256':hashlib.sha256(schema_bytes).hexdigest(),'externalSources':audit.get('externalSources',{}),'fields':fields,'globals':audit['globals']}
 generated=json.dumps(result,indent=2,ensure_ascii=False)+'\n'
-target=root/'src/graph/xrayCoreDefaults.json'
+target=root/'packages/core/src/xrayCoreDefaults.json'
 if args.check:
     if not target.is_file() or target.read_text(encoding='utf-8')!=generated:raise SystemExit('Regenerate the Xray defaults store.')
 else:target.write_text(generated,encoding='utf-8')

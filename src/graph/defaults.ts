@@ -1,3 +1,4 @@
+import { muxFields } from '@wayrill/core/mux';
 import { mapChanged } from '@wayrill/core/collections';
 import { isSettings } from '@wayrill/core/settings';
 import { parseResources, factoryResources, renameResourceReferences } from './resources';
@@ -197,8 +198,7 @@ for (const key of [
   'realityExtra',
 ])
   bind('advanced', key, streamOutputs);
-for (const key of ['muxEnabled', 'muxConcurrency', 'xudpConcurrency', 'xudpProxyUDP443'])
-  bind('mux', key, streamOutputs);
+for (const { key } of muxFields) bind('mux', key, streamOutputs);
 for (const key of [
   'fragmentEnabled',
   'finalFragmentEnabled',

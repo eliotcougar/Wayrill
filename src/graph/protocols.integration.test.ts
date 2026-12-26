@@ -1,7 +1,7 @@
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { expect, it } from 'vitest';
-import { protocolSource } from './protocolSource';
+import { protocolSource } from '@wayrill/core/protocolSource';
 import { sourceDirectory } from '../test/coreIntegration';
 
 it('keeps the source field catalogue in sync with the pinned Go structures', () => {

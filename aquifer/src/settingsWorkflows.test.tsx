@@ -248,6 +248,22 @@ it('keeps least-load tuning errors visible and navigable', async () => {
   expect(control('Allowed failure rate').getAttribute('aria-invalid')).toBe('true');
   expect(host.textContent).toContain('enter a number from 0 to 1');
 });
+it.each([
+  { enabled: true, concurrency: 8 },
+  { enabled: true, concurrency: 128 },
+  { enabled: true },
+])('preserves remote Mux settings %j on a round trip', async (mux) => {
+  const value = {
+    protocol: 'socks',
+    tag: 'upstream',
+    settings: { servers: [{ address: '127.0.0.1', port: 1080 }] },
+    mux,
+  };
+  const { save } = await render(value, 'OutboundDetourConfig');
+  await click('Apply changes');
+  expect(save).toHaveBeenCalledWith(value);
+});
+
 it('renames an outbound without rewriting nested credentials or unknown fields', async () => {
   const value = {
     protocol: 'socks',

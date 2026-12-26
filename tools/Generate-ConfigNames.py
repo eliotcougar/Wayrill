@@ -48,7 +48,7 @@ structures['LogConfig']['fields']['loglevel'] = structures['LogConfig']['fields'
 
 # Accounts use two JSON decoders (protocol.User plus protocol-specific account).
 # Reuse their existing reviewed catalogue, rather than guessing at credential keys.
-protocol_text = (args.root / 'src/graph/protocolSource.ts').read_text(encoding='utf-8')
+protocol_text = (args.root / 'packages/core/src/protocolSource.ts').read_text(encoding='utf-8')
 protocol = json.loads(protocol_text[protocol_text.index('{'):protocol_text.rindex('}') + 1])
 for name, spec in protocol.items():
     if name not in structures:

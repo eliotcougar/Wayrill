@@ -112,7 +112,7 @@ values; see [Xray import/export](xray-import.md).
 Wayrill's core-default information is tied to **Xray 26.11.9** and its pinned
 source. The [shared setting definitions](../../src/graph/defaults.ts) record the
 current app presets and applicable node scopes; the
-[core defaults store](../../src/graph/xrayCoreDefaults.json) records native hints
+[core defaults store](../../packages/core/src/xrayCoreDefaults.json) records native hints
 and their source references. Core upgrades require reviewing that information.
 Contributors can find the audit and generation workflow in
 [Core default maintenance](../development/core-defaults.md).

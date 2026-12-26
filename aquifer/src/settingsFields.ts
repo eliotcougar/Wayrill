@@ -1,3 +1,4 @@
+import { muxLimits, udp443Options } from '@wayrill/core/mux';
 import { jsonArray, jsonRecord, jsonText } from './graph/xrayJson';
 import { fieldKey, type InboundIssue, type ServerField, type ServerObject } from './inboundFields';
 import { get, objectAt } from './nativeProperties';
@@ -390,9 +391,9 @@ export const settingsStructures: Record<string, ServerField[]> = {
   ],
   MuxConfig: [
     flag('enabled', 'Enable multiplexing'),
-    number('concurrency', 'TCP concurrency', '8', -1, 32767),
-    number('xudpConcurrency', 'UDP concurrency', '16', -1, 32767),
-    select('xudpProxyUDP443', 'UDP port 443', ['reject', 'allow', 'skip'], 'reject'),
+    number('concurrency', 'TCP concurrency', 'Server default', muxLimits.min, muxLimits.max),
+    number('xudpConcurrency', 'UDP concurrency', 'Server default', muxLimits.min, muxLimits.max),
+    select('xudpProxyUDP443', 'UDP port 443', udp443Options, 'Server default'),
   ],
   ProxyChain: [
     text('tag', 'Next outbound tag'),

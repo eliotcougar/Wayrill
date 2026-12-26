@@ -1,7 +1,7 @@
 node_modules/
 dist/
-src/graph/protocolSource.ts
-src/graph/xrayCoreDefaults.json
+packages/core/src/protocolSource.ts
+packages/core/src/xrayCoreDefaults.json
 src-tauri/gen/
 src-tauri/target/
 service/target/

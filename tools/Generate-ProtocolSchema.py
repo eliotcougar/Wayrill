@@ -2,7 +2,7 @@ from pathlib import Path
 import re, json, argparse, subprocess
 parser=argparse.ArgumentParser(description='Regenerate the audited Xray protocol field catalogue.')
 parser.add_argument('--source',type=Path,required=True,help='Pinned Xray-core checkout root')
-parser.add_argument('--output',type=Path,default=Path(__file__).resolve().parent.parent/'src/graph/protocolSource.ts')
+parser.add_argument('--output',type=Path,default=Path(__file__).resolve().parent.parent/'packages/core/src/protocolSource.ts')
 args=parser.parse_args()
 commit=subprocess.check_output(['git','-C',str(args.source),'rev-parse','HEAD'],text=True).strip()
 if commit!='676eaf66f8f05d4d558ee7a74b4736623d3feeb9':raise SystemExit('Audit a new core revision before regenerating the field catalogue.')

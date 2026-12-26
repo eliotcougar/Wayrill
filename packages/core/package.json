@@ -4,6 +4,9 @@
   "private": true,
   "type": "module",
   "exports": {
+    "./protocolSource": "./src/protocolSource.ts",
+    "./coreDefaults": "./src/coreDefaults.ts",
+    "./mux": "./src/mux.ts",
     "./collections": "./src/collections.ts",
     "./privateForwarding": "./src/privateForwarding.ts",
     "./resourceSources": "./src/resourceSources.ts",

@@ -12,7 +12,7 @@ import {
   tunAdapterNameProblem,
 } from '@wayrill/core/tun';
 import { omitCoreDefaults } from './coreDefaults';
-import { protocolSource } from './protocolSource';
+import { protocolSource } from '@wayrill/core/protocolSource';
 import {
   recordArray,
   recordOrEmpty,

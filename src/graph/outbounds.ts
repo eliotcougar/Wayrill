@@ -1,3 +1,4 @@
+import { muxConfig, muxFields } from '@wayrill/core/mux';
 import { isExecutableOutboundKind } from '@wayrill/core/profileImport';
 export { isOutboundKind, isExecutableOutboundKind } from '@wayrill/core/profileImport';
 import { requireRecord, parseJsonObject, parseJson } from './xrayJson';
@@ -377,33 +378,7 @@ const vlessFields: SettingDefinition[] = [
     visibleWhen: realityWhen,
   }),
   ...fragmentFields,
-  field('mux', 'muxEnabled', 'Enable multiplexing', 'boolean', false, {
-    visibleWhen: { network: ['raw', 'ws', 'grpc', 'httpupgrade', 'kcp', 'hysteria', 'xdrive'] },
-  }),
-  field('mux', 'muxConcurrency', 'TCP multiplex concurrency', 'number', 128, {
-    min: -1,
-    max: 32767,
-    visibleWhen: {
-      muxEnabled: true,
-      network: ['raw', 'ws', 'grpc', 'httpupgrade', 'kcp', 'hysteria', 'xdrive'],
-    },
-    help: 'Use -1 to disable TCP mux while retaining XUDP. Vision requires TCP mux disabled.',
-  }),
-  field('mux', 'xudpConcurrency', 'XUDP concurrency', 'number', 16, {
-    min: -1,
-    max: 32767,
-    visibleWhen: {
-      muxEnabled: true,
-      network: ['raw', 'ws', 'grpc', 'httpupgrade', 'kcp', 'hysteria', 'xdrive'],
-    },
-  }),
-  field('mux', 'xudpProxyUDP443', 'XUDP handling of UDP 443', 'select', 'reject', {
-    options: ['reject', 'allow', 'skip'],
-    visibleWhen: {
-      muxEnabled: true,
-      network: ['raw', 'ws', 'grpc', 'httpupgrade', 'kcp', 'hysteria', 'xdrive'],
-    },
-  }),
+  ...muxFields,
   ...socketFields,
   field('advanced', 'userLevel', 'User policy level', 'number', 0, { min: 0, max: 4294967295 }),
   text('advanced', 'email', 'User email / statistics label'),
@@ -834,16 +809,7 @@ function configuredOutboundPreview(data: RuleNodeData): Record<string, unknown> 
       ...(s.streamPort ? { port: s.streamPort } : {}),
       ...(Object.keys(finalmask).length ? { finalmask } : {}),
     },
-    ...(s.muxEnabled && s.network !== 'xhttp'
-      ? {
-          mux: {
-            enabled: true,
-            concurrency: s.muxConcurrency,
-            xudpConcurrency: s.xudpConcurrency,
-            xudpProxyUDP443: s.xudpProxyUDP443,
-          },
-        }
-      : {}),
+    ...muxConfig(s),
   };
 }
 
