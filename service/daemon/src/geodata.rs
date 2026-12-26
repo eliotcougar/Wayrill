@@ -9,6 +9,7 @@ use std::{
     fs::{self, File},
     io::Read,
     net::{Ipv4Addr, Ipv6Addr},
+    ops::Range,
     os::windows::fs::MetadataExt,
     path::{Path, PathBuf},
     sync::{
@@ -19,6 +20,9 @@ use std::{
     time::UNIX_EPOCH,
 };
 use wayrill_protocol::{ApiError, Result};
+
+// A query pages one group. The 128 MiB DAT limit bounds the complete file.
+const MAX_GROUP_RECORDS: usize = 4_000_000;
 
 fn invalid(message: &str) -> ApiError {
     ApiError::new("RESOURCE_INVALID", message)
@@ -67,7 +71,7 @@ impl Query {
                     || !self.group.is_empty()
                     || !self.attributes.is_empty()
                     || !self.query.is_empty()))
-            || self.offset > 4_000_000
+            || self.offset > MAX_GROUP_RECORDS
             || !(1..=100).contains(&self.limit)
             || (self.group.is_empty() && !self.attributes.is_empty())
             || (self.kind == "geoip" && !self.attributes.is_empty())
@@ -140,8 +144,20 @@ fn check_stopped(stop: &AtomicBool) -> Result<()> {
     Ok(())
 }
 struct Group {
-    records: Vec<(u32, u32)>,
+    range: Range<usize>,
+    count: usize,
     attributes: BTreeSet<String>,
+}
+impl Group {
+    // Keep only the encoded group span. Large presets repeat millions of
+    // domains across groups, but only the selected group needs to be decoded.
+    fn records<'a>(&self, data: &'a [u8]) -> impl Iterator<Item = Result<&'a [u8]>> {
+        fields(&data[self.range.clone()]).filter_map(|field| match field {
+            Ok((2, 2, record, _)) => Some(Ok(record)),
+            Ok(_) => None,
+            Err(error) => Some(Err(error)),
+        })
+    }
 }
 struct Index {
     data: Vec<u8>,
@@ -218,7 +234,6 @@ impl Index {
         }
         validate_dat_interruptible(&data, &q.kind, || check_stopped(stop))?;
         let mut groups = BTreeMap::new();
-        let mut count = 0usize;
         for field in fields(&data) {
             let (n, w, entry, _) = field?;
             if n != 1 || w != 2 {
@@ -226,28 +241,24 @@ impl Index {
             }
             check_stopped(stop)?;
             let mut code = String::new();
+            let start = entry.as_ptr().addr() - data.as_ptr().addr();
             let mut group = Group {
-                records: Vec::new(),
+                range: start..start + entry.len(),
+                count: 0,
                 attributes: BTreeSet::new(),
             };
-            for f in fields(entry) {
+            for (index, f) in fields(entry).enumerate() {
+                if index.is_multiple_of(1024) {
+                    check_stopped(stop)?;
+                }
                 let (n, w, record, _) = f?;
                 match (n, w) {
                     (1, 2) => code = text(record)?.to_ascii_lowercase(),
                     (2, 2) => {
-                        count += 1;
-                        if count > 4_000_000 {
-                            return Err(invalid("Resource dataset has too many records."));
+                        group.count += 1;
+                        if group.count > MAX_GROUP_RECORDS {
+                            return Err(invalid("Resource group has too many records."));
                         }
-                        if count.is_multiple_of(1024) {
-                            check_stopped(stop)?;
-                        }
-                        group.records.push((
-                            u32::try_from(record.as_ptr() as usize - data.as_ptr() as usize)
-                                .map_err(|_| invalid("Resource record offset is too large."))?,
-                            u32::try_from(record.len())
-                                .map_err(|_| invalid("Resource record is too large."))?,
-                        ));
                         if q.kind == "geosite" {
                             group.attributes.extend(attributes(record)?)
                         }
@@ -273,9 +284,6 @@ impl Index {
             groups,
             stamp: key,
         })
-    }
-    fn record(&self, range: (u32, u32)) -> &[u8] {
-        &self.data[range.0 as usize..range.0 as usize + range.1 as usize]
     }
     fn entry(&self, record: &[u8], kind: &str) -> Result<String> {
         let (value, number) = record_value(record, kind)?;
@@ -315,12 +323,12 @@ impl Index {
         };
         if let Some(g) = group {
             if q.kind == "geoip" {
-                let mut prefixes = Vec::with_capacity(g.records.len());
-                for (i, range) in g.records.iter().enumerate() {
-                    if i % 1024 == 0 && stop.load(Ordering::Relaxed) {
-                        return Err(invalid("Resource browsing stopped."));
+                let mut prefixes = Vec::with_capacity(g.count);
+                for (i, record) in g.records(&self.data).enumerate() {
+                    if i.is_multiple_of(1024) {
+                        check_stopped(stop)?;
                     }
-                    let (bytes, bits) = record_value(self.record(*range), "geoip")?;
+                    let (bytes, bits) = record_value(record?, "geoip")?;
                     prefixes.push(ip::Prefix::from_bytes(bytes, bits)?);
                 }
                 let mut page = ip::page(&prefixes, q, stop)?;
@@ -328,16 +336,19 @@ impl Index {
                     "{}:{}:{}",
                     self.stamp.bytes, self.stamp.modified, self.stamp.generation
                 ));
-                page["group"] =
-                    json!({"count":g.records.len(),"attributes":[],"inverse":q.inverse});
+                page["group"] = json!({"count":g.count,"attributes":[],"inverse":q.inverse});
                 return Ok(page);
             }
             let required: Vec<_> = q.attributes.iter().map(|a| a.to_lowercase()).collect();
-            for (i, range) in g.records.iter().enumerate() {
-                if i % 1024 == 0 && stop.load(Ordering::Relaxed) {
-                    return Err(invalid("Resource browsing stopped."));
+            let unfiltered = required.is_empty() && needle.is_empty();
+            for (i, record) in g.records(&self.data).enumerate() {
+                if i.is_multiple_of(1024) {
+                    check_stopped(stop)?;
                 }
-                let record = self.record(*range);
+                let record = record?;
+                if unfiltered && i < q.offset {
+                    continue;
+                }
                 if !required.is_empty() {
                     let present = attributes(record)?;
                     if !required.iter().all(|a| present.contains(a)) {
@@ -348,10 +359,16 @@ impl Index {
                 if !needle.is_empty() && !value.to_lowercase().contains(&needle) {
                     continue;
                 }
-                if total >= q.offset && rows.len() < q.limit {
+                if (unfiltered || total >= q.offset) && rows.len() < q.limit {
                     rows.push(json!({"value":if value.len()<=4096 {Some(&value)}else{None},"preview":value.chars().take(4096).collect::<String>()}));
+                    if unfiltered && rows.len() == q.limit {
+                        break;
+                    }
                 }
                 total += 1;
+            }
+            if unfiltered {
+                total = g.count;
             }
         } else {
             for (i, (code, g)) in self.groups.iter().enumerate() {
@@ -362,14 +379,14 @@ impl Index {
                     continue;
                 }
                 if total >= q.offset && rows.len() < q.limit {
-                    rows.push(json!({"code":code,"count":g.records.len()}))
+                    rows.push(json!({"code":code,"count":g.count}))
                 }
                 total += 1;
             }
         }
         let key = &self.stamp;
         Ok(
-            json!({"ready":true,"version":format!("{}:{}:{}",key.bytes,key.modified,key.generation),"total":total,"offset":q.offset,"limit":q.limit,"rows":rows,"group":group.map(|g|json!({"count":g.records.len(),"attributes":g.attributes,"inverse":q.inverse}))}),
+            json!({"ready":true,"version":format!("{}:{}:{}",key.bytes,key.modified,key.generation),"total":total,"offset":q.offset,"limit":q.limit,"rows":rows,"group":group.map(|g|json!({"count":g.count,"attributes":g.attributes,"inverse":q.inverse}))}),
         )
     }
 }
@@ -768,6 +785,17 @@ mod tests {
         assert_eq!(page["total"], 4);
         assert_eq!(page["rows"][0]["value"], "regexp:.*\\.test$");
         assert_eq!(page["group"]["attributes"], json!(["CN", "ads", "cn"]));
+        q.offset = 3;
+        let last = i.page(&q, &stop).unwrap();
+        assert_eq!(last["total"], 4);
+        assert_eq!(last["rows"].as_array().unwrap().len(), 1);
+        assert_eq!(last["rows"][0]["value"], "full:host.test");
+        q.query = "test".into();
+        q.offset = 1;
+        let filtered = i.page(&q, &stop).unwrap();
+        assert_eq!(filtered["total"], 3);
+        assert_eq!(filtered["rows"][0]["value"], "domain:example.test");
+        q.query.clear();
         q.offset = 0;
         q.attributes = vec!["CN".into(), "ads".into()];
         let page = i.page(&q, &stop).unwrap();

@@ -2307,7 +2307,7 @@ mod transactional_tests {
             loop {
                 let page = manager
                     .handle("resources.browse", json!({"file":file,"kind":kind}))
-                    .unwrap();
+                    .unwrap_or_else(|err| panic!("Cannot browse {file}: {err:?}"));
                 if page["ready"] == true {
                     assert!(page["total"].as_u64().unwrap() > 0, "{file}");
                     assert!(!page["rows"].as_array().unwrap().is_empty(), "{file}");
