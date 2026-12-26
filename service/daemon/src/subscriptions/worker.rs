@@ -71,17 +71,25 @@ fn engine(
 }
 pub(super) fn accept(
     manager: &Manager,
-    mut library: Library,
+    library: Library,
     value: Value,
     groups: impl IntoIterator<Item = String>,
 ) -> Result<()> {
-    let stash = value["stash"]
-        .as_str()
-        .ok_or_else(|| invalid("Missing prepared library."))?;
+    manager.commit(prepare_library(library, value, groups)?)
+}
+
+fn prepare_library(
+    mut library: Library,
+    mut value: Value,
+    groups: impl IntoIterator<Item = String>,
+) -> Result<Library> {
+    let Some(Value::String(stash)) = value.get_mut("stash").map(Value::take) else {
+        return Err(invalid("Missing prepared library."));
+    };
     if stash.len() > 64 * 1024 * 1024 {
         return Err(invalid("The subscription library exceeds 64 MiB."));
     }
-    library.catalog = serde_json::from_value(value["catalog"].clone())
+    library.catalog = serde_json::from_value(value["catalog"].take())
         .map_err(|_| invalid("Invalid prepared subscription catalogue."))?;
     if library.catalog.len() > 500
         || library
@@ -93,7 +101,7 @@ pub(super) fn accept(
     {
         return Err(invalid("The subscription library exceeds its capacity."));
     }
-    library.stash = Some(stash.into());
+    library.stash = Some(stash);
     library.version = library
         .version
         .checked_add(1)
@@ -121,7 +129,7 @@ pub(super) fn accept(
         .publications
         .retain(|id, _| library.pending.contains(id));
     library.retry_after.retain(|id, _| ids.contains(id));
-    manager.commit(library)
+    Ok(library)
 }
 fn library(manager: &Manager) -> Arc<Library> {
     manager.state.lock().unwrap().library.clone()
@@ -349,11 +357,46 @@ fn next_task(library: &Library, time: u64) -> Option<(Group, &'static str)> {
     None
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Trigger {
+    Manual,
+    Scheduled,
+}
+
+impl Trigger {
+    // Only the last successful checkpoint advances the automatic schedule.
+    fn commit(self, manager: &Manager, group: &Group, mut next: Library) -> Result<()> {
+        if self == Self::Scheduled {
+            next.last_group.clone_from(&group.id);
+            next.retry_after.remove(&group.id);
+        }
+        manager.commit(next)
+    }
+}
+
+fn schedule_retry(manager: &Manager, group: &Group, error: ApiError) {
+    // Start from the last durable checkpoint, never a rejected candidate.
+    let mut next = (*library(manager)).clone();
+    next.last_group.clone_from(&group.id);
+    let (state, delay) = match error.code.as_str() {
+        "CANCELLED" if manager.user_cancelled() => {
+            ("idle", group.maintenance.refresh_minutes.min(30) * 60_000)
+        }
+        "CANCELLED" => ("idle", 15_000),
+        _ => ("error", 60_000),
+    };
+    manager.status(&group.id, state, error.message);
+    next.retry_after.insert(group.id.clone(), now() + delay);
+    if let Err(error) = manager.commit(next) {
+        manager.status(&group.id, "error", error.message);
+    }
+}
+
 fn refresh(
     kernel: &Arc<Mutex<Kernel>>,
     manager: &Manager,
     group: &Group,
-    scan: bool,
+    trigger: Trigger,
     stop: &AtomicBool,
     shutdown: &AtomicBool,
 ) -> Result<()> {
@@ -383,8 +426,11 @@ fn refresh(
         shutdown,
     )?;
     check(stop, shutdown)?;
-    accept(manager, (*current).clone(), value, [group.id.clone()])?;
-    if scan {
+    let next = prepare_library((*current).clone(), value, [group.id.clone()])?;
+    check(stop, shutdown)?;
+    trigger.commit(manager, group, next)?;
+    // A cancelled manual scan must not undo a successful download.
+    if trigger == Trigger::Manual {
         let current = library(manager);
         if let Some(loaded) = current
             .catalog
@@ -392,7 +438,7 @@ fn refresh(
             .find(|g| g.id == group.id)
             .filter(|g| cleanup_pending(g))
         {
-            test(kernel, manager, loaded, None, false, stop, shutdown)?;
+            test(kernel, manager, loaded, None, trigger, stop, shutdown)?;
         }
     }
     manager.status(&group.id, "idle", "Subscription updated.");
@@ -573,10 +619,11 @@ fn test(
     manager: &Manager,
     group: &Group,
     ids: Option<&[String]>,
-    automatic: bool,
+    trigger: Trigger,
     stop: &AtomicBool,
     shutdown: &AtomicBool,
 ) -> Result<()> {
+    let automatic = trigger == Trigger::Scheduled;
     let current = library(manager);
     let cycle = if automatic {
         group.test_cycle_at.unwrap_or_else(now)
@@ -672,7 +719,11 @@ fn test(
             stop,
             shutdown,
         )?;
-        accept(manager, (*current).clone(), value, [])?;
+        let next = prepare_library((*current).clone(), value, [])?;
+        trigger.commit(manager, group, next)?;
+    } else if automatic {
+        // Yield to the next provider between 128-entry scan batches.
+        trigger.commit(manager, group, (*library(manager)).clone())?;
     }
     manager.status(
         &group.id,
@@ -950,14 +1001,14 @@ pub(super) fn run(kernel: Arc<Mutex<Kernel>>, manager: Manager, shutdown: Arc<At
                     match library.catalog.iter().find(|g| g.id == group) {
                         Some(group) => {
                             if operation == "refresh" {
-                                refresh(&kernel, &manager, group, true, &stop, &shutdown)
+                                refresh(&kernel, &manager, group, Trigger::Manual, &stop, &shutdown)
                             } else {
                                 test(
                                     &kernel,
                                     &manager,
                                     group,
                                     entries.as_deref(),
-                                    false,
+                                    Trigger::Manual,
                                     &stop,
                                     &shutdown,
                                 )
@@ -1111,43 +1162,27 @@ pub(super) fn run(kernel: Arc<Mutex<Kernel>>, manager: Manager, shutdown: Arc<At
                 let job = run_id().unwrap_or_default();
                 manager.begin(job, Some(group.id.clone()), true, stop.clone());
                 let result = if operation == "refresh" {
-                    refresh(&kernel, &manager, &group, false, &stop, &shutdown)
+                    refresh(
+                        &kernel,
+                        &manager,
+                        &group,
+                        Trigger::Scheduled,
+                        &stop,
+                        &shutdown,
+                    )
                 } else {
-                    test(&kernel, &manager, &group, None, true, &stop, &shutdown)
+                    test(
+                        &kernel,
+                        &manager,
+                        &group,
+                        None,
+                        Trigger::Scheduled,
+                        &stop,
+                        &shutdown,
+                    )
                 };
-                let mut next = (*library(&manager)).clone();
-                next.last_group = group.id.clone();
-                match result {
-                    Ok(()) => {
-                        next.retry_after.remove(&group.id);
-                    }
-                    Err(error) => {
-                        next.retry_after.insert(
-                            group.id.clone(),
-                            now()
-                                + if error.code == "CANCELLED" {
-                                    if manager.user_cancelled() {
-                                        group.maintenance.refresh_minutes.min(30) * 60000
-                                    } else {
-                                        15000
-                                    }
-                                } else {
-                                    60000
-                                },
-                        );
-                        manager.status(
-                            &group.id,
-                            if error.code == "CANCELLED" {
-                                "idle"
-                            } else {
-                                "error"
-                            },
-                            error.message,
-                        );
-                    }
-                }
-                if let Err(error) = manager.commit(next) {
-                    manager.status(&group.id, "error", error.message);
+                if let Err(error) = result {
+                    schedule_retry(&manager, &group, error);
                 }
                 manager.finish(0, None);
             }
@@ -1206,13 +1241,29 @@ mod tests {
             json!({"stash":json!({"groups":[{"id":"provider","settingsDefaults":{},"entries":[{"port":port}]}]}).to_string(),
             "catalog":[group.clone()],"runtimeGroups":["provider"],"publications":{"provider":json!({"entries":[{"port":port}]}).to_string()}})
         };
-        accept(
-            &manager,
+        let mut initial = (*library(&manager)).clone();
+        initial.retry_after.insert("provider".into(), 1);
+        manager.commit(initial).unwrap();
+        let before = manager.events.sequence();
+        let next = prepare_library(
             (*library(&manager)).clone(),
             prepared(2080),
             ["provider".into()],
         )
         .unwrap();
+        let provider = next.catalog[0].clone();
+        Trigger::Scheduled
+            .commit(&manager, &provider, next)
+            .unwrap();
+        assert_eq!(manager.events.sequence(), before + 1);
+        let saved = vault::read(&path).unwrap().unwrap();
+        assert_eq!(saved.last_group, "provider");
+        assert!(!saved.retry_after.contains_key("provider"));
+        assert!(saved.stash.unwrap().contains("2080"));
+        assert!(saved.pending.contains("provider"));
+        assert!(saved.publications["provider"].contains("2080"));
+
+        // An ordinary Stash edit must not change the pending runtime snapshot.
         accept(&manager, (*library(&manager)).clone(), prepared(3080), []).unwrap();
         let reopened = Manager::open("test", path.clone(), Events::new());
         let current = library(&reopened);
@@ -1231,6 +1282,40 @@ mod tests {
         let snapshot: Value =
             serde_json::from_str(&library(&reopened).publications["provider"]).unwrap();
         assert_eq!(snapshot["entries"][0]["port"], 4080);
+        std::fs::remove_file(path).unwrap();
+    }
+    #[test]
+    fn failed_scheduled_write_retries_from_the_durable_library_and_yields() {
+        let path = std::env::temp_dir().join(format!(
+            "wayrill-refresh-{}.dpapi",
+            crate::tun::random_id().unwrap()
+        ));
+        let manager = Manager::open("test", path.clone(), Events::new());
+        let mut initial = pending_library(&["a", "b"]);
+        initial.stash = Some("previous".into());
+        manager.commit(initial).unwrap();
+        let before = library(&manager);
+        let group = &before.catalog[0];
+        let mut candidate = (*before).clone();
+        candidate.stash = Some("uncommitted".into());
+        let sequence = manager.events.sequence();
+        // Simulate an unavailable staging file without damaging the live vault.
+        let staging = path.with_extension("tmp");
+        std::fs::create_dir(&staging).unwrap();
+        let error = Trigger::Scheduled
+            .commit(&manager, group, candidate)
+            .unwrap_err();
+        std::fs::remove_dir(staging).unwrap();
+        assert_eq!(manager.events.sequence(), sequence);
+        assert!(Arc::ptr_eq(&before, &library(&manager)));
+
+        let start = now();
+        schedule_retry(&manager, group, error);
+        let saved = vault::read(&path).unwrap().unwrap();
+        assert_eq!(saved.stash.as_deref(), Some("previous"));
+        assert_eq!(saved.last_group, "a");
+        assert!(saved.retry_after["a"] > start);
+        assert_eq!(next_task(&saved, start).unwrap().0.id, "b");
         std::fs::remove_file(path).unwrap();
     }
     #[test]
