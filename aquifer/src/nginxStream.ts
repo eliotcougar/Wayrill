@@ -23,6 +23,7 @@ export type StreamRelay = {
   names: string[];
   alpn: string[];
   alpnDispatch: boolean;
+  targets: Address[];
   target: (name: string, alpn: readonly string[]) => Address | undefined;
 };
 
@@ -38,6 +39,15 @@ export function streamRelays(config: NginxDirective[]) {
       const target = handoff ?? setting(server, 'proxy_pass');
       if (!target) continue;
       const map = namedMap(context, target);
+      // Only literal upstreams are supported. Resolve them once, then use
+      // the same set for discovery and SNI/ALPN dispatch.
+      const destinations = new Map<string, Address>();
+      const targets = map ? new Set(map.children?.map(({ args }) => args[0])) : [target];
+      for (const value of targets) {
+        const bind = upstream(context, value);
+        if (bind) destinations.set(value, bind);
+      }
+      if (!destinations.size) continue;
       const by = map?.args[0];
       const preRead = inherited('ssl_preread', server, context)?.[0] === 'on';
       const proxyProtocol = ['on', 'v2'].includes(
@@ -71,22 +81,22 @@ export function streamRelays(config: NginxDirective[]) {
         const resolve = (host: string, offered: readonly string[]) => {
           if (competing && !(entry.tls || preRead)) return;
           if (competing && !names.some((name) => name.toLowerCase() === host.toLowerCase())) return;
-          if (!map) return upstream(context, target);
+          if (!map) return destinations.get(target);
           switch (map.args[0]) {
             case '$ssl_preread_server_name':
               return !entry.tls && preRead
-                ? upstream(context, mapValue(map, host) ?? '')
+                ? destinations.get(mapValue(map, host) ?? '')
                 : undefined;
             case '$ssl_preread_alpn_protocols':
               return !entry.tls && preRead
-                ? upstream(context, mapValue(map, offered.join(',')) ?? '')
+                ? destinations.get(mapValue(map, offered.join(',')) ?? '')
                 : undefined;
             case '$ssl_server_name':
-              return entry.tls ? upstream(context, mapValue(map, host) ?? '') : undefined;
+              return entry.tls ? destinations.get(mapValue(map, host) ?? '') : undefined;
             case '$ssl_alpn_protocol': {
               const negotiated = alpn.find((protocol) => offered.includes(protocol));
               return entry.tls
-                ? upstream(context, mapValue(map, negotiated ?? '') ?? '')
+                ? destinations.get(mapValue(map, negotiated ?? '') ?? '')
                 : undefined;
             }
             default:
@@ -103,6 +113,7 @@ export function streamRelays(config: NginxDirective[]) {
           names: [...new Set([...names, ...mapNames])],
           alpn,
           alpnDispatch: by === '$ssl_preread_alpn_protocols' || by === '$ssl_alpn_protocol',
+          targets: [...destinations.values()],
           target: resolve,
         });
       }

@@ -3,20 +3,12 @@ import {
   formatAddress,
   publicPort,
   sameListener,
-  type Address,
   type Listener,
 } from './nginxConfig';
 import type { StreamRelay } from './nginxStream';
 import { record, scalarText, settingsOf } from './users/model';
-import type { HttpVersion, RelayNetwork, XrayTransport } from './xrayIngress';
-
-export type BoundInbound = {
-  index: number;
-  bind: Address;
-  raw: Record<string, unknown>;
-  incoming: XrayTransport;
-  networks: RelayNetwork[];
-};
+import type { HttpVersion } from './xrayIngress';
+import type { BoundInbound, ListenerIndex } from './xrayListeners';
 
 export type HttpFront = { port: number; tls: boolean; alpn: HttpVersion; via?: string };
 
@@ -70,7 +62,7 @@ function fallback(inbound: BoundInbound, hostname: string, alpn: string, path: s
  * negotiated ALPN are no longer visible to that listener.
  */
 export function fallbackFronts(
-  inbounds: BoundInbound[],
+  inbounds: ListenerIndex,
   relays: StreamRelay[],
   listener: Listener,
   hostname: string,
@@ -80,8 +72,7 @@ export function fallbackFronts(
   if (listener.tls || version === 'h3') return [];
   const fronts: HttpFront[] = [];
   const path = version === 'http/1.1' && requestPath.length < 55 ? requestPath : '';
-  for (const initial of inbounds) {
-    if (initial.incoming.security !== 'tls' || !initial.networks.includes('tcp')) continue;
+  for (const initial of inbounds.gateways) {
     const alpn = record(initial.incoming.stream.tlsSettings).alpn;
     if (Array.isArray(alpn) && alpn.length && !alpn.includes(version)) continue;
     if (typeof alpn === 'string' && alpn && alpn !== version) continue;
@@ -91,13 +82,18 @@ export function fallbackFronts(
           ? relay.target(hostname, [version])
           : undefined;
       return target &&
-        sameListener(initial.bind, target) &&
+        inbounds.unique(target, 'tcp') === initial &&
         relay.proxyProtocol === initial.incoming.proxyProtocol
         ? [relay.port]
         : [];
     });
     const direct = publicPort(initial.bind);
-    if (direct && !initial.incoming.proxyProtocol) ports.push(direct);
+    if (
+      direct &&
+      !initial.incoming.proxyProtocol &&
+      inbounds.unique(initial.bind, 'tcp') === initial
+    )
+      ports.push(direct);
     if (!ports.length) continue;
     let current = initial;
     const visited = new Set<number>();
@@ -120,15 +116,14 @@ export function fallbackFronts(
         for (const port of new Set(ports)) fronts.push({ port, tls: true, alpn: version, via });
         break;
       }
-      const matches = inbounds.filter(
-        ({ bind, incoming, networks }) =>
-          sameListener(bind, next.bind) &&
-          incoming.security === 'none' &&
-          incoming.proxyProtocol === next.proxyProtocol &&
-          networks.includes('tcp'),
-      );
-      if (matches.length !== 1) break;
-      current = matches[0];
+      const hop = inbounds.unique(next.bind, 'tcp');
+      if (
+        !hop ||
+        hop.incoming.security !== 'none' ||
+        hop.incoming.proxyProtocol !== next.proxyProtocol
+      )
+        break;
+      current = hop;
     }
   }
   return fronts;

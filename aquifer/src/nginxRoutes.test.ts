@@ -291,6 +291,20 @@ it('follows Xray TLS and Trojan fallbacks through a PROXY-protocol socket into c
       },
     },
   });
+  const other = { ...listener('other', 443, {}), listen: gateway.listen };
+  for (const entries of [
+    [gateway, other],
+    [other, gateway],
+  ])
+    expect(nginxRoutes(nginx, { inbounds: [...entries, hop, grpc] }, session.host)).toEqual([]);
+
+  const second = { ...hop, streamSettings: {} };
+  for (const hops of [
+    [hop, second],
+    [second, hop],
+  ])
+    expect(nginxRoutes(nginx, { inbounds: [gateway, ...hops, grpc] }, session.host)).toEqual([]);
+
   const broken = { ...hop, settings: { fallbacks: [{ dest: '/run/h2c.sock' }] } };
   expect(nginxRoutes(nginx, { inbounds: [gateway, broken, grpc] }, session.host)).toEqual([]);
 });
@@ -479,4 +493,21 @@ it('keeps local listeners out of Pool when the public location does not match', 
   });
   expect(observation.skipped).toEqual(['web']);
   expect(observation.accounts.map(({ inbound }) => inbound)).toEqual(['public']);
+});
+
+it('requires one unambiguous listener for an HTTP target regardless of input order', () => {
+  const nginx = site(
+    [location('/edge/', directive('proxy_pass', ['https://127.0.0.1:444/inside/']))],
+    ['443', 'ssl', 'http2'],
+  );
+  const wildcard = { ...xhttp, listen: '0.0.0.0' };
+  const v6 = { ...xhttp, listen: '::' };
+  expect(nginxRoutes(nginx, { inbounds: [v6, wildcard] }, session.host)).toMatchObject([
+    { inbound: 1 },
+  ]);
+  for (const inbounds of [
+    [wildcard, xhttp],
+    [xhttp, wildcard],
+  ])
+    expect(nginxRoutes(nginx, { inbounds }, session.host)).toEqual([]);
 });

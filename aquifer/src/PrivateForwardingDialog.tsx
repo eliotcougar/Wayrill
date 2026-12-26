@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { Copy, Plus, Trash2, X } from 'lucide-react';
 import { maxPrivateServices } from '@wayrill/core/privateForwarding';
 import { useInstallerExitBlocker } from '@wayrill/ui/useInstallerExit';
@@ -12,7 +12,7 @@ import {
   type Viewer,
 } from './privateForwarding';
 import { errorMessage, type ConfigSnapshot } from './remoteClient';
-import { localOnlyInbound, nginxCredentialRoute, nginxRoutes } from './nginxRoutes';
+import { localOnlyInbound, nginxCredentialRoutes, nginxRoutes } from './nginxRoutes';
 import { inboundObjects } from './users/model';
 
 export default function PrivateForwardingDialog({
@@ -42,12 +42,11 @@ export default function PrivateForwardingDialog({
   useInstallerExitBlocker(copying || !jsonEqual(draft, baseline));
   const hasProfiles = Boolean(draft.publishers.length || draft.viewers.length);
   const inbound = inbounds.find((item) => item.tag === draft.inboundTag);
-  const route =
-    inbound &&
-    nginxCredentialRoute(
-      nginxRoutes(snapshot.nginx, config, address),
-      inboundObjects(config).indexOf(inbound),
-    );
+  const routes = useMemo(
+    () => nginxCredentialRoutes(nginxRoutes(snapshot.nginx, config, address)),
+    [snapshot.nginx, config, address],
+  );
+  const route = inbound && routes.get(inboundObjects(config).indexOf(inbound));
   const endpoints = inbound && {
     address,
     port: Number(inbound.port),

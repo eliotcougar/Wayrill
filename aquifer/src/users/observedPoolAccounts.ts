@@ -12,7 +12,7 @@ import {
   type UserSet,
 } from './model';
 import { generatePoolConnections } from './poolConnections';
-import { localOnlyInbound, nginxRoutes, nginxCredentialRoute } from '../nginxRoutes';
+import { localOnlyInbound, nginxRoutes, nginxCredentialRoutes } from '../nginxRoutes';
 import { isPrivateForwardingAccount } from '@wayrill/core/privateForwarding';
 
 async function digest(value: unknown) {
@@ -28,7 +28,7 @@ export async function observedPoolAccounts(session: SavedSession, config: Config
   const source = parseXrayJson(fixXrayCapitalization(config.text).text);
   if (!jsonRecord(source)) throw new Error('Expected an Xray configuration object.');
   const inbounds = inboundObjects(source);
-  const routes = nginxRoutes(config.nginx, source, session.host);
+  const routes = nginxCredentialRoutes(nginxRoutes(config.nginx, source, session.host));
   const accounts = [];
   const skipped = [];
   for (const [index, inbound] of inbounds.entries()) {
@@ -54,7 +54,7 @@ export async function observedPoolAccounts(session: SavedSession, config: Config
       });
     }
     if (!users.length) continue;
-    const route = nginxCredentialRoute(routes, index);
+    const route = routes.get(index);
     if (!route && localOnlyInbound(inbound)) {
       if (config.nginx?.state === 'unavailable') {
         throw new Error(

@@ -1,5 +1,5 @@
 import { jsonArray } from './graph/xrayJson';
-import { inboundObjects, record, scalarText } from './users/model';
+import { record, scalarText } from './users/model';
 import {
   children,
   exactName,
@@ -10,22 +10,21 @@ import {
   publicPort,
   sameListener,
   xrayAddress,
-  type Address,
   type Listener,
   type NginxDirective,
   type NginxObservation,
 } from './nginxConfig';
 import { httpPaths, httpProxy, httpVersions } from './nginxHttp';
 import { streamRelays, type StreamRelay } from './nginxStream';
-import { fallbackFronts, type BoundInbound, type HttpFront } from './xrayFallbackRoutes';
+import { indexListeners, type BoundInbound, type ListenerIndex } from './xrayListeners';
+import { fallbackFronts, type HttpFront } from './xrayFallbackRoutes';
 import {
   relaySecurity,
-  xrayRelayNetworks,
   xrayTlsAlpn,
-  xrayTransport,
   type HttpVersion,
   type RelayNetwork,
   type RelaySecurity,
+  type XrayTransport,
 } from './xrayIngress';
 
 export type { NginxDirective, NginxObservation } from './nginxConfig';
@@ -53,13 +52,6 @@ export function localOnlyInbound(inbound: Record<string, unknown>) {
   return !!bind && ('socket' in bind || loopback(bind.host));
 }
 
-function uniqueInbound(inbounds: BoundInbound[], target: Address, network: RelayNetwork) {
-  const matches = inbounds.filter(
-    ({ bind, networks }) => networks.includes(network) && sameListener(bind, target),
-  );
-  return matches.length === 1 ? matches[0] : undefined;
-}
-
 function stringList(value: unknown): string[] {
   return jsonArray(value)
     ? value.filter((item) => typeof item === 'string')
@@ -68,13 +60,55 @@ function stringList(value: unknown): string[] {
       : [];
 }
 
-function streamRoutes(inbounds: BoundInbound[], relays: StreamRelay[], sshHost: string) {
+function streamNames(
+  relay: StreamRelay,
+  incoming: XrayTransport,
+  security: RelaySecurity,
+  sshHost: string,
+) {
+  if (security === 'none') return [''];
+  if (security === 'reality')
+    return stringList(record(incoming.stream.realitySettings).serverNames);
+  if (!relay.tls) {
+    const preferred = scalarText(record(incoming.stream.tlsSettings).serverName);
+    if (preferred) return [preferred];
+  }
+  if (relay.names.length) return relay.names;
+  return !relay.tls || exactName(sshHost) ? [sshHost] : [];
+}
+
+function streamProtocols(
+  relay: StreamRelay,
+  network: string,
+  security: RelaySecurity,
+  allowed: string[],
+) {
+  if (network === 'masque') return [relay.network === 'tcp' ? 'h2' : 'h3'];
+  if (relay.network === 'udp' || security !== 'tls') return [''];
+  let choices: string[];
+  switch (network) {
+    case 'grpc':
+      choices = ['h2'];
+      break;
+    case 'ws':
+    case 'httpupgrade':
+      choices = ['http/1.1'];
+      break;
+    case 'xhttp':
+      choices = ['h2', 'http/1.1'];
+      break;
+    default:
+      return allowed.length ? allowed : relay.alpnDispatch ? ['h2', 'http/1.1'] : [''];
+  }
+  return choices.filter((item) => !allowed.length || allowed.includes(item));
+}
+
+function streamRoutes(inbounds: ListenerIndex, relays: StreamRelay[], sshHost: string) {
   const routes: NginxRoute[] = [];
   const resolve = (relay: StreamRelay, inbound: BoundInbound) => {
     const { incoming } = inbound;
     if (
       !relaySecurity(incoming.security) ||
-      !inbound.networks.includes(relay.network) ||
       relay.proxyProtocol !== incoming.proxyProtocol ||
       relay.localHandoff
     )
@@ -83,47 +117,12 @@ function streamRoutes(inbounds: BoundInbound[], relays: StreamRelay[], sshHost: 
     // cannot be derived for HTTP transports from the public ClientHello alone.
     if (relay.upstreamTls && (incoming.network !== 'raw' || incoming.security !== 'tls')) return;
     if (relay.tls && !relay.upstreamTls && incoming.security !== 'none') return;
-    if (relay.upstreamTls && !relay.tls && incoming.security !== 'tls') return;
     if (relay.alpnDispatch && incoming.security === 'reality') return;
 
     const security = relay.tls ? 'tls' : relay.upstreamTls ? 'none' : incoming.security;
-    const tls = record(incoming.stream.tlsSettings);
-    const preferred = scalarText(tls.serverName);
-    const names =
-      security === 'reality'
-        ? stringList(record(incoming.stream.realitySettings).serverNames)
-        : security === 'none'
-          ? ['']
-          : relay.tls
-            ? relay.names.length
-              ? relay.names
-              : exactName(sshHost)
-                ? [sshHost]
-                : []
-            : preferred
-              ? [preferred]
-              : relay.names.length
-                ? relay.names
-                : [sshHost];
+    const names = streamNames(relay, incoming, security, sshHost);
     const allowed = relay.tls ? relay.alpn : xrayTlsAlpn(incoming);
-    const choices =
-      incoming.network === 'grpc'
-        ? ['h2']
-        : ['ws', 'httpupgrade'].includes(incoming.network)
-          ? ['http/1.1']
-          : incoming.network === 'xhttp' && relay.network === 'tcp'
-            ? ['h2', 'http/1.1']
-            : allowed.length
-              ? allowed
-              : relay.alpnDispatch
-                ? ['h2', 'http/1.1']
-                : [''];
-    const offered =
-      incoming.network === 'masque'
-        ? [relay.network === 'tcp' ? 'h2' : 'h3']
-        : relay.network === 'udp' || security !== 'tls'
-          ? ['']
-          : choices.filter((item) => !allowed.length || allowed.includes(item));
+    const offered = streamProtocols(relay, incoming.network, security, allowed);
     for (const serverName of names) {
       // An IP address is usable as a certificate name, but Go suppresses IP SNI.
       for (const protocol of offered) {
@@ -138,12 +137,7 @@ function streamRoutes(inbounds: BoundInbound[], relays: StreamRelay[], sshHost: 
           exactName(serverName) ? serverName : '',
           protocol ? [protocol] : [],
         );
-        if (
-          !bind ||
-          !sameListener(inbound.bind, bind) ||
-          uniqueInbound(inbounds, bind, relay.network) !== inbound
-        )
-          continue;
+        if (!bind || inbounds.unique(bind, relay.network) !== inbound) continue;
         const alpn = protocol ? [protocol] : security === 'tls' && !relay.tls ? allowed : [];
         routes.push({
           inbound: inbound.index,
@@ -160,7 +154,16 @@ function streamRoutes(inbounds: BoundInbound[], relays: StreamRelay[], sshHost: 
       }
     }
   };
-  for (const relay of relays) for (const inbound of inbounds) resolve(relay, inbound);
+  for (const relay of relays) {
+    const candidates = new Set<BoundInbound>();
+    for (const bind of relay.targets) {
+      const inbound = inbounds.unique(bind, relay.network);
+      if (inbound) candidates.add(inbound);
+    }
+    // Preserve inbound order even when a map lists its targets in another order.
+    for (const inbound of [...candidates].sort((a, b) => a.index - b.index))
+      resolve(relay, inbound);
+  }
   return routes;
 }
 
@@ -201,14 +204,9 @@ function publicHttpFronts(
   return fronts;
 }
 
-function httpRoutes(
-  config: NginxDirective[],
-  inbounds: BoundInbound[],
-  relays: StreamRelay[],
-  sshHost: string,
-) {
-  const routes: NginxRoute[] = [];
-  for (const context of config.filter(({ name }) => name === 'http')) {
+function* httpServers(config: NginxDirective[], sshHost: string) {
+  for (const context of config) {
+    if (context.name !== 'http') continue;
     const servers = children(context, 'server');
     for (const server of servers) {
       if (['on', 'optional'].includes(inherited('ssl_verify_client', server, context)?.[0] ?? ''))
@@ -217,57 +215,73 @@ function httpRoutes(
         .flatMap(({ args }) => args)
         .filter(exactName);
       if (!names.length && servers.length === 1 && exactName(sshHost)) names.push(sshHost);
-      if (!names.length) continue;
-      const entries = listeners(context, server);
-      for (const location of children(server, 'location')) {
-        const proxy = httpProxy(context, location);
-        if (!proxy) continue;
-        const target = uniqueInbound(inbounds, proxy.bind, 'tcp');
-        if (!target) continue;
-        const { incoming, index } = target;
-        for (const host of names)
-          for (const { request, ...path } of httpPaths(
-            incoming,
-            context,
-            server,
-            location,
-            host,
-            proxy,
-          )) {
-            for (const entry of entries)
-              for (const version of httpVersions(incoming.network)) {
-                const fronts = publicHttpFronts(entry, relays, host, version);
-                if (
-                  entry.family === 'tcp' &&
-                  (version !== 'h2' || entry.http2) &&
-                  (version !== 'http/1.1' ||
-                    incoming.network !== 'xhttp' ||
-                    incoming.options.mode === 'stream-one')
-                ) {
-                  fronts.push(...fallbackFronts(inbounds, relays, entry, host, version, request));
-                }
-                for (const front of fronts) {
-                  if (!front.tls && incoming.network === 'xhttp' && version !== 'http/1.1')
-                    continue;
-                  routes.push({
-                    inbound: index,
-                    address: host,
-                    port: front.port,
-                    serverName: host,
-                    backend: formatAddress(proxy.bind),
-                    network: version === 'h3' ? 'udp' : 'tcp',
-                    security: front.tls ? 'tls' : 'none',
-                    ...(front.tls ? { alpn: [front.alpn], terminatesTls: true } : {}),
-                    ...(front.via ? { via: front.via } : {}),
-                    http: path,
-                  });
-                }
-              }
-          }
+      if (names.length) yield { context, server, names, entries: listeners(context, server) };
+    }
+  }
+}
+
+// First bind a location to a compatible Xray request. External listeners and
+// TLS handoffs are resolved separately because several may serve that request.
+function* httpBackends(config: NginxDirective[], inbounds: ListenerIndex, sshHost: string) {
+  for (const { context, server, names, entries } of httpServers(config, sshHost)) {
+    for (const location of children(server, 'location')) {
+      const proxy = httpProxy(context, location);
+      if (!proxy) continue;
+      const target = inbounds.unique(proxy.bind, 'tcp');
+      if (!target) continue;
+      const backend = formatAddress(proxy.bind);
+      for (const host of names) {
+        for (const path of httpPaths(target.incoming, context, server, location, host, proxy))
+          yield { host, entries, backend, target, path };
       }
     }
   }
-  return routes;
+}
+
+function* httpRoutes(
+  config: NginxDirective[],
+  inbounds: ListenerIndex,
+  relays: StreamRelay[],
+  sshHost: string,
+): Generator<NginxRoute> {
+  for (const {
+    host,
+    entries,
+    backend,
+    target,
+    path: { request, ...path },
+  } of httpBackends(config, inbounds, sshHost)) {
+    const { incoming, index } = target;
+    const xhttp = incoming.network === 'xhttp';
+    const versions = httpVersions(incoming.network);
+    for (const entry of entries) {
+      for (const version of versions) {
+        const fronts = publicHttpFronts(entry, relays, host, version);
+        if (
+          entry.family === 'tcp' &&
+          (version !== 'h2' || entry.http2) &&
+          (version !== 'http/1.1' || !xhttp || incoming.options.mode === 'stream-one')
+        ) {
+          fronts.push(...fallbackFronts(inbounds, relays, entry, host, version, request));
+        }
+        for (const front of fronts) {
+          if (!front.tls && xhttp && version !== 'http/1.1') continue;
+          yield {
+            inbound: index,
+            address: host,
+            port: front.port,
+            serverName: host,
+            backend,
+            network: version === 'h3' ? 'udp' : 'tcp',
+            security: front.tls ? 'tls' : 'none',
+            ...(front.tls ? { alpn: [front.alpn], terminatesTls: true } : {}),
+            ...(front.via ? { via: front.via } : {}),
+            http: path,
+          };
+        }
+      }
+    }
+  }
 }
 
 export function nginxRoutes(
@@ -276,12 +290,7 @@ export function nginxRoutes(
   sshHost: string,
 ) {
   if (observation?.state !== 'ready') return [];
-  const inbounds: BoundInbound[] = inboundObjects(config).flatMap((raw, index) => {
-    const bind = xrayAddress(raw);
-    if (!bind) return [];
-    const incoming = xrayTransport(raw);
-    return [{ index, bind, raw, incoming, networks: xrayRelayNetworks(raw, incoming) }];
-  });
+  const inbounds = indexListeners(config);
   const relays = streamRelays(observation.config);
   const routes = [
     ...streamRoutes(inbounds, relays, sshHost),
@@ -301,18 +310,25 @@ export function nginxRoutes(
   return [...unique.values()];
 }
 
-export function nginxCredentialRoute(routes: NginxRoute[], index: number) {
-  return routes
-    .filter((route) => route.inbound === index)
-    .sort(
-      (a, b) =>
-        Number(b.security !== 'none') - Number(a.security !== 'none') ||
-        Number(b.port === 443) - Number(a.port === 443) ||
-        Number(a.http?.grpc?.multiMode === true) - Number(b.http?.grpc?.multiMode === true) ||
-        Number(b.network === 'tcp') - Number(a.network === 'tcp') ||
-        Number(b.alpn?.[0] === 'h2') - Number(a.alpn?.[0] === 'h2'),
-    )
-    .at(0);
+function compareCredentials(a: NginxRoute, b: NginxRoute) {
+  return (
+    Number(b.security !== 'none') - Number(a.security !== 'none') ||
+    Number(b.port === 443) - Number(a.port === 443) ||
+    Number(a.http?.grpc?.multiMode === true) - Number(b.http?.grpc?.multiMode === true) ||
+    Number(b.network === 'tcp') - Number(a.network === 'tcp') ||
+    Number(b.alpn?.[0] === 'h2') - Number(a.alpn?.[0] === 'h2')
+  );
+}
+
+// Graphs show all observed routes. Credentials choose one per inbound, with
+// the first observed route winning ties.
+export function nginxCredentialRoutes(routes: readonly NginxRoute[]) {
+  const chosen = new Map<number, NginxRoute>();
+  for (const route of routes) {
+    const current = chosen.get(route.inbound);
+    if (!current || compareCredentials(route, current) < 0) chosen.set(route.inbound, route);
+  }
+  return chosen;
 }
 
 export function nginxRouteLabel(route: NginxRoute) {
