@@ -551,7 +551,14 @@ impl Runtime {
         settings["gateway"] = json!([format!("{}/32", shared_gateway()?)]);
         settings["autoOutboundsInterface"] = json!(uplink);
         let reused = adapter.prepare_configuration(&settings, false)?;
-        let core = super::launch_adapter(&exe, &adapter, &settings, reused, packets, None, 0)?;
+        let core = super::launch_adapter(
+            &exe,
+            &adapter,
+            &settings,
+            reused,
+            packets,
+            crate::native::AdapterRole::Ics,
+        )?;
         wait_started(&core)?;
         adapter.track_routes(vec![CaptureRoute::sharing()])?;
         CaptureRoute::sharing().restore_missing(&adapter)?;
@@ -702,8 +709,7 @@ impl Runtime {
             &settings,
             true,
             packets,
-            None,
-            0,
+            crate::native::AdapterRole::Ics,
         )?;
         wait_started(&core)?;
         self.core = Some(core);

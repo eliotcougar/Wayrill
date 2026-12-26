@@ -357,7 +357,7 @@ impl Runtime {
             let config = profile.config(Some(binding))?;
             // The service only accepts typed profiles. The core executes with
             // LocalService permissions and gets the generated configuration over stdin.
-            native::spawn_core(exe, CoreIdentity::LocalService, &config, false, None, 0)
+            native::spawn_core(exe, CoreIdentity::LocalService, &config)
         };
         let check = |core: &CoreProcess| {
             if let Some(code) = core.exit_code()? {

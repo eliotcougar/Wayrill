@@ -86,19 +86,11 @@ impl Control {
         prepare: bool,
     ) -> Result<()> {
         let worker = crate::tun::worker_executable(exe.parent().unwrap().parent().unwrap())?;
-        let core = native::spawn_tun_with_token(
+        let core = native::spawn_with_token(
             &worker,
             identity.token()?,
             &json!({"address":self.address,"password":self.password,"routing":routing,"prepare":prepare,"previous":if prepare {Some(&self.config["routing"])} else {None}}),
-            "wayrill-control",
-            None,
-            0,
-            native::TunOptions {
-                packets: None,
-                sharing: None,
-                metadata: None,
-                dns: native::DnsIpc::default(),
-                reuse_settings: false,
+            native::Role::Control {
                 assets: exe.parent().unwrap(),
             },
         )?;

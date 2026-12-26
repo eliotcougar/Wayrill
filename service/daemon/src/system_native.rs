@@ -702,9 +702,7 @@ fn owner_request(
         exe,
         owner,
         &json!({"channel":channel,"operation":operation,"value":value}),
-        "--system-settings-helper",
-        None,
-        0,
+        crate::native::Role::SystemSettings,
     )?;
     process.settings_reply(Duration::from_secs(20), "SETTINGS_ERROR")
 }

@@ -91,9 +91,7 @@ pub(crate) fn prepare(
         &executable,
         identity.token()?,
         &json!({"address":"127.0.0.1:0","secret":secret,"config":specification}),
-        "wayrill-fakedns",
-        None,
-        0,
+        crate::native::Role::FakeDns,
     )?;
     let deadline = Instant::now() + native::XRAY_CONFIG_LOAD_TIMEOUT;
     loop {

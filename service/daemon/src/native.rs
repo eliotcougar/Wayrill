@@ -1,4 +1,6 @@
+mod launch;
 use crate::events::Events;
+pub(crate) use launch::{AdapterRole, Role};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
@@ -574,7 +576,7 @@ pub struct CoreProcess {
     pub pid: u32,
     pub user_sid: String,
     child: Arc<Child>,
-    subscription_worker: bool,
+    report_job: Option<&'static str>,
     pub lines: Arc<Mutex<Vec<String>>>,
     output: Arc<CoreOutput>,
 }
@@ -656,9 +658,9 @@ impl Drop for CoreProcess {
         // Wait for job termination before callers release adapters or other
         // resources the worker can still be configuring, including startup errors.
         let _ = self.stop();
-        if self.subscription_worker {
+        if let Some(label) = self.report_job {
             crate::diagnostics::job(
-                "subscription-worker",
+                label,
                 self.pid,
                 &self.child.job,
                 self.exit_code().ok().flatten().map(|v| v as i32),
@@ -706,19 +708,6 @@ enum OutputMode {
     // One JSON document on stdout, published at EOF. Never mix in stderr.
     Reply(usize),
 }
-impl OutputMode {
-    fn for_process(arguments: &str) -> Self {
-        match arguments {
-            "--proxy-helper" | "--system-settings-helper" => Self::Reply(512 * 1024),
-            "--subscription-worker" | "wayrill-diagnose" | "--resolve-zone" => {
-                Self::Reply(256 * MIB)
-            }
-            "wayrill-fakedns" | "--managed-apply" => Self::Private,
-            _ => Self::Core,
-        }
-    }
-}
-
 fn read_reply(input: impl Read, limit: usize) -> Result<Vec<u8>> {
     let mut bytes = Vec::new();
     input
@@ -893,76 +882,43 @@ pub(crate) fn spawn_desktop(
         exe,
         owner_token_in_session(owner, Some(session))?,
         input,
-        "--managed-apply",
-        None,
-        0,
+        Role::ManagedApply,
     )
 }
-pub fn spawn_owned(
+
+pub(crate) fn spawn_owned(
     exe: &Path,
     owner: &str,
     input: &Value,
-    arguments: &str,
-    events: Option<Arc<Events>>,
-    generation: u64,
+    role: Role<'_>,
 ) -> Result<CoreProcess> {
-    spawn_with_token(
-        exe,
-        owner_token(owner)?,
-        input,
-        arguments,
-        events,
-        generation,
-    )
+    spawn_with_token(exe, owner_token(owner)?, input, role)
 }
-pub(crate) fn spawn_with_token(
-    exe: &Path,
-    token: Handle,
-    input: &Value,
-    arguments: &str,
-    events: Option<Arc<Events>>,
-    generation: u64,
-) -> Result<CoreProcess> {
-    spawn_tun_with_token(
-        exe,
-        token,
-        input,
-        arguments,
-        events,
-        generation,
-        TunOptions {
-            packets: None,
-            sharing: None,
-            metadata: None,
-            dns: DnsIpc::default(),
-            reuse_settings: false,
-            assets: exe.parent().unwrap(),
-        },
-    )
-}
+
 #[derive(Default)]
 pub(crate) struct DnsIpc<'a> {
     pub fakedns: Option<&'a str>,
     pub resolver_auth: Option<&'a str>,
 }
-pub(crate) struct TunOptions<'a> {
-    pub packets: Option<&'a PacketEnds>,
-    pub sharing: Option<&'a (String, PacketEnds)>,
-    pub metadata: Option<&'a str>,
-    pub dns: DnsIpc<'a>,
-    pub reuse_settings: bool,
-    pub assets: &'a Path,
-}
-pub(crate) fn spawn_tun_with_token(
+pub(crate) fn spawn_with_token(
     exe: &Path,
     token: Handle,
     input: &Value,
-    arguments: &str,
-    events: Option<Arc<Events>>,
-    generation: u64,
-    options: TunOptions<'_>,
+    role: Role<'_>,
 ) -> Result<CoreProcess> {
-    let TunOptions {
+    let directory = exe
+        .parent()
+        .ok_or_else(|| ApiError::new("PATH", "Missing executable directory."))?;
+    let launch::Launch {
+        arguments,
+        mode,
+        processes,
+        memory,
+        desktop: interactive,
+        component,
+        report_job,
+        events,
+        assets,
         packets,
         sharing,
         metadata,
@@ -971,39 +927,10 @@ pub(crate) fn spawn_tun_with_token(
             resolver_auth,
         },
         reuse_settings,
-        assets,
-    } = options;
+    } = role.prepare(directory);
+    let (events, generation) =
+        events.map_or((None, 0), |(events, generation)| (Some(events), generation));
     let user_sid = token_sid(token.0)?;
-    let tun = input["inbounds"]
-        .as_array()
-        .is_some_and(|inbounds| inbounds.iter().any(|i| i["protocol"] == "tun"));
-    let component = match arguments {
-        "wayrill-adapter" if events.is_none() => Some("ICS TUN"),
-        "wayrill-adapter" => Some("TUN"),
-        "wayrill-fakedns" => Some("FakeDNS"),
-        "run -format json -config stdin:" => Some("Xray"),
-        _ => None,
-    };
-    let routing =
-        component.is_some() && (events.is_some() || tun) && arguments != "wayrill-adapter";
-    // The system settings worker also needs its bounded netsh child.
-    let processes = if arguments == "--system-settings-helper" {
-        2
-    } else {
-        1
-    };
-    let memory = if arguments == "--subscription-worker" {
-        1536 * MIB
-    } else if routing {
-        crate::diagnostics::core::performance().map_or(DEFAULT_JOB_BYTES, |p| {
-            routing_budget(
-                p.PhysicalTotal * p.PageSize,
-                p.CommitLimit.saturating_sub(p.CommitTotal) * p.PageSize,
-            )
-        })
-    } else {
-        DEFAULT_JOB_BYTES
-    };
     // Reserve space for native allocations and temporary overshoot. Scale
     // with the job so a large live set doesn't force continuous collection.
     let soft_limit = component.map(|_| memory / 4 * 3);
@@ -1081,7 +1008,7 @@ pub(crate) fn spawn_tun_with_token(
     startup.StartupInfo.cb = crate::win_size::of::<STARTUPINFOEXW>();
     startup.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
     let mut desktop = wide("winsta0\\default");
-    if arguments == "--managed-apply" {
+    if interactive {
         startup.StartupInfo.lpDesktop = desktop.as_mut_ptr();
     }
     startup.StartupInfo.hStdInput = stdin_read.0;
@@ -1089,7 +1016,7 @@ pub(crate) fn spawn_tun_with_token(
     startup.StartupInfo.hStdError = stderr_write.0;
     startup.lpAttributeList = attr;
     let app = wide(&exe.to_string_lossy());
-    let dir = wide(&exe.parent().unwrap().to_string_lossy());
+    let dir = wide(&directory.to_string_lossy());
     let mut command = wide(&format!("\"{}\" {arguments}", exe.display()));
     // A minimal service-owned environment avoids inherited Xray asset/config overrides.
     let system_root = std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".into());
@@ -1163,19 +1090,15 @@ pub(crate) fn spawn_tun_with_token(
     drop(stderr_write);
     let output = Arc::new(CoreOutput {
         origin: info.dwProcessId,
-        mode: OutputMode::for_process(arguments),
-        source: if arguments == "wayrill-adapter" {
-            "TUN"
-        } else {
-            "Xray"
-        },
+        mode,
+        source: component.unwrap_or("Xray"),
         ..Default::default()
     });
     let core = CoreProcess {
         pid: info.dwProcessId,
         user_sid,
         child: Arc::new(Child { process, job }),
-        subscription_worker: arguments == "--subscription-worker",
+        report_job,
         lines: output.lines.clone(),
         output: output.clone(),
     };
@@ -1213,28 +1136,10 @@ pub(crate) fn spawn_tun_with_token(
         .map_err(|e| ApiError::io("Start core input writer", e))?;
     Ok(core)
 }
-pub fn spawn_core(
-    exe: &Path,
-    identity: CoreIdentity<'_>,
-    config: &Value,
-    test: bool,
-    events: Option<Arc<Events>>,
-    generation: u64,
-) -> Result<CoreProcess> {
-    spawn_verified_core(
-        exe,
-        identity,
-        config,
-        if test {
-            "run -test -format json -config stdin:"
-        } else {
-            "run -format json -config stdin:"
-        },
-        events,
-        generation,
-        DnsIpc::default(),
-    )
+pub fn spawn_core(exe: &Path, identity: CoreIdentity<'_>, config: &Value) -> Result<CoreProcess> {
+    spawn_verified_core(exe, identity, config, Role::Standalone)
 }
+
 pub(crate) struct PacketRouter {
     pub host: Option<PacketEnds>,
     pub sharing: Option<(String, PacketEnds)>,
@@ -1250,68 +1155,34 @@ pub fn spawn_core_with_dns(
     generation: u64,
     router: Option<PacketRouter>,
 ) -> Result<CoreProcess> {
-    let Some(router) = router else {
-        return spawn_verified_core(
-            exe,
-            identity,
-            config,
-            "run -format json -config stdin:",
-            Some(events),
-            generation,
-            dns,
-        );
-    };
-    crate::sockets::validate_udp_buffers(config)?;
     let assets = exe.parent().unwrap();
-    let binary = crate::tun::worker_executable(assets.parent().unwrap())?;
-    spawn_tun_with_token(
-        &binary,
-        identity.token()?,
-        config,
-        "run -format json -config stdin:",
-        Some(events),
+    let role = Role::Routing {
+        assets,
+        dns,
+        router: router.as_ref(),
+        events,
         generation,
-        TunOptions {
-            packets: router.host.as_ref(),
-            sharing: router.sharing.as_ref(),
-            metadata: router.metadata.as_deref(),
-            dns,
-            reuse_settings: false,
-            assets,
-        },
-    )
+    };
+    if router.is_none() {
+        return spawn_verified_core(exe, identity, config, role);
+    }
+    crate::sockets::validate_udp_buffers(config)?;
+    let binary = crate::tun::worker_executable(assets.parent().unwrap())?;
+    spawn_with_token(&binary, identity.token()?, config, role)
 }
+
 fn spawn_verified_core(
     exe: &Path,
     identity: CoreIdentity<'_>,
     config: &Value,
-    arguments: &str,
-    events: Option<Arc<Events>>,
-    generation: u64,
-    dns: DnsIpc<'_>,
+    role: Role<'_>,
 ) -> Result<CoreProcess> {
     crate::sockets::validate_udp_buffers(config)?;
     verify_hash(exe, XRAY_SHA)?;
-    spawn_tun_with_token(
-        exe,
-        identity.token()?,
-        config,
-        arguments,
-        events,
-        generation,
-        TunOptions {
-            packets: None,
-            sharing: None,
-            metadata: None,
-            dns,
-            reuse_settings: false,
-            assets: exe.parent().unwrap(),
-        },
-    )
+    spawn_with_token(exe, identity.token()?, config, role)
 }
-
 pub fn validate_core(exe: &Path, identity: CoreIdentity<'_>, config: &Value) -> Result<()> {
-    let core = spawn_core(exe, identity, config, true, None, 0)?;
+    let core = spawn_verified_core(exe, identity, config, Role::Validate)?;
     let deadline = Instant::now() + XRAY_CONFIG_LOAD_TIMEOUT;
     loop {
         if let Some(code) = core.exit_code()? {
@@ -1357,13 +1228,19 @@ mod output_tests {
 
     #[test]
     fn helper_replies_stay_private_even_when_the_payload_resembles_core_output() {
-        for arguments in [
-            "--proxy-helper",
-            "--system-settings-helper",
-            "wayrill-fakedns",
+        let dir = Path::new(".");
+        for role in [
+            Role::Proxy,
+            Role::SystemSettings,
+            Role::FakeDns,
+            Role::ManagedApply,
+            Role::Control { assets: dir },
+            Role::Diagnose { assets: dir },
+            Role::ResolveZone,
+            Role::Subscription,
         ] {
             let output = CoreOutput {
-                mode: OutputMode::for_process(arguments),
+                mode: role.prepare(dir).mode,
                 ..Default::default()
             };
             let events = Events::new();
@@ -1380,7 +1257,7 @@ mod output_tests {
     #[test]
     fn private_json_waits_for_stdout_and_ignores_diagnostics() {
         let output = CoreOutput {
-            mode: OutputMode::for_process("--system-settings-helper"),
+            mode: Role::SystemSettings.prepare(Path::new(".")).mode,
             ..Default::default()
         };
         let events = Events::new();

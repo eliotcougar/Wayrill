@@ -256,9 +256,7 @@ impl Reconciler {
                                 &self.root.join("timezone/wayrill-timezone.exe"),
                                 &self.manager.owner,
                                 &json!(name),
-                                "--resolve-zone",
-                                None,
-                                0,
+                                crate::native::Role::ResolveZone,
                             )?;
                             let reply = wait_adapter(
                                 child,

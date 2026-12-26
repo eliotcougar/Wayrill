@@ -1,6 +1,8 @@
 //! Read-only Xray metrics through an authenticated, service-owned loopback SOCKS bridge.
 //! Runtime instrumentation is separate from the saved/exported user configuration.
+mod metrics;
 use crate::{display_names::DisplayNames, storage};
+use metrics::{Counters, Directions};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{cmp::Ordering, sync::Arc};
@@ -54,19 +56,6 @@ fn is_resolver_id(id: &str) -> bool {
         })
 }
 
-fn resolver_counts(value: &Value) -> Option<ResolverCounts> {
-    let servers = value["resolver"].as_object()?;
-    (servers.len() <= 1024).then(|| {
-        servers
-            .iter()
-            .filter_map(|(id, row)| {
-                let count = row["attempts"].as_u64()?;
-                is_resolver_id(id).then(|| (id.clone(), count))
-            })
-            .collect()
-    })
-}
-
 #[derive(Default)]
 struct ResolverActivity {
     previous: Option<ResolverCounts>,
@@ -113,11 +102,12 @@ impl ResolverActivity {
 /// Stamp acquisition before handing counters back to the lifecycle coordinator.
 /// Waiting for its lock is not part of the measured traffic interval.
 pub struct Sample {
-    pub counters: Value,
+    pub counters: Counters,
+    pub observatory: Value,
+    pub fake_dns: Option<crate::fakedns::Usage>,
     pub observed_at: Instant,
     pub timestamp_ms: u64,
 }
-const RESPONSE_LIMIT: usize = wayrill_protocol::MAX_METRICS_RESPONSE;
 const READ_BUDGET: Duration = Duration::from_millis(800);
 
 #[derive(Clone)]
@@ -218,9 +208,9 @@ impl Bridge {
             })
             .map_err(|_| {
                 ApiError::new(
-                "STATISTICS_UNAVAILABLE",
-                "The running core’s traffic counters could not be read. Last totals are retained.",
-            )
+                    "STATISTICS_UNAVAILABLE",
+                    "The running core’s traffic counters could not be read. Last totals are retained.",
+                )
             })
     }
 }
@@ -307,59 +297,14 @@ impl MetricsEndpoint {
         let mut bound = vec![0; count + 2];
         read_exact(&mut stream, deadline, &mut bound)?;
         // HTTP/1.0 avoids chunked responses. No URL, destination or raw body is exposed to clients.
-        write_all(&mut stream,deadline,b"GET /debug/vars HTTP/1.0\r\nHost: wayrill-metrics.internal\r\nConnection: close\r\n\r\n")?;
-        let mut response = Vec::new();
-        let mut buf = [0; 8192];
-        let mut body_start = None;
-        let mut expected_length = None;
-        let mut scanned = 0;
-        let mut frame = JsonFrame::default();
-        loop {
+        write_all(
+            &mut stream, deadline,
+            b"GET /debug/vars HTTP/1.0\r\nHost: wayrill-metrics.internal\r\nConnection: close\r\n\r\n",
+        )?;
+        metrics::read(|buf| {
             budget(&stream, deadline)?;
-            let n = stream.read(&mut buf)?;
-            if n == 0 {
-                break;
-            }
-            if response.len() + n > RESPONSE_LIMIT {
-                return Err(invalid());
-            }
-            response.extend_from_slice(&buf[..n]);
-            // Xray's virtual outbound may keep the SOCKS stream open after HTTP
-            // finishes. A complete authenticated JSON response is sufficient;
-            // waiting for socket EOF would turn a valid sample into a timeout.
-            if body_start.is_none() {
-                if let Some(split) = response.windows(4).position(|w| w == b"\r\n\r\n") {
-                    let start = split + 4;
-                    let header = std::str::from_utf8(&response[..split]).map_err(|_| invalid())?;
-                    for line in header.lines().skip(1) {
-                        let (name, value) = line.split_once(':').ok_or_else(invalid)?;
-                        if name.eq_ignore_ascii_case("content-length") {
-                            let body = value.trim().parse::<usize>().map_err(|_| invalid())?;
-                            expected_length = Some(
-                                start
-                                    .checked_add(body)
-                                    .filter(|n| *n <= RESPONSE_LIMIT)
-                                    .ok_or_else(invalid)?,
-                            );
-                        }
-                    }
-                    body_start = Some(start);
-                    scanned = start;
-                } else if response.len() > 65536 {
-                    return Err(invalid());
-                }
-            }
-            if body_start.is_some() {
-                frame.feed(&response[scanned..]);
-                scanned = response.len();
-                if expected_length.map_or(frame.complete, |size| response.len() >= size) {
-                    // Scan each byte once; parsing incomplete JSON after every
-                    // chunk makes large subscriptions quadratic and times out.
-                    return sample_response(&response);
-                }
-            }
-        }
-        sample_response(&response)
+            stream.read(buf)
+        })
     }
 }
 
@@ -382,156 +327,49 @@ pub(crate) struct MetricsReading {
 impl MetricsRequest {
     pub fn read(self) -> MetricsReading {
         let deadline = Instant::now() + READ_BUDGET;
-        let traffic = self.main.read_until(deadline);
-        let main = traffic
-            .as_ref()
+        let mut traffic = self.main.read_until(deadline);
+        let resolvers = traffic
+            .as_mut()
             .ok()
-            .and_then(|sample| resolver_counts(&sample.counters));
+            .and_then(|sample| sample.counters.resolver.take());
         MetricsReading {
             generation: self.generation,
             revision: self.revision,
             counter_epoch: self.counter_epoch,
             traffic,
             observed_at: Instant::now(),
-            resolvers: main,
+            resolvers,
         }
     }
 }
 
 fn project_outbound_counters(
-    value: &mut Value,
+    counters: &mut Counters,
     sources: &crate::loopback::CounterSources,
 ) -> std::io::Result<()> {
+    // A logical outbound needs every transport counter in a direction.
+    fn sum(total: Option<u64>, next: Option<u64>) -> std::io::Result<Option<u64>> {
+        let Some((a, b)) = total.zip(next) else {
+            return Ok(None);
+        };
+        Ok(Some(
+            a.checked_add(b).ok_or(std::io::ErrorKind::InvalidData)?,
+        ))
+    }
+
     for (tag, inputs) in sources {
-        let mut row = serde_json::Map::new();
-        for direction in ["uplink", "downlink"] {
-            let mut total = 0u64;
-            let mut complete = true;
-            for source in inputs {
-                let counter = &value["outbound"][source][direction];
-                if counter.is_null() {
-                    complete = false;
-                    break;
-                }
-                total = total
-                    .checked_add(counter.as_u64().ok_or(std::io::ErrorKind::InvalidData)?)
-                    .ok_or(std::io::ErrorKind::InvalidData)?;
-            }
-            row.insert(
-                direction.into(),
-                if complete { json!(total) } else { Value::Null },
-            );
+        let mut row = Directions {
+            uplink: Some(0),
+            downlink: Some(0),
+        };
+        for input in inputs {
+            let next = counters.outbound.get(input).copied().unwrap_or_default();
+            row.uplink = sum(row.uplink, next.uplink)?;
+            row.downlink = sum(row.downlink, next.downlink)?;
         }
-        value["outbound"][tag] = Value::Object(row);
+        counters.outbound.insert(tag.clone(), row);
     }
     Ok(())
-}
-#[derive(Default)]
-struct JsonFrame {
-    depth: usize,
-    started: bool,
-    quoted: bool,
-    escaped: bool,
-    complete: bool,
-}
-impl JsonFrame {
-    fn feed(&mut self, bytes: &[u8]) {
-        for &byte in bytes {
-            if self.complete {
-                break;
-            }
-            if !self.started {
-                if byte.is_ascii_whitespace() {
-                    continue;
-                }
-                self.started = true;
-                if byte != b'{' {
-                    self.complete = true;
-                    break;
-                }
-                self.depth = 1;
-            } else if self.quoted {
-                if self.escaped {
-                    self.escaped = false;
-                } else if byte == b'\\' {
-                    self.escaped = true;
-                } else if byte == b'"' {
-                    self.quoted = false;
-                }
-            } else {
-                match byte {
-                    b'"' => self.quoted = true,
-                    b'{' | b'[' => self.depth += 1,
-                    b'}' | b']' => {
-                        self.depth = self.depth.saturating_sub(1);
-                        self.complete = self.depth == 0;
-                    }
-                    _ => {}
-                }
-            }
-        }
-    }
-}
-fn sample_response(bytes: &[u8]) -> std::io::Result<Sample> {
-    let observed_at = Instant::now();
-    let timestamp_ms = timestamp_ms();
-    let counters = parse_http_metrics(bytes).map_err(|_| std::io::ErrorKind::InvalidData)?;
-    Ok(Sample {
-        counters,
-        observed_at,
-        timestamp_ms,
-    })
-}
-
-fn parse_http_metrics(bytes: &[u8]) -> Result<Value> {
-    let split = bytes
-        .windows(4)
-        .position(|w| w == b"\r\n\r\n")
-        .ok_or_else(|| ApiError::new("INVALID_STATISTICS", "Missing metrics header."))?;
-    let header = std::str::from_utf8(&bytes[..split])
-        .map_err(|_| ApiError::new("INVALID_STATISTICS", "Invalid metrics header."))?;
-    let mut status = header.lines().next().unwrap_or("").split_whitespace();
-    if !matches!(status.next(), Some("HTTP/1.0" | "HTTP/1.1")) || status.next() != Some("200") {
-        return Err(ApiError::new(
-            "INVALID_STATISTICS",
-            "Unexpected metrics response.",
-        ));
-    }
-    for line in header.lines().skip(1) {
-        let (key, val) = line
-            .split_once(':')
-            .ok_or_else(|| ApiError::new("INVALID_STATISTICS", "Invalid metrics header."))?;
-        if key.eq_ignore_ascii_case("transfer-encoding")
-            || (key.eq_ignore_ascii_case("content-length")
-                && val.trim().parse::<usize>().ok() != Some(bytes.len() - split - 4))
-        {
-            return Err(ApiError::new(
-                "INVALID_STATISTICS",
-                "Incomplete metrics response.",
-            ));
-        }
-    }
-    let mut value: Value = serde_json::from_slice(&bytes[split + 4..])
-        .map_err(|_| ApiError::new("INVALID_STATISTICS", "Invalid metrics data."))?;
-    // Discard cmdline, memory statistics and user identities before leaving the reader.
-    if !value["stats"]["inbound"].is_object() || !value["stats"]["outbound"].is_object() {
-        return Err(ApiError::new(
-            "INVALID_STATISTICS",
-            "Missing traffic counters.",
-        ));
-    }
-    let mut metrics = serde_json::Map::from_iter([
-        ("inbound".into(), value["stats"]["inbound"].take()),
-        ("outbound".into(), value["stats"]["outbound"].take()),
-        (
-            "observatory".into(),
-            crate::observation::sanitize(&value["observatory"]),
-        ),
-    ]);
-    if value["stats"]["resolver"].is_object() {
-        metrics.insert("resolver".into(), value["stats"]["resolver"].take());
-    }
-    Ok(Value::Object(metrics))
 }
 
 #[derive(Default, Clone, Copy)]
@@ -888,39 +726,12 @@ impl Traffic {
         self.last
             .is_none_or(|last| now.saturating_duration_since(last) >= MIN_RATE_INTERVAL)
     }
-    pub fn record(&mut self, value: &Value, now: Instant, timestamp: u64) -> Result<()> {
+    pub fn record(&mut self, value: &Counters, now: Instant, timestamp: u64) {
         // A final Stop read can overtake an earlier poll waiting for the lock.
         // Never move counter baselines or the history clock backwards.
         if self.last.is_some_and(|last| now <= last) {
-            return Ok(());
+            return;
         }
-        fn count(value: &Value) -> Result<Option<u64>> {
-            if value.is_null() {
-                Ok(None)
-            } else {
-                value.as_u64().map(Some).ok_or_else(|| {
-                    ApiError::new(
-                        "INVALID_STATISTICS",
-                        "Traffic counters must be nonnegative integers.",
-                    )
-                })
-            }
-        }
-        let read = |scope: EndpointScope| {
-            let section = &value[scope.key()];
-            self.counters[scope as usize]
-                .keys()
-                .map(|tag| {
-                    let row = &section[tag];
-                    Ok((count(&row["uplink"])?, count(&row["downlink"])?))
-                })
-                .collect::<Result<Vec<_>>>()
-        };
-        // Validate the whole sample before advancing any endpoint.
-        let readings = [
-            read(EndpointScope::Inbound)?,
-            read(EndpointScope::Outbound)?,
-        ];
         let interval = self
             .last
             .map(|last| now.duration_since(last))
@@ -928,10 +739,15 @@ impl Traffic {
         let seconds = interval.map(|duration| duration.as_secs_f64());
         let mut delta = Counts::default();
         let (mut upload_valid, mut download_valid) = (seconds.is_some(), seconds.is_some());
-        for (scope, readings) in EndpointScope::ALL.into_iter().zip(readings) {
-            for (endpoint, (up, down)) in self.counters[scope as usize].values_mut().zip(readings) {
-                let up = endpoint.upload.observe(up, seconds);
-                let down = endpoint.download.observe(down, seconds);
+        for scope in EndpointScope::ALL {
+            let readings = match scope {
+                EndpointScope::Inbound => &value.inbound,
+                EndpointScope::Outbound => &value.outbound,
+            };
+            for (tag, endpoint) in &mut self.counters[scope as usize] {
+                let row = readings.get(tag).copied().unwrap_or_default();
+                let up = endpoint.upload.observe(row.uplink, seconds);
+                let down = endpoint.download.observe(row.downlink, seconds);
                 if scope == EndpointScope::Inbound {
                     delta = delta.add(Counts { up, down });
                     upload_valid &= endpoint.upload.rate.is_some();
@@ -947,7 +763,7 @@ impl Traffic {
         self.dirty |= delta.up > 0 || delta.down > 0;
         // The first sample after a reset has no chart interval.
         if std::mem::take(&mut self.skip_next_point) {
-            return Ok(());
+            return;
         }
         self.sample_id += 1;
         self.history.push_back(Point {
@@ -970,7 +786,6 @@ impl Traffic {
         if now.saturating_duration_since(self.last_persist) >= Duration::from_secs(30) {
             let _ = self.persist();
         }
-        Ok(())
     }
     pub fn counter_epoch(&self) -> u64 {
         self.counter_epoch
@@ -1160,16 +975,23 @@ mod tests {
                 vec!["local4".into(), "local6".into()],
             ),
         ]);
-        let mut value = json!({"inbound":{"client":{"uplink":100,"downlink":200}},"outbound":{
-            "direct":{"uplink":0,"downlink":0},"proxy":{"uplink":0,"downlink":0},
-            "private-direct":{"uplink":10,"downlink":20},"private-proxy":{"uplink":30,"downlink":40},
-            "local4":{"uplink":50,"downlink":60},"local6":{"uplink":70,"downlink":80}
-        }});
+        let mut value = Counters {
+            inbound: BTreeMap::from([("client".into(), directions(100, 200))]),
+            outbound: BTreeMap::from([
+                ("direct".into(), directions(0, 0)),
+                ("proxy".into(), directions(0, 0)),
+                ("private-direct".into(), directions(10, 20)),
+                ("private-proxy".into(), directions(30, 40)),
+                ("local4".into(), directions(50, 60)),
+                ("local6".into(), directions(70, 80)),
+            ]),
+            ..Counters::default()
+        };
         project_outbound_counters(&mut value, &sources).unwrap();
         let mut t = tracker();
         t.begin(1, 1, &config);
         t.include_outbound("Local loopback");
-        t.record(&value, Instant::now(), 1000).unwrap();
+        t.record(&value, Instant::now(), 1000);
         let snapshot = t.snapshot();
         assert_eq!(snapshot["uploadBytes"], "100");
         assert_eq!(snapshot["downloadBytes"], "200");
@@ -1196,43 +1018,31 @@ mod tests {
                 && row["tag"] != "chain"));
     }
     #[test]
-    fn counter_projection_retains_gaps_and_rejects_malformed_or_overflowing_values() {
+    fn counter_projection_retains_gaps_and_rejects_overflow() {
         let sources = crate::loopback::CounterSources::from([(
             "logical".into(),
             vec!["a".into(), "b".into()],
         )]);
-        let mut value =
-            json!({"outbound":{"a":{"uplink":5,"downlink":7},"b":{"uplink":null,"downlink":3}}});
+        let mut value = Counters::default();
+        value.outbound.insert("a".into(), directions(5, 7));
+        value.outbound.insert(
+            "b".into(),
+            Directions {
+                uplink: None,
+                downlink: Some(3),
+            },
+        );
         project_outbound_counters(&mut value, &sources).unwrap();
-        assert!(value["outbound"]["logical"]["uplink"].is_null());
-        assert_eq!(value["outbound"]["logical"]["downlink"], 10);
-        for bad in [json!(-1), json!("1"), json!(u64::MAX)] {
-            let mut value =
-                json!({"outbound":{"a":{"uplink":5,"downlink":7},"b":{"uplink":bad,"downlink":3}}});
-            assert!(project_outbound_counters(&mut value, &sources).is_err());
-        }
-    }
-    #[test]
-    fn metrics_json_framing_handles_chunked_strings_and_unicode_linearly() {
-        let body=serde_json::to_vec(&json!({"stats":{"inbound":{},"outbound":{"name { } [ ] \" \\ 🤗":{"uplink":123,"downlink":456}}}})).unwrap();
-        for size in 1..18 {
-            let mut frame = JsonFrame::default();
-            for (index, chunk) in body.chunks(size).enumerate() {
-                frame.feed(chunk);
-                assert_eq!(frame.complete, (index + 1) * size >= body.len());
-            }
-        }
+        assert_eq!(value.outbound["logical"].uplink, None);
+        assert_eq!(value.outbound["logical"].downlink, Some(10));
+        value.outbound.get_mut("b").unwrap().uplink = Some(u64::MAX);
+        assert!(project_outbound_counters(&mut value, &sources).is_err());
     }
     #[test]
     fn sorts_all_columns_exactly_with_labels_missing_rates_and_stable_ties() {
         let mut t = tracker();
         t.begin(3, 9, &json!({"inbounds":[{"tag":"a"},{"tag":"m"},{"tag":"z"}],"outbounds":[{"tag":"a"},{"tag":"m"},{"tag":"z"}]}));
-        t.record(
-            &json!({"inbound":{},"outbound":{},"observatory":null}),
-            Instant::now(),
-            100,
-        )
-        .unwrap();
+        t.record(&Counters::default(), Instant::now(), 100);
         for endpoints in &mut t.counters {
             for (tag, up, down, up_rate, down_rate) in [
                 ("a", 9007199254740993, 2, None, 0.0),
@@ -1312,20 +1122,22 @@ mod tests {
             .map(|i| json!({"tag":format!("pool-{i:05}")}))
             .collect();
         t.begin(1, 2, &json!({"inbounds":[],"outbounds":outputs}));
-        let counters: serde_json::Map<String, Value> = (0..count)
+        let outbound = (0..count)
             .map(|i| {
                 (
                     format!("pool-{i:05}"),
-                    json!({"uplink":i,"downlink":count-i}),
+                    directions(i as u64, (count - i) as u64),
                 )
             })
             .collect();
         t.record(
-            &json!({"inbound":{},"outbound":counters}),
+            &Counters {
+                outbound,
+                ..Counters::default()
+            },
             Instant::now(),
             100,
-        )
-        .unwrap();
+        );
         let started = Instant::now();
         for offset in [0, 100, 16300] {
             let input = wayrill_protocol::params(json!({"scope":"outbound","offset":offset,"sortBy":"uploadBytes","direction":"desc"})).unwrap();
@@ -1357,12 +1169,7 @@ mod tests {
     fn hides_sink_protocols_without_hiding_idle_real_outbounds() {
         let mut t = tracker();
         t.begin(1, 2, &json!({"inbounds":[{"tag":"client"}],"outbounds":[{"tag":"renamed block","protocol":"blackhole"},{"tag":"resolver","protocol":"dns"},{"tag":"idle","protocol":"freedom"}]}));
-        t.record(
-            &json!({"inbound":{},"outbound":{},"observatory":null}),
-            Instant::now(),
-            100,
-        )
-        .unwrap();
+        t.record(&Counters::default(), Instant::now(), 100);
         assert_eq!(t.snapshot()["endpointCounts"]["outbound"], 1);
         let page = t
             .endpoints(
@@ -1392,12 +1199,7 @@ mod tests {
             9,
             &json!({"inbounds":[{"tag":"client"}],"outbounds":outputs}),
         );
-        t.record(
-            &json!({"inbound":{},"outbound":{},"observatory":null}),
-            Instant::now(),
-            100,
-        )
-        .unwrap();
+        t.record(&Counters::default(), Instant::now(), 100);
         let snapshot = t.snapshot();
         assert_eq!(
             snapshot["endpoints"].as_array().unwrap().len(),
@@ -1528,10 +1330,9 @@ mod tests {
                 stream.write_all(&body).unwrap();
                 std::thread::sleep(Duration::from_millis(1100));
             });
-            assert_eq!(
-                bridge.read().unwrap().counters,
-                json!({"inbound":{},"outbound":{},"observatory":null})
-            );
+            let sample = bridge.read().unwrap();
+            assert!(sample.counters.inbound.is_empty() && sample.counters.outbound.is_empty());
+            assert!(sample.observatory.is_null());
             server.join().unwrap();
         }
     }
@@ -1541,9 +1342,7 @@ mod tests {
         std::fs::write(&t.path, b"corrupt-existing-totals").unwrap();
         let mut recovered = Traffic::new("test", t.path.clone()).unwrap();
         recovered.begin(1, 1, &config());
-        recovered
-            .record(&counters(10, 20), Instant::now(), 1)
-            .unwrap();
+        recovered.record(&counters(10, 20), Instant::now(), 1);
         recovered.persist().unwrap();
         assert_eq!(recovered.snapshot()["downloadBytes"], "20");
         assert!(recovered.snapshot()["persistenceError"].is_string());
@@ -1559,7 +1358,7 @@ mod tests {
         let mut t = tracker();
         t.accumulated_since_ms = Some(1000);
         let now = Instant::now();
-        t.record(&counters(100, 200), now, 1000).unwrap();
+        t.record(&counters(100, 200), now, 1000);
         t.reset().unwrap();
         let snap = t.snapshot();
         assert_eq!(snap["uploadBytes"], "0");
@@ -1572,11 +1371,9 @@ mod tests {
             .unwrap()
             .iter()
             .all(|v| v["uploadBytes"] == "0"));
-        t.record(&counters(120, 240), now + Duration::from_secs(2), 3000)
-            .unwrap();
+        t.record(&counters(120, 240), now + Duration::from_secs(2), 3000);
         assert_eq!(t.snapshot()["uploadBytes"], "0");
-        t.record(&counters(130, 270), now + Duration::from_secs(4), 5000)
-            .unwrap();
+        t.record(&counters(130, 270), now + Duration::from_secs(4), 5000);
         assert_eq!(t.snapshot()["uploadBytes"], "10");
         assert_eq!(t.snapshot()["downloadBytes"], "30");
         assert_eq!(t.snapshot()["generation"], 1);
@@ -1601,16 +1398,14 @@ mod tests {
         }
         let mut t = tracker();
         let now = Instant::now();
-        t.record(&counters(100, 200), now, 1000).unwrap();
+        t.record(&counters(100, 200), now, 1000);
         t.reset().unwrap();
 
         let mut partial = counters(200, 300);
-        partial["inbound"]["client"]["uplink"] = Value::Null;
-        partial["outbound"]["direct"] = json!({"uplink":200});
-        t.record(&partial, now + Duration::from_secs(2), 3000)
-            .unwrap();
-        t.record(&counters(240, 360), now + Duration::from_secs(4), 5000)
-            .unwrap();
+        partial.inbound.get_mut("client").unwrap().uplink = None;
+        partial.outbound.get_mut("direct").unwrap().downlink = None;
+        t.record(&partial, now + Duration::from_secs(2), 3000);
+        t.record(&counters(240, 360), now + Duration::from_secs(4), 5000);
         let snap = t.snapshot();
         assert_eq!(snap["uploadBytes"], "0");
         assert!(snap["uploadPerSecond"].is_null());
@@ -1622,8 +1417,7 @@ mod tests {
         assert_eq!(outbound["downloadBytes"], "0");
         assert!(outbound["downloadPerSecond"].is_null());
 
-        t.record(&counters(250, 400), now + Duration::from_secs(6), 7000)
-            .unwrap();
+        t.record(&counters(250, 400), now + Duration::from_secs(6), 7000);
         let snap = t.snapshot();
         assert_eq!(snap["uploadPerSecond"], 5.0);
         assert_eq!(direct(&snap)["downloadBytes"], "40");
@@ -1636,7 +1430,7 @@ mod tests {
     #[test]
     fn reset_rejects_foreign_or_corrupt_storage_without_erasing_memory_totals() {
         let mut t = tracker();
-        t.record(&counters(100, 200), Instant::now(), 1000).unwrap();
+        t.record(&counters(100, 200), Instant::now(), 1000);
         t.storage_blocked = true;
         assert!(t.reset().is_err());
         assert_eq!(t.snapshot()["uploadBytes"], "100");
@@ -1658,30 +1452,48 @@ mod tests {
         t.begin(1, 7, &config());
         t
     }
-    fn counters(up: u64, down: u64) -> Value {
-        json!({"inbound":{"client":{"uplink":up,"downlink":down},"wayrill-telemetry-in":{"uplink":90000,"downlink":90000}},"outbound":{"direct":{"uplink":up,"downlink":down},"hop":{"uplink":up,"downlink":down}}})
+    fn directions(up: u64, down: u64) -> Directions {
+        Directions {
+            uplink: Some(up),
+            downlink: Some(down),
+        }
+    }
+
+    fn counters(up: u64, down: u64) -> Counters {
+        let row = directions(up, down);
+        Counters {
+            inbound: BTreeMap::from([
+                ("client".into(), row),
+                ("wayrill-telemetry-in".into(), directions(90000, 90000)),
+            ]),
+            outbound: BTreeMap::from([("direct".into(), row), ("hop".into(), row)]),
+            ..Counters::default()
+        }
     }
 
     #[test]
     fn acquisition_time_survives_delayed_delivery_without_rate_spikes() {
         let mut t = tracker();
         let start = Instant::now();
-        t.record(&counters(100, 200), start, 1000).unwrap();
+        t.record(&counters(100, 200), start, 1000);
         // The coordinator is busy for ten seconds. Both reads still carry their
         // actual acquisition times instead of the near-identical delivery times.
         let first = Sample {
+            observatory: Value::Null,
+            fake_dns: None,
             counters: counters(300, 800),
             observed_at: start + Duration::from_secs(2),
             timestamp_ms: 3000,
         };
         let second = Sample {
+            observatory: Value::Null,
+            fake_dns: None,
             counters: counters(1100, 3200),
             observed_at: start + Duration::from_secs(10),
             timestamp_ms: 11000,
         };
         for sample in [first, second] {
-            t.record(&sample.counters, sample.observed_at, sample.timestamp_ms)
-                .unwrap();
+            t.record(&sample.counters, sample.observed_at, sample.timestamp_ms);
         }
         assert_eq!(t.snapshot()["uploadPerSecond"], 100.0);
         assert_eq!(t.snapshot()["downloadPerSecond"], 300.0);
@@ -1697,13 +1509,11 @@ mod tests {
     fn catch_up_is_not_due_and_short_final_reads_keep_bytes_without_a_rate() {
         let mut t = tracker();
         let now = Instant::now();
-        t.record(&counters(100, 200), now, 1000).unwrap();
-        t.record(&counters(300, 800), now + Duration::from_secs(2), 3000)
-            .unwrap();
+        t.record(&counters(100, 200), now, 1000);
+        t.record(&counters(300, 800), now + Duration::from_secs(2), 3000);
         assert!(!t.due(now + Duration::from_millis(2050)));
         assert!(t.due(now + Duration::from_secs(4)));
-        t.record(&counters(330, 890), now + Duration::from_millis(2050), 3050)
-            .unwrap();
+        t.record(&counters(330, 890), now + Duration::from_millis(2050), 3050);
         assert_eq!(t.snapshot()["uploadBytes"], "330");
         assert_eq!(t.snapshot()["downloadBytes"], "890");
         assert_eq!(t.snapshot()["downloadPerSecond"], Value::Null);
@@ -1717,19 +1527,15 @@ mod tests {
     fn old_or_duplicate_reads_cannot_rewind_baselines_or_double_count_bytes() {
         let mut t = tracker();
         let now = Instant::now();
-        t.record(&counters(100, 200), now, 1000).unwrap();
-        t.record(&counters(300, 800), now + Duration::from_secs(2), 3000)
-            .unwrap();
+        t.record(&counters(100, 200), now, 1000);
+        t.record(&counters(300, 800), now + Duration::from_secs(2), 3000);
         let before = t.snapshot();
         let history = t.history();
-        t.record(&counters(50, 100), now + Duration::from_secs(1), 2000)
-            .unwrap();
-        t.record(&counters(300, 800), now + Duration::from_secs(2), 3000)
-            .unwrap();
+        t.record(&counters(50, 100), now + Duration::from_secs(1), 2000);
+        t.record(&counters(300, 800), now + Duration::from_secs(2), 3000);
         assert_eq!(t.snapshot(), before);
         assert_eq!(t.history(), history);
-        t.record(&counters(500, 1400), now + Duration::from_secs(4), 5000)
-            .unwrap();
+        t.record(&counters(500, 1400), now + Duration::from_secs(4), 5000);
         assert_eq!(t.snapshot()["downloadBytes"], "1400");
         assert_eq!(t.snapshot()["downloadPerSecond"], 300.0);
     }
@@ -1737,36 +1543,28 @@ mod tests {
     fn missing_active_counters_create_a_gap_and_return_without_a_false_burst() {
         let mut t = tracker();
         let now = Instant::now();
-        t.record(&counters(100, 200), now, 1000).unwrap();
-        t.record(&counters(300, 800), now + Duration::from_secs(2), 3000)
-            .unwrap();
+        t.record(&counters(100, 200), now, 1000);
+        t.record(&counters(300, 800), now + Duration::from_secs(2), 3000);
         let mut missing = counters(500, 1400);
-        missing["inbound"]["client"]
-            .as_object_mut()
-            .unwrap()
-            .remove("downlink");
-        t.record(&missing, now + Duration::from_secs(4), 5000)
-            .unwrap();
+        missing.inbound.get_mut("client").unwrap().downlink = None;
+        t.record(&missing, now + Duration::from_secs(4), 5000);
         assert_eq!(t.snapshot()["downloadPerSecond"], Value::Null);
         assert_eq!(t.snapshot()["uploadPerSecond"], 100.0);
-        t.record(&counters(700, 2000), now + Duration::from_secs(6), 7000)
-            .unwrap();
+        t.record(&counters(700, 2000), now + Duration::from_secs(6), 7000);
         assert_eq!(t.snapshot()["downloadBytes"], "2000");
         assert_eq!(t.snapshot()["downloadPerSecond"], Value::Null);
         assert_eq!(t.snapshot()["uploadPerSecond"], 100.0);
-        t.record(&counters(900, 2600), now + Duration::from_secs(8), 9000)
-            .unwrap();
+        t.record(&counters(900, 2600), now + Duration::from_secs(8), 9000);
         assert_eq!(t.snapshot()["downloadPerSecond"], 300.0);
     }
     #[test]
     fn outbound_gaps_and_resets_do_not_interrupt_other_measurements() {
         let mut t = tracker();
         let now = Instant::now();
-        t.record(&counters(100, 200), now, 1000).unwrap();
+        t.record(&counters(100, 200), now, 1000);
         let mut missing = counters(300, 800);
-        missing["outbound"]["hop"] = json!({"downlink":800});
-        t.record(&missing, now + Duration::from_secs(2), 3000)
-            .unwrap();
+        missing.outbound.get_mut("hop").unwrap().uplink = None;
+        t.record(&missing, now + Duration::from_secs(2), 3000);
         let snapshot = t.snapshot();
         let hop = &snapshot["endpoints"][2];
         assert_eq!(hop["tag"], "hop");
@@ -1774,34 +1572,32 @@ mod tests {
         assert_eq!(hop["downloadPerSecond"], 300.0);
         assert_eq!(snapshot["uploadPerSecond"], 100.0);
         let mut returned = counters(500, 1400);
-        returned["outbound"]["hop"]["downlink"] = json!(10);
-        t.record(&returned, now + Duration::from_secs(4), 5000)
-            .unwrap();
+        returned.outbound.get_mut("hop").unwrap().downlink = Some(10);
+        t.record(&returned, now + Duration::from_secs(4), 5000);
         let snapshot = t.snapshot();
         assert_eq!(snapshot["downloadPerSecond"], 300.0);
         assert!(snapshot["endpoints"][2]["uploadPerSecond"].is_null());
         assert!(snapshot["endpoints"][2]["downloadPerSecond"].is_null());
         assert_eq!(snapshot["endpoints"][2]["downloadBytes"], "810");
-        t.record(&counters(700, 2000), now + Duration::from_secs(6), 7000)
-            .unwrap();
+        t.record(&counters(700, 2000), now + Duration::from_secs(6), 7000);
         assert_eq!(t.snapshot()["endpoints"][2]["uploadPerSecond"], 100.0);
     }
     #[test]
     fn never_active_missing_counters_do_not_hide_other_measured_rates() {
         let mut t = tracker();
         let now = Instant::now();
-        t.record(
-            &json!({"inbound":{"client":{"downlink":200}},"outbound":{}}),
-            now,
-            1000,
-        )
-        .unwrap();
-        t.record(
-            &json!({"inbound":{"client":{"downlink":800}},"outbound":{}}),
-            now + Duration::from_secs(2),
-            3000,
-        )
-        .unwrap();
+        let down_only = |down| Counters {
+            inbound: BTreeMap::from([(
+                "client".into(),
+                Directions {
+                    uplink: None,
+                    downlink: Some(down),
+                },
+            )]),
+            ..Counters::default()
+        };
+        t.record(&down_only(200), now, 1000);
+        t.record(&down_only(800), now + Duration::from_secs(2), 3000);
         assert_eq!(t.snapshot()["uploadPerSecond"], 0.0);
         assert_eq!(t.snapshot()["downloadPerSecond"], 300.0);
     }
@@ -1809,10 +1605,9 @@ mod tests {
     fn computes_monotonic_rates_without_double_counting_outbound_hops_or_private_polls() {
         let mut t = tracker();
         let now = Instant::now();
-        t.record(&counters(100, 200), now, 1000).unwrap();
+        t.record(&counters(100, 200), now, 1000);
         assert_eq!(t.snapshot()["uploadPerSecond"], Value::Null);
-        t.record(&counters(300, 800), now + Duration::from_secs(2), 3000)
-            .unwrap();
+        t.record(&counters(300, 800), now + Duration::from_secs(2), 3000);
         let s = t.snapshot();
         assert_eq!(s["uploadBytes"], "300");
         assert_eq!(s["downloadBytes"], "800");
@@ -1823,10 +1618,10 @@ mod tests {
     #[test]
     fn retains_accumulated_totals_and_resets_session_history_for_new_core_generation() {
         let mut t = tracker();
-        t.record(&counters(100, 200), Instant::now(), 1).unwrap();
+        t.record(&counters(100, 200), Instant::now(), 1);
         t.begin(2, 8, &config());
         assert_eq!(t.history()["points"], json!([]));
-        t.record(&counters(10, 20), Instant::now(), 2).unwrap();
+        t.record(&counters(10, 20), Instant::now(), 2);
         assert_eq!(t.snapshot()["uploadBytes"], "10");
         assert_eq!(t.snapshot()["accumulatedUploadBytes"], "110");
     }
@@ -1834,14 +1629,12 @@ mod tests {
     fn handles_counter_resets_and_downtime_without_spikes_or_losing_totals() {
         let mut t = tracker();
         let now = Instant::now();
-        t.record(&counters(100, 200), now, 1).unwrap();
-        t.record(&counters(10, 20), now + Duration::from_secs(2), 3)
-            .unwrap();
+        t.record(&counters(100, 200), now, 1);
+        t.record(&counters(10, 20), now + Duration::from_secs(2), 3);
         assert_eq!(t.snapshot()["uploadBytes"], "110");
         assert_eq!(t.snapshot()["uploadPerSecond"], Value::Null);
         t.unavailable();
-        t.record(&counters(60, 90), now + Duration::from_secs(20), 21)
-            .unwrap();
+        t.record(&counters(60, 90), now + Duration::from_secs(20), 21);
         assert_eq!(t.snapshot()["uploadBytes"], "160");
         assert_eq!(t.snapshot()["uploadPerSecond"], Value::Null);
     }
@@ -1849,36 +1642,16 @@ mod tests {
     fn keeps_exact_large_integer_totals_and_bounds_history() {
         let mut t = tracker();
         let now = Instant::now();
-        t.record(&counters(9007199254740993, 9007199254740994), now, 1)
-            .unwrap();
+        t.record(&counters(9007199254740993, 9007199254740994), now, 1);
         assert_eq!(t.snapshot()["uploadBytes"], "9007199254740993");
         for i in 1..=350 {
             t.record(
                 &counters(9007199254740993, 9007199254740994),
                 now + Duration::from_secs(i),
                 i,
-            )
-            .unwrap();
+            );
         }
         assert_eq!(t.history()["points"].as_array().unwrap().len(), 300);
-    }
-    #[test]
-    fn discards_raw_metrics_and_rejects_errors_and_malformed_counters() {
-        let value=parse_http_metrics(b"HTTP/1.0 200 OK\r\n\r\n{\"stats\":{\"inbound\":{},\"outbound\":{},\"user\":{\"private\":{}}},\"cmdline\":[\"secret\"]}").unwrap();
-        assert_eq!(
-            value,
-            json!({"inbound":{},"outbound":{},"observatory":null})
-        );
-        assert!(parse_http_metrics(b"HTTP/1.0 302 Found\r\n\r\n{}").is_err());
-        let mut t = tracker();
-        assert!(t
-            .record(
-                &json!({"inbound":{"client":{"uplink":-1}}}),
-                Instant::now(),
-                1
-            )
-            .is_err());
-        assert_eq!(t.snapshot()["uploadBytes"], "0");
     }
     #[test]
     fn legacy_totals_keep_their_bytes_without_inventing_a_start_date() {
@@ -1890,7 +1663,7 @@ mod tests {
         .unwrap();
         let mut t = Traffic::new("test", path).unwrap();
         t.begin(1, 7, &config());
-        t.record(&counters(100, 200), Instant::now(), 1000).unwrap();
+        t.record(&counters(100, 200), Instant::now(), 1000);
         t.stopped();
         let restored = Traffic::new("test", t.path.clone()).unwrap();
         assert_eq!(restored.snapshot()["accumulatedDownloadBytes"], "600");
@@ -1901,7 +1674,7 @@ mod tests {
     fn persists_owner_scoped_totals_and_leaves_the_user_configuration_unchanged() {
         let mut t = tracker();
         let since = t.snapshot()["accumulatedSinceMs"].as_u64().unwrap();
-        t.record(&counters(100, 200), Instant::now(), 1).unwrap();
+        t.record(&counters(100, 200), Instant::now(), 1);
         t.persist().unwrap();
         let mut recovered = Traffic::new("test", t.path.clone()).unwrap();
         recovered.begin(2, 8, &config());

@@ -30,9 +30,7 @@ pub(super) fn helper_as(
         &exe,
         identity.token()?,
         input,
-        "--subscription-worker",
-        None,
-        0,
+        crate::native::Role::Subscription,
     )?;
     let deadline = Instant::now() + Duration::from_secs(120);
     loop {

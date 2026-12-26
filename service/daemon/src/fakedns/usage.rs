@@ -51,7 +51,7 @@ impl Usage {
         Some(result)
     }
     pub(crate) fn from_metrics(value: &Value) -> Option<Self> {
-        Self::new(serde_json::from_value(value.clone()).ok()?)
+        Self::new(Vec::deserialize(value).ok()?)
     }
 }
 

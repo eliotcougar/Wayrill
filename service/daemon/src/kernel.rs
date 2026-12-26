@@ -2662,11 +2662,8 @@ impl Kernel {
         self.progress(crate::lifecycle::Stage::SaveCounters);
         if let Some(bridge) = &self.statistics_bridge {
             if let Ok(sample) = bridge.read() {
-                let _ = self.statistics.record(
-                    &sample.counters,
-                    sample.observed_at,
-                    sample.timestamp_ms,
-                );
+                self.statistics
+                    .record(&sample.counters, sample.observed_at, sample.timestamp_ms);
             }
         }
         self.statistics.stopped();
@@ -3113,22 +3110,39 @@ impl Kernel {
             .record_resolvers(reading.revision, reading.resolvers, reading.observed_at);
         match reading.traffic {
             Ok(value) => {
-                self.fake_dns_usage =
-                    crate::fakedns::Usage::from_metrics(&value.counters["fakeDns"])
-                        .map(|usage| (generation, value.observed_at, usage));
+                self.fake_dns_usage = value
+                    .fake_dns
+                    .map(|usage| (generation, value.observed_at, usage));
                 self.observation = self.control.as_ref().map(|control| {
-                    let groups = control.observed_groups(&value.counters["observatory"]);
-                    let truncated = control.config["routing"]["balancers"].as_array().is_some_and(|groups| groups.len() > wayrill_protocol::MAX_SNAPSHOT_ENDPOINTS);
-                    let outbounds = self.profile.as_ref().map(|profile| crate::observation::outbounds(&control.config, &value.counters["observatory"], &profile.display_names)).unwrap_or_else(|| json!([]));
-                    (generation, value.observed_at, json!({"generation":generation,"revision":self.revision(),"sampledAtMs":value.timestamp_ms,"groups":groups,"outbounds":outbounds,"truncated":truncated}))
+                    let groups = control.observed_groups(&value.observatory);
+                    let truncated = control.config["routing"]["balancers"]
+                        .as_array()
+                        .is_some_and(|groups| {
+                            groups.len() > wayrill_protocol::MAX_SNAPSHOT_ENDPOINTS
+                        });
+                    let outbounds = self
+                        .profile
+                        .as_ref()
+                        .map(|profile| {
+                            crate::observation::outbounds(
+                                &control.config,
+                                &value.observatory,
+                                &profile.display_names,
+                            )
+                        })
+                        .unwrap_or_else(|| json!([]));
+                    let snapshot = json!({
+                        "generation": generation,
+                        "revision": self.revision(),
+                        "sampledAtMs": value.timestamp_ms,
+                        "groups": groups,
+                        "outbounds": outbounds,
+                        "truncated": truncated,
+                    });
+                    (generation, value.observed_at, snapshot)
                 });
-                if self
-                    .statistics
-                    .record(&value.counters, value.observed_at, value.timestamp_ms)
-                    .is_err()
-                {
-                    self.statistics.unavailable();
-                }
+                self.statistics
+                    .record(&value.counters, value.observed_at, value.timestamp_ms);
             }
             Err(_) => self.statistics.unavailable(),
         }

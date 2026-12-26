@@ -1158,25 +1158,19 @@ fn launch_adapter(
     settings: &Value,
     reuse_settings: bool,
     packets: native::PacketEnds,
-    events: Option<Arc<Events>>,
-    generation: u64,
+    role: native::AdapterRole,
 ) -> Result<CoreProcess> {
     let assets = exe.parent().unwrap();
     let worker = worker_executable(assets.parent().unwrap())?;
     let mut settings = settings.clone();
     settings["name"] = json!(adapter.name);
-    native::spawn_tun_with_token(
+    native::spawn_with_token(
         &worker,
         scoped_token(&settings)?,
         &json!({"index": adapter.index,"settings":settings}),
-        "wayrill-adapter",
-        events,
-        generation,
-        native::TunOptions {
-            packets: Some(&packets),
-            sharing: None,
-            metadata: None,
-            dns: native::DnsIpc::default(),
+        native::Role::Adapter {
+            adapter: role,
+            packets: &packets,
             reuse_settings,
             assets,
         },
@@ -2054,8 +2048,7 @@ impl Manager {
             &original_settings,
             reused,
             plan.primary.take_packets()?,
-            Some(events),
-            generation,
+            native::AdapterRole::Host { events, generation },
         )?;
         let PendingObserver {
             provider: applications,

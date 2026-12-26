@@ -531,21 +531,11 @@ fn query_core(
         .parent()
         .ok_or_else(|| invalid("Invalid assets path."))?;
     let worker = crate::tun::worker_executable(root)?;
-    let process = native::spawn_tun_with_token(
+    let process = native::spawn_with_token(
         &worker,
         identity.token()?,
         request,
-        "wayrill-diagnose",
-        None,
-        0,
-        native::TunOptions {
-            packets: None,
-            sharing: None,
-            metadata: None,
-            dns: native::DnsIpc::default(),
-            reuse_settings: false,
-            assets,
-        },
+        native::Role::Diagnose { assets },
     )?;
     // Leave time around the diagnostic's own budget to start the process,
     // transfer the request and drain its response.

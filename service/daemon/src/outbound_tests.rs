@@ -984,9 +984,6 @@ fn run(target: &Target, probe: &Probe<'_>, preview: impl Fn(&TestResult)) -> Res
             .as_ref()
             .map(|(_, _, control)| control.config.as_ref())
             .unwrap_or(&config),
-        false,
-        None,
-        0,
     )?;
     // The UDP SOCKS association and policy RPC also start through TCP listeners.
     let ports: Vec<_> = std::iter::once(port)

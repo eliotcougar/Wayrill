@@ -411,7 +411,7 @@ fn run_helper_checked(
     ensure_scope(scope)?;
     let input = json!({"scope":scope,"operation":operation,"settings":settings,"expected_version":expected_version});
     let process = match scope {
-        Scope::User => spawn_owned(exe, owner, &input, "--proxy-helper", None, 0)?,
+        Scope::User => spawn_owned(exe, owner, &input, crate::native::Role::Proxy)?,
         Scope::Machine => {
             // Fixed self-executable/operation, privilege-stripped token, bounded
             // pipes, eight-second deadline and the existing one-process job.
@@ -443,9 +443,7 @@ fn run_helper_checked(
                 exe,
                 restrict_token(token)?,
                 &input,
-                "--proxy-helper",
-                None,
-                0,
+                crate::native::Role::Proxy,
             )?
         }
     };

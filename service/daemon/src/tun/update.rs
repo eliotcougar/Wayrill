@@ -370,8 +370,7 @@ impl Manager {
             &settings,
             true,
             plan.primary.take_packets()?,
-            Some(events),
-            generation,
+            native::AdapterRole::Host { events, generation },
         )?;
         wait_started(&core)?;
         if !routes_ready(
