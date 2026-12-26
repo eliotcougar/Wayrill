@@ -1,6 +1,6 @@
 //! Missing DAT groups are inactive in the runtime, never erased from the profile.
 //! Keep routing slots stable for capture predicates and execution-log metadata.
-use crate::resources::{fields, valid_name, validate_dat, MAX};
+use crate::resources::{dat, valid_name, MAX};
 use serde::Serialize;
 use serde_json::{json, Value};
 use std::{
@@ -308,32 +308,36 @@ impl Projector<'_> {
         File::open(&path)
             .and_then(|f| f.take(MAX as u64 + 1).read_to_end(&mut bytes))
             .map_err(|e| ApiError::io("Read resource groups", e))?;
-        validate_dat(&bytes, kind)?;
+        let mut groups = BTreeSet::new();
+        dat::scan(
+            &bytes,
+            kind,
+            || Ok(()),
+            |item| {
+                let dat::Item::EndGroup { encoded: entry, .. } = item else {
+                    return Ok(());
+                };
+                // Match the pinned core's seek: a group begins with its uppercase
+                // code, encoded with one length byte. Do not invent absent aliases.
+                if entry.first() == Some(&10) && entry.len() > 2 {
+                    let len = entry[1] as usize;
+                    if len < 128 && entry.len() >= 2 + len {
+                        if let Ok(code) = std::str::from_utf8(&entry[2..2 + len]) {
+                            groups.insert(code.to_owned());
+                        }
+                    }
+                }
+                if groups.len() > 65536 {
+                    return Err(invalid("Resource has too many groups."));
+                }
+                Ok(())
+            },
+        )?;
         if stamp(&path, &file, kind, self.generation)? != key {
             return Err(ApiError::new(
                 "RESOURCE_CHANGED",
                 "Resource changed while inspecting its groups. Retry.",
             ));
-        }
-        let mut groups = BTreeSet::new();
-        for item in fields(&bytes) {
-            let (field, wire, entry, _) = item?;
-            if field != 1 || wire != 2 {
-                continue;
-            }
-            // Match the pinned core's seek: a group begins with its uppercase
-            // code, encoded with one length byte. Do not invent absent aliases.
-            if entry.first() == Some(&10) && entry.len() > 2 {
-                let len = entry[1] as usize;
-                if len < 128 && entry.len() >= 2 + len {
-                    if let Ok(code) = std::str::from_utf8(&entry[2..2 + len]) {
-                        groups.insert(code.to_owned());
-                    }
-                }
-            }
-            if groups.len() > 65536 {
-                return Err(invalid("Resource has too many groups."));
-            }
         }
         let missing = !groups.contains(&group);
         // Charge conservatively for owned strings and tree nodes. Large catalogues

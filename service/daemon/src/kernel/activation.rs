@@ -30,7 +30,7 @@ struct PreviousRuntime {
     profile: Option<Profile>,
     was_running: bool,
     wanted_running: bool,
-    sharing_native: Option<bool>,
+    sharing_native: crate::tun::sharing::NativeIntent,
     bootstrap: Option<Value>,
     fake_dns: Option<Arc<crate::fakedns::Pool>>,
 }
@@ -65,7 +65,7 @@ impl<'a> KernelActivation<'a> {
             profile: kernel.profile.clone(),
             was_running: kernel.core.is_some(),
             wanted_running: kernel.recovery.wants_running(),
-            sharing_native: kernel.tun.status()["sharing"]["restoreNativeOnBoot"].as_bool(),
+            sharing_native: kernel.tun.sharing_intent(),
             bootstrap: kernel
                 .profile
                 .as_ref()
@@ -545,7 +545,7 @@ impl crate::activation::Activation for KernelActivation<'_> {
                 .is_some_and(|p| p.tun_sharing.is_some());
         let sharing = if previous_shared {
             SharingExit::Suspend
-        } else if self.previous.sharing_native == Some(false) {
+        } else if self.previous.sharing_native == crate::tun::sharing::NativeIntent::Disabled {
             SharingExit::Disable
         } else {
             SharingExit::Suspend

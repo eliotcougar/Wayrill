@@ -16,6 +16,15 @@ const stringList = (value: SettingValue | undefined) =>
     .split(',')
     .map((item) => item.trim())
     .filter(Boolean);
+
+/** Xray accepts comma-separated SHA-256 pins with optional colon separators.
+ * A nonempty string that supplies no hashes must never disable pinning. */
+export function certificatePins(value: SettingValue | undefined): string | null {
+  if (!String(value ?? '').trim()) return '';
+  const pins = stringList(value).map((pin) => pin.replaceAll(':', ''));
+  return pins.length && pins.every((pin) => /^[a-f0-9]{64}$/i.test(pin)) ? pins.join(',') : null;
+}
+
 function base64Bytes(value: string, url: boolean): number | null {
   if (
     url
@@ -133,11 +142,7 @@ export function basicOutboundProblems(data: OutboundSettings): OutboundProblem[]
     if (s.security === 'tls') {
       if (s.tlsMinVersion && s.tlsMaxVersion && Number(s.tlsMinVersion) > Number(s.tlsMaxVersion))
         add('tlsMaxVersion', 'Maximum TLS version must be at least the minimum.');
-      if (
-        stringList(s.pinnedPeerCertSha256).some(
-          (hash) => !/^[a-fA-F0-9]{64}$/.test(hash.replace(/:/g, '')),
-        )
-      )
+      if (certificatePins(s.pinnedPeerCertSha256) === null)
         add('pinnedPeerCertSha256', 'Each certificate hash must contain 32 bytes of hexadecimal.');
     }
     if (s.network === 'ws' || s.network === 'httpupgrade') {

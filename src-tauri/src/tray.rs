@@ -218,7 +218,8 @@ fn routing(app: &tauri::AppHandle, action: Action) {
             return;
         }
         if matches!(result, Ok(None)) && action == Action::Stop {
-            wayrill_ipc::windows::refresh_environment();
+            // The first broadcast may have preceded completion of the lost request.
+            crate::settings_notifications::send(crate::settings_notifications::REFRESH);
         }
         let refresh_epoch = app
             .state::<Controller>()

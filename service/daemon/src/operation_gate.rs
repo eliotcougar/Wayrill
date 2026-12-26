@@ -2,12 +2,13 @@
 //! serializes routing mutations; this gate drains background work before a
 //! foreground command takes that lock. Reservations live as long as the work,
 //! including an asynchronous outbound-test job, never as long as a UI timer.
+use crate::lifecycle::Operation;
 use std::sync::{
     atomic::{AtomicBool, Ordering},
     Arc, Condvar, Mutex,
 };
 use std::time::Duration;
-use wayrill_protocol::{ApiError, Result};
+use wayrill_protocol::{ApiError, CommandKind, Result};
 
 #[derive(Default)]
 struct State {
@@ -77,47 +78,107 @@ impl Drop for Background {
     }
 }
 
-pub(crate) fn starts_outbound_job(method: &str) -> bool {
-    matches!(
-        method,
-        "outbounds.testStart"
-            | "outbounds.testPlanStart"
-            | "companion.timezoneStart"
-            | "timezone.probeStart"
-    )
+#[derive(Clone, Copy)]
+pub(crate) enum Execution {
+    Inline,
+    Foreground,
+    Routing(Operation),
+    Probe,
+    Diagnostic,
 }
 
-pub(crate) fn requires_foreground(method: &str) -> bool {
-    starts_outbound_job(method)
-        || matches!(
+/// Keep admission, progress and the lifetime of the reservation together.
+/// The original name is still needed by the individual protocol handlers.
+#[derive(Clone, Copy)]
+pub(crate) struct Command<'a> {
+    pub method: &'a str,
+    pub kind: CommandKind,
+    pub execution: Execution,
+}
+
+impl<'a> From<&'a str> for Command<'a> {
+    fn from(method: &'a str) -> Self {
+        use CommandKind::*;
+        let kind = CommandKind::from(method);
+        let execution = match kind {
+            ApplyAndStart | RefreshOutbounds | RebuildRouting => {
+                Execution::Routing(Operation::Apply)
+            }
+            Start => Execution::Routing(Operation::Start),
+            Restart => Execution::Routing(Operation::Restart),
+            Stop | StopForUpgrade => Execution::Routing(Operation::Stop),
+            StartProbe => Execution::Probe,
+            StartDiagnostic => Execution::Diagnostic,
+            Validate | Apply | SetProtection | SetStartup | UpdateResources | ChangeSharing
+            | RepairSharing | SetAdapter | RemoveAdapter => Execution::Foreground,
+            ConfigureResources | SetCaptureScope | ChangeCapture | Other => Execution::Inline,
+        };
+        Self {
             method,
-            "config.validate"
-                | "config.apply"
-                | "config.applyAndStart"
-                | "config.rebuildRouting"
-                | "config.refreshOutbounds"
-                | "core.start"
-                | "core.restart"
-                | "core.stop"
-                | "core.stopForUpgrade"
-                | "appProtection.set"
-                | "startup.set"
-                | "routing.diagnosticStart"
-                | "resources.update"
-                | "resources.ensure"
-                | "resources.uploadCommit"
-                | "tun.sharing.keep"
-                | "tun.sharing.repair"
-                | "tun.sharing.restore"
-                | "tun.adapters.set"
-                | "tun.adapters.remove"
+            kind,
+            execution,
+        }
+    }
+}
+
+impl Command<'_> {
+    pub fn requires_foreground(self) -> bool {
+        !matches!(self.execution, Execution::Inline)
+    }
+
+    pub fn waits_for_recovery(self) -> bool {
+        use CommandKind::*;
+        matches!(
+            self.kind,
+            Apply | ApplyAndStart | RefreshOutbounds | RepairSharing | Start | Restart
         )
+    }
+
+    pub fn blocked_during_upgrade(self) -> bool {
+        use CommandKind::*;
+        self.requires_foreground() && !matches!(self.kind, Stop | StopForUpgrade | RebuildRouting)
+    }
+
+    pub fn requires_idle_resources(self) -> bool {
+        use CommandKind::*;
+        matches!(
+            self.kind,
+            Validate
+                | Apply
+                | ApplyAndStart
+                | RefreshOutbounds
+                | RebuildRouting
+                | Start
+                | Restart
+                | SetStartup
+        )
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::{sync::mpsc, thread};
+
+    #[test]
+    fn upgrade_blocks_probes_and_repairs_but_keeps_recovery_controls_available() {
+        let repair = Command::from("tun.sharing.repair");
+        assert!(repair.waits_for_recovery() && repair.blocked_during_upgrade());
+        for method in [
+            "outbounds.testPlanStart",
+            "timezone.probeStart",
+            "companion.timezoneStart",
+        ] {
+            let probe = Command::from(method);
+            assert!(matches!(probe.execution, Execution::Probe));
+            assert!(probe.blocked_during_upgrade());
+        }
+        for method in ["core.stop", "core.stopForUpgrade", "config.rebuildRouting"] {
+            let control = Command::from(method);
+            assert!(control.requires_foreground());
+            assert!(!control.waits_for_recovery() && !control.blocked_during_upgrade());
+        }
+    }
     #[test]
     fn foreground_drains_background_and_reserves_the_lane_until_completion() {
         let gate = Gate::default();

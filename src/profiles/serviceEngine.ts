@@ -11,8 +11,9 @@ import {
   type PoolApplicationDetection,
 } from '../graph/applications';
 import { graphPoolApplications } from '../graph/poolApplicationGraph';
-import { jsonArray, parseJson, jsonEqual } from '../graph/xrayJson';
+import { parseJson, jsonEqual } from '../graph/xrayJson';
 import { createTestPlan, type TestSelection } from '../outboundTestPlan';
+import { compactTestPlan } from './compactTestPlan';
 import { applySubscriptionHealth } from './subscriptionHealth';
 import { refreshStashComposites } from '../graph/policySources';
 import { policyProfileId } from '../graph/profileIdentity';
@@ -256,10 +257,8 @@ export function subscriptionEngine(request: Request) {
         stash.groups
           .find((g) => g.id === request.groupId)
           ?.entries.filter((entry) => ids.has(entry.id)) ?? [];
-      const prepared = createTestPlan({ graph, stash, entries, mode: request.mode });
       return {
-        plan: prepared.plan,
-        targets: prepared.batch(prepared.plan.targets.map((t) => t.id)),
+        ...createTestPlan({ graph, stash, entries, mode: request.mode }),
         identities: Object.fromEntries(
           entries.filter((e) => e.profile).map((e) => [e.id, policyProfileId(e.profile!)]),
         ),
@@ -271,52 +270,15 @@ export function subscriptionEngine(request: Request) {
         if (!entry) throw new Error('This Stash entry no longer exists.');
         return entry;
       });
-      // A large Stash test can share the same DNS context and dialer outbounds
-      // across thousands of probes. Send each fragment once to the coordinator.
-      const fragments: unknown[] = [];
-      const indices = new Map<string, number>();
-      const shared = new WeakMap<object, number>();
-      const intern = (value: unknown) => {
-        const object = typeof value === 'object' && value !== null ? value : undefined;
-        const previous = object && shared.get(object);
-        if (previous !== undefined) return previous;
-        const key = JSON.stringify(value);
-        const index = indices.get(key) ?? fragments.push(value) - 1;
-        indices.set(key, index);
-        if (object) shared.set(object, index);
-        return index;
-      };
-      const targets = new Map<
-        string,
-        { id: string; outboundTag: string; outbounds: number[]; fields: Record<string, number> }
-      >();
-      const prepared = createTestPlan(
-        {
-          graph,
-          stash,
-          entries,
-          nodeIds: request.nodeIds,
-          mode: request.mode,
-          selection: request.selection,
-        },
-        ({ id, outboundTag, config }) => {
-          const { outbounds, ...fields } = config;
-          if (!jsonArray(outbounds)) throw new Error('Missing test outbounds.');
-          targets.set(id, {
-            id,
-            outboundTag,
-            outbounds: outbounds.map(intern),
-            fields: Object.fromEntries(
-              Object.entries(fields).map(([key, value]) => [key, intern(value)]),
-            ),
-          });
-        },
-      );
-      return {
-        plan: prepared.plan,
-        preparedTargets: prepared.plan.targets.map(({ id }) => targets.get(id)!),
-        fragments,
-      };
+      const { plan, preparedTargets, fragments } = compactTestPlan({
+        graph,
+        stash,
+        entries,
+        nodeIds: request.nodeIds,
+        mode: request.mode,
+        selection: request.selection,
+      });
+      return { plan, preparedTargets, fragments };
     }
     case 'runtime': {
       if (!applied) return {};

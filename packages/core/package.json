@@ -9,6 +9,7 @@
     "./resourceSources": "./src/resourceSources.ts",
     "./outboundValidation": "./src/outboundValidation.ts",
     "./xrayConfigNames": "./src/xrayConfigNames.ts",
+    "./xrayImport": "./src/xrayImport.ts",
     "./omitCoreDefaults": "./src/omitCoreDefaults.ts",
     "./proxyInbound": "./src/proxyInbound.ts",
     "./tun": "./src/tun.ts",

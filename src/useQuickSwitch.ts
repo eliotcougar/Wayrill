@@ -19,6 +19,7 @@ const publish = (view: unknown) => {
 };
 
 export default function useQuickSwitch({
+  standalone,
   graph,
   stash,
   enabled,
@@ -26,6 +27,7 @@ export default function useQuickSwitch({
   onBrowse,
   onError,
 }: {
+  standalone: boolean;
   graph: GraphState;
   stash: Stash;
   enabled: boolean;
@@ -41,7 +43,7 @@ export default function useQuickSwitch({
   const ready = useRef(false);
   const pending = useRef(false);
   useEffect(() => {
-    if (!protectedStorageAvailable()) return;
+    if (!standalone || !protectedStorageAvailable()) return;
     let active = true;
     let remove: (() => void) | undefined;
     const fail = (error: unknown) => {
@@ -58,7 +60,13 @@ export default function useQuickSwitch({
       .listen<Selection>('wayrill-tray-replace', ({ payload }) => {
         const current = latest.current;
         // A native menu can remain open while the workspace or service changes.
-        if (!current.enabled || current.nodeId !== payload.nodeId || pending.current) return;
+        if (
+          !current.enabled ||
+          current.nodeId !== payload.nodeId ||
+          pending.current ||
+          document.querySelector('dialog[open]')
+        )
+          return;
         if (!payload.choice) {
           current.onBrowse(payload.nodeId);
           return;
@@ -87,7 +95,7 @@ export default function useQuickSwitch({
       remove?.();
       void publish({ enabled: false, nodeId: null, entries: [] }).catch(() => {});
     };
-  }, []);
+  }, [standalone]);
   useEffect(() => {
     if (!ready.current) return;
     void publish(JSON.parse(text)).catch((error: unknown) => {

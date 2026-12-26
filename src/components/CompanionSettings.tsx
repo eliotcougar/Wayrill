@@ -10,7 +10,6 @@ import {
   unregisterCompanion,
   type CompanionStatus,
 } from '../companionClient';
-import './CompanionSettings.css';
 
 export default function CompanionSettings({ onClose }: { onClose: () => void }) {
   const desktop = desktopCompanionAvailable();

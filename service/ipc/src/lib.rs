@@ -3,16 +3,12 @@ use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt};
 use wayrill_protocol::{ApiError, Message, Request, Result, API_VERSION, MAX_FRAME};
 
 fn request_timeout(method: &str) -> u64 {
-    match method {
+    use wayrill_protocol::CommandKind::*;
+    match wayrill_protocol::CommandKind::from(method) {
         // Includes adapter readiness, ICS handoff and recovery. Progress renews the wait.
-        "config.applyAndStart"
-        | "config.rebuildRouting"
-        | "tun.sharing.repair"
-        | "config.refreshOutbounds"
-        | "core.start"
-        | "core.restart" => 480,
-        "core.stop" | "core.stopForUpgrade" | "tun.sharing.restore" | "tun.sharing.keep" => 180,
-        "config.validate" | "config.apply" | "startup.set" | "tun.adapters.remove" => 90,
+        ApplyAndStart | RebuildRouting | RepairSharing | RefreshOutbounds | Start | Restart => 480,
+        Stop | StopForUpgrade | ChangeSharing => 180,
+        Validate | Apply | SetStartup | RemoveAdapter => 90,
         _ => 45,
     }
 }
@@ -278,7 +274,7 @@ pub mod windows {
             "Service event stream closed.",
         ))
     }
-    /// Refresh this user's WinINet cache after the service changes settings in session 0.
+    /// Notify this user's applications of an environment change in session 0.
     /// This sends notifications only; registry/system settings remain service-owned.
     pub fn refresh_environment() {
         // SAFETY: WM_SETTINGCHANGE receives a terminated UTF-16 environment name and a writable

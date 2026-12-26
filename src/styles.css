@@ -26,4 +26,8 @@
 @import url('./stash.css');
 @import url('./components/TunAdapterSettings.css');
 @import url('./components/TagReferencePicker.css');
+@import url('./components/CompanionSettings.css');
+@import url('./components/CompanionRuleDialog.css');
+@import url('./components/TimezoneSettings.css');
+@import url('./pool/pool.css');
 @import url('./accessibility.css');

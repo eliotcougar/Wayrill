@@ -29,6 +29,31 @@ function Invoke-MaintainedCoreTests([string]$Source, [string[]]$Files, [hashtabl
     & $taskGo test -mod=readonly @taskPackages -run $taskPattern -count=1
     if($LASTEXITCODE -ne 0){throw 'Maintained Xray regression tests failed.'}
 }
+function Invoke-CorePatches {
+    param(
+        [string]$Source,
+        [System.Collections.IDictionary]$Patches,
+        [switch]$PreserveBytes
+    )
+    # Keep git apply outside the enclosing Wayrill worktree. Otherwise Git can
+    # silently skip every path below .tools/. Pin the Windows checkout mode for
+    # existing patches and apply byte-exact patches without EOL conversion.
+    $previousCeiling = $env:GIT_CEILING_DIRECTORIES
+    $autoCrlf = if ($PreserveBytes) { 'false' } else { 'true' }
+    try {
+        $env:GIT_CEILING_DIRECTORIES = Split-Path $Source -Parent
+        foreach ($patch in $Patches.Keys) {
+            $file = Join-Path $taskProject $patch
+            if ((Get-FileHash -LiteralPath $file).Hash -ne $Patches[$patch]) {
+                throw "Xray patch integrity failure: $patch"
+            }
+            & $taskGit -C $Source -c "core.autocrlf=$autoCrlf" apply --whitespace=error-all $file
+            if ($LASTEXITCODE -ne 0) { throw "Cannot apply Xray patch: $patch" }
+        }
+    } finally {
+        $env:GIT_CEILING_DIRECTORIES = $previousCeiling
+    }
+}
 function Reset-CoreSource([string]$Parent, [string]$Commit) {
     $taskParent=[IO.Path]::GetFullPath($Parent)
     $taskDirectory=[IO.Path]::GetFullPath((Join-Path $taskParent "Xray-core-$Commit"))
@@ -89,20 +114,7 @@ try {
         $taskPin.build.directIPv6RoutePatch=$taskPin.build.directIPv6RoutePatchSha256
         $taskPin.build.routingFallbackPatch=$taskPin.build.routingFallbackPatchSha256
     }
-    # This extracted source is not part of the enclosing Wayrill Git worktree.
-    # Otherwise git apply can silently skip every path when invoked below .tools/.
-    $taskOldGitCeiling=$env:GIT_CEILING_DIRECTORIES
-    try {
-        $env:GIT_CEILING_DIRECTORIES=$taskSourceParent
-        foreach($taskPatch in $taskPatches.Keys) {
-            $taskPatchPath=Join-Path $taskProject $taskPatch
-            if((Get-FileHash -LiteralPath $taskPatchPath).Hash -ne $taskPatches[$taskPatch]){throw "Xray patch integrity failure: $taskPatch"}
-            & $taskGit -C $taskSource apply --whitespace=error-all $taskPatchPath
-            if($LASTEXITCODE -ne 0){throw "Cannot apply Xray patch: $taskPatch"}
-        }
-    } finally {
-        $env:GIT_CEILING_DIRECTORIES=$taskOldGitCeiling
-    }
+    Invoke-CorePatches -Source $taskSource -Patches $taskPatches
     # App-owned executable initialization uses Xray's public listener hook.
     # Copy before both builds; never change the upstream SOCKS package for buffers.
     $taskInitializers=@(Get-ChildItem (Join-Path $taskProject 'service\core-init') -Filter '*.go' -File)
@@ -139,85 +151,22 @@ try {
             Copy-Item -LiteralPath (Join-Path $taskProject $taskPatch) -Destination $MainOutputDirectory -Force
         }
     }
-    $taskSessionFile = Join-Path $taskSource 'common/session/session.go'
-    $taskText = [IO.File]::ReadAllText($taskSessionFile)
-    if ([regex]::Matches($taskText, 'type Inbound struct {').Count -ne 1) { throw 'Pinned TUN session hook has moved.' }
-    [IO.File]::WriteAllText($taskSessionFile,$taskText.Replace('type Inbound struct {', "type Inbound struct {`n`tWayrillApplicationProof string"))
-    $taskHandler=Join-Path $taskSource 'proxy\tun\handler.go'
-    $taskText=[IO.File]::ReadAllText($taskHandler)
-    $taskDevice='tunInterface, err := NewTun(t.config)'
-    if ([regex]::Matches($taskText, [regex]::Escape($taskDevice)).Count -ne 1) { throw 'Pinned TUN device factory has moved.' }
-    $taskText=$taskText.Replace($taskDevice, 'tunInterface, err := wayrillDevice(t.config, t.tag)')
-    $taskController='if t.config.AutoOutboundsInterface != "" {'
-    if ([regex]::Matches($taskText, [regex]::Escape($taskController)).Count -ne 1) { throw 'Pinned TUN dialer registration has moved.' }
-    $taskText=$taskText.Replace($taskController, 'if t.config.AutoOutboundsInterface != "" && wayrillOwnsDialer(t.tag) {')
-    $taskAnchor="`tctx = session.ContextWithInbound(ctx, &inbound)"
-    if([regex]::Matches($taskText,[regex]::Escape($taskAnchor)).Count -ne 1){throw 'Pinned TUN attribution hook has moved.'}
-    $taskHook=@'
-	email, err := wayrillProcessIdentity(ctx, source, destination, &inbound)
-	if err != nil {
-		errors.LogError(ctx, "TUN application attribution rejected connection: ", err)
-		return
-	}
-	inbound.User.Email = email
-
-'@
-    # Literal tabs in the source hook, never shell command interpolation.
-    $taskHook=$taskHook.Replace('\t',"`t")
-    [IO.File]::WriteAllText($taskHandler,$taskText.Replace($taskAnchor,$taskHook+"`n"+$taskAnchor))
-    Get-ChildItem (Join-Path $taskProject 'service\tun-core') -Filter '*.go' | Copy-Item -Destination (Join-Path $taskSource 'proxy\tun') -Force
-    # Native ICMP and fatal read errors belong only to real TUN handlers.
-    $taskStack=Join-Path $taskSource 'proxy\tun\stack.go'
-    $taskStackText=[IO.File]::ReadAllText($taskStack)
-    foreach($taskReplacement in @(
-        @("`tctx context.Context", "`tctx context.Context`n`ticmp *wayrillICMP`n`tonReadFailure func(error)"),
-        @("`treturn s, nil`n}`n`n// Start is called", "`tif owner, ok := handler.(*Handler); ok {`n`t`ts.icmp = newWayrillICMP(ctx, owner)`n`t}`n`treturn s, nil`n}`n`n// Start is called"),
-        @("func (s *stack) Close() error {", "func (s *stack) Close() error {`n`tif s.icmp != nil {`n`t`ts.icmp.close()`n`t}"),
-        @("`tif !closed {`n`t`terrors.LogErrorInner(s.ctx, err, ", "`tif !closed {`n`t`tif s.onReadFailure != nil {`n`t`t`ts.onReadFailure(err)`n`t`t`treturn`n`t`t}`n`t`terrors.LogErrorInner(s.ctx, err, "),
-        @("`t// what was put together may be of two packets", "`tif s.icmp != nil && s.wayrillEcho(b, p) {`n`t`treturn`n`t}`n`t// what was put together may be of two packets")
-    )) {
-        if([regex]::Matches($taskStackText,[regex]::Escape($taskReplacement[0])).Count -ne 1){throw 'Pinned lightweight TUN stack hook has moved.'}
-        $taskStackText=$taskStackText.Replace($taskReplacement[0],$taskReplacement[1])
-    }
-    [IO.File]::WriteAllText($taskStack,$taskStackText)
-    # Retain all native tables and resolver settings. Packet-stack gateways and
-    # process-local DNS exclusions/controllers still initialize on every worker.
-    $taskWindowsTun=Join-Path $taskSource 'proxy\tun\tun_windows.go'
-    $taskWindowsText=[IO.File]::ReadAllText($taskWindowsTun)
-    foreach($taskReplacement in @(
-        # The service publishes its journaled capture routes after the adapter
-        # and any ICS handoff are ready. Keep the real prefixes for WFP and DNS.
-        @('type WindowsTun struct {', "type WindowsTun struct {`n`tserviceRoutes bool"),
-        @("if family == windows.AF_INET && route4 || family == windows.AF_INET6 && route6 {`n`t`t`terr = t.luid.SetRoutesForFamily", "if !t.serviceRoutes && (family == windows.AF_INET && route4 || family == windows.AF_INET6 && route6) {`n`t`t`terr = t.luid.SetRoutesForFamily"),
-        @('_, _ = windows.WaitForSingleObject(t.readWait, windows.INFINITE)', "if _, err := windows.WaitForSingleObject(t.readWait, windows.INFINITE); err != nil {`n`t`t`treturn nil, err`n`t`t}"),
-        @("if len(dns) > 0 {`n`t`tskipped, err := tunOnlyDNS", "if len(dns) > 0 && updater != nil {`n`t`tskipped, err := tunOnlyDNS"),
-        @("retryTimes++`n`tfor _, family := range []winipcfg.AddressFamily{windows.AF_INET, windows.AF_INET6} {", "retryTimes++`n`tfor _, family := range []winipcfg.AddressFamily{windows.AF_INET, windows.AF_INET6} {`n`t`tif wayrillReuseAdapterSettings() {`n`t`t`tcontinue`n`t`t}"),
-        @("if address4 || address6 {`n`t`tif err := disableDNSRegistration", "if !wayrillReuseAdapterSettings() && (address4 || address6) {`n`t`tif err := disableDNSRegistration"),
-        @("if len(dns) > 0 || route4 || route6 {`n`t`tif err := flushDNSCache", "if !wayrillReuseAdapterSettings() && (len(dns) > 0 || route4 || route6) {`n`t`tif err := flushDNSCache")
-    )) {
-        if([regex]::Matches($taskWindowsText,[regex]::Escape($taskReplacement[0])).Count -ne 1){throw 'Pinned TUN native-settings hook has moved.'}
-        $taskWindowsText=$taskWindowsText.Replace($taskReplacement[0],$taskReplacement[1])
-    }
-    [IO.File]::WriteAllText($taskWindowsTun,$taskWindowsText)
-    $taskTunPatches = [ordered]@{
+    # Only the TUN variant has a device owner and application identities.
+    Invoke-CorePatches -Source $taskSource -PreserveBytes -Patches ([ordered]@{
+        $taskPin.build.tunAttributionPatch = $taskPin.build.tunAttributionPatchSha256
+        $taskPin.build.tunAdapterPatch = $taskPin.build.tunAdapterPatchSha256
+    })
+    Get-ChildItem (Join-Path $taskProject 'service\tun-core') -Filter '*.go' |
+        Copy-Item -Destination (Join-Path $taskSource 'proxy\tun') -Force
+    Invoke-CorePatches -Source $taskSource -Patches ([ordered]@{
         $taskPin.build.tunUdpRoutesPatch = $taskPin.build.tunUdpRoutesPatchSha256
         $taskPin.build.tunTcpLifetimePatch = $taskPin.build.tunTcpLifetimePatchSha256
+    })
+    # UDP initializes the flow table next to the ICMP hook in NewStack.
+    # Install the fatal-read callback against that final context.
+    Invoke-CorePatches -Source $taskSource -PreserveBytes -Patches @{
+        $taskPin.build.tunReadFailurePatch = $taskPin.build.tunReadFailurePatchSha256
     }
-    try {
-        $env:GIT_CEILING_DIRECTORIES = $taskSourceParent
-        foreach ($taskPatch in $taskTunPatches.Keys) {
-            $taskFile = Join-Path $taskProject $taskPatch
-            if ((Get-FileHash -LiteralPath $taskFile).Hash -ne $taskTunPatches[$taskPatch]) { throw "TUN patch integrity failure: $taskPatch" }
-            & $taskGit -C $taskSource apply --whitespace=error-all $taskFile
-            if ($LASTEXITCODE -ne 0) { throw "Cannot apply $taskPatch" }
-        }
-    } finally {
-        $env:GIT_CEILING_DIRECTORIES = $taskOldGitCeiling
-    }
-    $taskStackText=[IO.File]::ReadAllText($taskStack)
-    $taskAnchor='s.icmp = newWayrillICMP(ctx, owner)'
-    if([regex]::Matches($taskStackText,[regex]::Escape($taskAnchor)).Count -ne 1){throw 'Pinned TUN read failure hook has moved.'}
-    [IO.File]::WriteAllText($taskStack,$taskStackText.Replace($taskAnchor,"$taskAnchor`n`t`ts.onReadFailure = wayrillEndCapture"))
     Get-ChildItem (Join-Path $taskProject 'service\core-control') -Filter '*.go' | ForEach-Object { Copy-Item $_.FullName -Destination (Join-Path $taskSource ('main\wayrill_control_'+$_.Name)) -Force }
     Push-Location $taskSource
     try {

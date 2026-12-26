@@ -7,8 +7,8 @@
     "node": "26.x"
   },
   "scripts": {
-    "format": "prettier --write src vite.config.ts package.json vitest.config.ts vitest.core.config.ts oxlint.config.ts oxlint.shared.ts stylelint.config.js extensions/companion packages",
-    "format:check": "prettier --check src vite.config.ts package.json vitest.config.ts vitest.core.config.ts oxlint.config.ts oxlint.shared.ts stylelint.config.js extensions/companion packages",
+    "format": "prettier --write src vite.config.ts package.json vitest.config.ts vitest.core.config.ts oxlint.config.ts oxlint.shared.ts stylelint.config.js tools/Check-{Docs,Repository,XrayInputs}.mjs extensions/companion packages",
+    "format:check": "prettier --check src vite.config.ts package.json vitest.config.ts vitest.core.config.ts oxlint.config.ts oxlint.shared.ts stylelint.config.js tools/Check-{Docs,Repository,XrayInputs}.mjs extensions/companion packages",
     "dev": "vite",
     "typecheck": "node node_modules/@typescript/native/bin/tsc -b && node node_modules/@typescript/native/bin/tsc -p packages/tsconfig.json",
     "build": "npm run typecheck && vite build",
@@ -25,7 +25,9 @@
     "lint:ts": "oxlint src packages extensions/companion vite.config.ts vitest.config.ts vitest.core.config.ts oxlint.config.ts oxlint.shared.ts --max-warnings 0",
     "lint:css": "stylelint \"src/**/*.css\" \"packages/**/*.css\" \"extensions/companion/*.css\" --max-warnings 0",
     "lint:fix": "npm run lint:ts -- --fix && npm run lint:css -- --fix",
-    "check": "npm run check:core-defaults && npm run lint && npm run typecheck && npm run format:check && npm run check:companion",
+    "check:repo": "node tools/Check-Repository.mjs && node tools/Check-Docs.mjs && node tools/Check-XrayInputs.mjs",
+    "xray:inventory": "node tools/Check-XrayInputs.mjs --list",
+    "check": "npm run check:core-defaults && npm run check:repo && npm run lint && npm run typecheck && npm run format:check && npm run check:companion",
     "check:companion": "node node_modules/@typescript/native/bin/tsc -p extensions/companion/tsconfig.json",
     "test:companion": "node --test extensions/companion/*.test.js",
     "aquifer:dev": "npm run dev --workspace @wayrill/aquifer",

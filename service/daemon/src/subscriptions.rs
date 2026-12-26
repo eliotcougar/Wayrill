@@ -82,12 +82,12 @@ struct Group {
 }
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct Applied {
-    graph: String,
-    revision: u64,
-    hash: String,
+pub(crate) struct Applied {
+    pub(crate) graph: String,
+    pub(crate) revision: u64,
+    pub(crate) hash: String,
     #[serde(default)]
-    source_hash: String,
+    pub(crate) source_hash: String,
 }
 pub(crate) struct RuntimeSource {
     pub(crate) revision: u64,
@@ -1067,6 +1067,20 @@ impl Manager {
             stop: stop.clone(),
         });
     }
+    fn reserve_pool_refresh(&self) -> Option<crate::operation_gate::Background> {
+        // A disconnect or rebind can arrive while the worker synchronizes
+        // the applied graph. Claim the timer under the same lock as admission.
+        let mut state = self.state.lock().unwrap();
+        if !state.queue.is_empty()
+            || state.library.pool_pending.is_some()
+            || state.library.pool.is_none()
+        {
+            return None;
+        }
+        let reservation = self.gate.background()?;
+        state.pool_busy = true;
+        Some(reservation)
+    }
     fn next_work(&self) -> Option<Dispatch> {
         let mut state = self.state.lock().unwrap();
         let reservation = match state.queue.front()? {
@@ -1204,17 +1218,22 @@ impl Drop for Actor {
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[test]
-    fn pool_retries_interrupted_and_deferred_checks_before_the_regular_interval() {
+    fn connected_manager() -> Manager {
         let manager = manager();
-        let mut state = manager.state.lock().unwrap();
-        Arc::make_mut(&mut state.library).pool = Some(
+        Arc::make_mut(&mut manager.state.lock().unwrap().library).pool = Some(
             serde_json::from_value(json!({
                 "source":{"kind":"folder","address":"C:\\Pool","invite":"fixture"},
                 "name":"Test Pool","digest":"delivery","checkedAt":1,"refreshMinutes":1440
             }))
             .unwrap(),
         );
+        manager
+    }
+
+    #[test]
+    fn pool_retries_interrupted_and_deferred_checks_before_the_regular_interval() {
+        let manager = connected_manager();
+        let mut state = manager.state.lock().unwrap();
         state.pool_last_check = Some(1);
         let retry = pool::record_refresh(&mut state, &Err(worker::cancelled()));
         assert_eq!(state.pool_last_check, Some(1));
@@ -1243,6 +1262,30 @@ mod tests {
         routing.running = false;
         routing.wants_running = false;
         assert!(pool::require_refresh_ready(&routing).is_ok());
+    }
+
+    #[test]
+    fn queued_disconnect_and_scheduled_pool_delivery_cannot_overtake_each_other() {
+        let queued = connected_manager();
+        queued.handle("pool.disconnect", json!({})).unwrap();
+        assert!(queued.reserve_pool_refresh().is_none());
+        assert!(matches!(
+            queued.next_work().unwrap().work,
+            Work::Pool {
+                task: pool::Task::Disconnect { .. },
+                ..
+            }
+        ));
+
+        let active = connected_manager();
+        let _reservation = active.reserve_pool_refresh().unwrap();
+        assert_eq!(
+            active
+                .handle("pool.disconnect", json!({}))
+                .unwrap_err()
+                .code,
+            "BUSY"
+        );
     }
 
     #[test]

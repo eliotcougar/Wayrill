@@ -4,6 +4,7 @@ import { createRoot, type Root } from 'react-dom/client';
 import { ReactFlowProvider } from '@xyflow/react';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import App from './App';
+import { exportFile } from './exportFile';
 import type useGraphEditor from './useGraphEditor';
 import { readImportText } from './importText';
 import { importXrayConfig } from './graph/xrayImport';
@@ -257,6 +258,81 @@ it('lets a New graph command supersede a file completing in the same turn', asyn
     read.resolve(incoming);
   });
   expect(editor.graph.name).toBe('Untitled graph');
+});
+
+it('keeps graph file commands local and gives Pool layer Save a single guarded action', async () => {
+  const key = (key: string, target: Element = host) =>
+    act(() => {
+      target.dispatchEvent(
+        new KeyboardEvent('keydown', { key, ctrlKey: true, bubbles: true, cancelable: true }),
+      );
+    });
+  const picker = vi.spyOn(HTMLInputElement.prototype, 'click').mockImplementation(() => {});
+  try {
+    await key('o');
+    await key('s');
+    expect(picker).toHaveBeenCalledTimes(1);
+    expect(exportFile).toHaveBeenCalledTimes(1);
+    const input = host.querySelector('input')!;
+    const before = editor.graph;
+    await key('z', input);
+    expect(editor.graph).toBe(before);
+    await act(() => button('Graph').click());
+    await key('o', button('Check graph'));
+    await key('s', button('Check graph'));
+    await act(() => button('Check graph').click());
+    expect(host.querySelector('dialog[open]')).toBeTruthy();
+    await key('s');
+    await key('o');
+
+    const workspace = {
+      graph: editor.graph,
+      stash: { format: 'wayrill.stash' as const, version: 3 as const, groups: [] },
+    };
+    await act(() =>
+      root.render(
+        <ReactFlowProvider>
+          <App key="simulation" simulation={{ ...workspace, route: vi.fn(), onReview: vi.fn() }} />
+        </ReactFlowProvider>,
+      ),
+    );
+    expect(button('File')).toBeUndefined();
+    expect(host.querySelector('.status-runtime')).toBeNull();
+    expect(host.querySelector('[aria-label="Open graph file"]')).toBeNull();
+    await key('o');
+    await key('s');
+    await act(() => button('Graph').click());
+    expect(button('Check graph')).toBeDefined();
+
+    let finish!: () => void;
+    const onSave = vi.fn(
+      () =>
+        new Promise<void>((resolve) => {
+          finish = resolve;
+        }),
+    );
+    await act(() =>
+      root.render(
+        <ReactFlowProvider>
+          <App key="layer" layer={{ ...workspace, onSave, onClose: vi.fn() }} />
+        </ReactFlowProvider>,
+      ),
+    );
+    await key('o');
+    await key('s');
+    expect(button('Save layer').disabled).toBe(true);
+    await key('s');
+    await act(() => button('Save layer').click());
+    expect(onSave).toHaveBeenCalledTimes(1);
+    await act(async () => finish());
+    await act(() => button('Save layer').click());
+    expect(onSave).toHaveBeenCalledTimes(2);
+    await act(async () => finish());
+    expect(picker).toHaveBeenCalledTimes(1);
+    expect(exportFile).toHaveBeenCalledTimes(1);
+  } finally {
+    picker.mockRestore();
+  }
 });
 
 async function setLifecycle(active: boolean) {

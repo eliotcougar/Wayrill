@@ -1,4 +1,6 @@
+mod command;
 pub mod companion;
+pub use command::CommandKind;
 mod config_guard;
 pub use config_guard::validate_udp_listener_environment;
 use serde::{Deserialize, Serialize};

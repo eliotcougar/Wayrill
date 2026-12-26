@@ -1864,9 +1864,25 @@ mod tests {
             .iter()
             .map(|entry| json!({"groupId":"wayrill:default","entryId":entry["id"]}))
             .collect();
-        let prepared: Prepared = params(crate::subscription_engine::execute(&json!({"operation":"outboundTests","mode":"latency","stash":refreshed["stash"],"entries":entries})).unwrap()).unwrap();
+        let entry_ids: Vec<_> = entries.iter().map(|entry| &entry["entryId"]).collect();
+        let inline = crate::subscription_engine::execute(&json!({
+            "operation":"plan", "mode":"latency", "stash":refreshed["stash"],
+            "groupId":"wayrill:default", "entryIds":entry_ids,
+        }))
+        .unwrap();
+        let interactive = crate::subscription_engine::execute(&json!({
+            "operation":"outboundTests", "mode":"latency", "stash":refreshed["stash"],
+            "entries":entries,
+        }))
+        .unwrap();
+        assert_eq!(interactive["plan"], inline["plan"]);
+        let prepared: Prepared = params(interactive).unwrap();
         assert_eq!(prepared.targets.len(), 32);
         assert_eq!(prepared.plan.rows.len(), 32);
+        assert_eq!(
+            inline["targets"].as_array().unwrap().len(),
+            prepared.targets.len()
+        );
         assert!(
             prepared.fragments.len() < 40,
             "Common routing and defaults should be shared"
@@ -1875,6 +1891,10 @@ mod tests {
             let target = QueuedTarget::Prepared(target)
                 .materialize(&prepared.fragments)
                 .unwrap();
+            let expected = &inline["targets"][i];
+            assert_eq!(target.id, expected["id"]);
+            assert_eq!(target.outbound_tag, expected["outboundTag"]);
+            assert_eq!(target.config, expected["config"]);
             assert_eq!(target.id, prepared.plan.targets[i]["id"]);
             assert_eq!(target.config["outbounds"][0]["tag"], target.outbound_tag);
             assert!(test_config(&target, 19999, "test-password", ProbeProxy::Http).is_ok());

@@ -925,7 +925,9 @@ async fn client(
             let result = (|| {
                 // Admission must precede the kernel lock: draining a background
                 // probe or commit can itself need the kernel.
-                let mut reservation = operation_gate::requires_foreground(&request.method)
+                let command = operation_gate::Command::from(request.method.as_str());
+                let reservation = command
+                    .requires_foreground()
                     .then(|| gate.foreground(&STOPPING))
                     .transpose()?;
                 let mut state = lock_state(&k)?;
@@ -950,24 +952,12 @@ async fn client(
                         drop(state);
                         return subscriptions.timezone_choices(request.params);
                     }
-                    let result = activity::observe(
+                    activity::observe(
                         move |a| {
                             progress.send_replace(Some(a));
                         },
-                        || state.handle(&request.method, request.params),
-                    );
-                    if let Some(job) = result
-                        .as_ref()
-                        .ok()
-                        .and_then(|reply| reply["job"].as_u64())
-                        .filter(|_| operation_gate::starts_outbound_job(&request.method))
-                    {
-                        state.retain_test_reservation(job, reservation.take());
-                    }
-                    if result.is_ok() && request.method == "routing.diagnosticStart" {
-                        state.retain_diagnostic_reservation(reservation.take());
-                    }
-                    result
+                        || state.handle_command(command, request.params, reservation),
+                    )
                 }
             })();
             if let Some(admission) = &admission {

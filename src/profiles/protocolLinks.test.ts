@@ -25,6 +25,14 @@ const cases = [
 ] as const;
 describe('protocol subscription links', () => {
   const { parseEntry, importProfiles } = wayrill;
+  it('imports VLESS certificate sets without silently dropping pinning', () => {
+    const base = `vless://${fixtureId}@qa.example:443?security=tls&pcs=`;
+    const pins = ['ab'.repeat(32), 'cd'.repeat(32)];
+    const entry = parseEntry(base + pins.join('%2C%20'));
+    expect(entry.profile?.settings.pinnedPeerCertSha256).toBe(pins.join(','));
+    const raw = base + '%2C';
+    expect(parseEntry(raw)).toMatchObject({ raw, profile: null });
+  });
   it('uses the same IDNA server in the Stash and Xray for URI and document imports', () => {
     const host = '例子.测试';
     const address = 'xn--fsqu00a.xn--0zwm56d';
@@ -179,6 +187,50 @@ describe.each([
     },
   ],
 ] as const)('%s outbound import/export', (_app, importOutbound, render) => {
+  it('keeps TLS values across empty or equivalent aliases and retains conflicting links unresolved', () => {
+    const base = 'trojan://qa@proxy.example:443?';
+    const pin = 'ab'.repeat(32);
+    const separated = Array(32).fill('AB').join('%3A');
+    for (const query of [
+      `sni=&peer=edge.example&pinSHA256=&pcs=${pin}`,
+      `pcs=&pinSHA256=${pin}&peer=&sni=edge.example`,
+      `peer=edge.example&sni=edge.example&pcs=${separated}&pinSHA256=${pin}`,
+    ]) {
+      const entry = wayrill.parseEntry(base + query);
+      expect(render(JSON.parse(String(entry.profile?.settings.json)))).toMatchObject({
+        streamSettings: { tlsSettings: { serverName: 'edge.example', pinnedPeerCertSha256: pin } },
+      });
+    }
+    const other = 'cd'.repeat(32);
+    const equivalent = wayrill.parseEntry(
+      base + `pcs=${other}%2C%20${separated}&pinSHA256=${pin},${other}`,
+    );
+    expect(equivalent.profile).toEqual(wayrill.parseEntry(base + `pcs=${pin},${other}`).profile);
+    const empty = wayrill.parseEntry(base + 'sni=&peer=&pcs=&pinSHA256=');
+    expect(empty.profile).toEqual(wayrill.parseEntry('trojan://qa@proxy.example:443').profile);
+    expect(wayrill.parseEntry(base + `pcs=${separated}`).profile).toEqual(
+      wayrill.parseEntry(base + `pinSHA256=${pin.toUpperCase()}`).profile,
+    );
+    for (const query of [
+      'peer=other.example&sni=edge.example',
+      `pinSHA256=${pin}&pcs=${'cd'.repeat(32)}`,
+      'pcs=%3A',
+      'pcs=%2C',
+      'pinSHA256=1234',
+      `pcs=${pin}%2Cinvalid`,
+      'security=none&sni=&peer=edge.example',
+      'security=reality&peer=edge.example',
+      'sni=edge.example&sni=edge.example',
+    ]) {
+      const raw = base + query;
+      expect(wayrill.parseEntry(raw)).toMatchObject({
+        raw,
+        profile: null,
+        problem: expect.stringMatching(/.+/),
+      });
+    }
+  });
+
   it('separates account encryption from stream security in standard VMess URIs', () => {
     const base = `vmess://${fixtureId}@[2001:db8::1]:443`;
     const links = [

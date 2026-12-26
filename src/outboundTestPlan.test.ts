@@ -1,5 +1,6 @@
 import { describe, it, expect } from 'vitest';
 import { createTestPlan, testIdentity } from './outboundTestPlan';
+import { compactTestPlan } from './profiles/compactTestPlan';
 import { makeNode } from './graph/catalog';
 import { factoryDefaults } from './graph/defaults';
 import { createPolicyExample } from './graph/policyExample';
@@ -28,7 +29,7 @@ describe('Outbound test plans', () => {
     expect(speed.plan.rows).toHaveLength(1);
     expect(speed.plan.rows[0].error).toBeUndefined();
     expect(speed.plan.rows[0].targets).toHaveLength(1);
-    const [target] = speed.batch(speed.plan.rows[0].targets);
+    const [target] = speed.targets;
     expect((target.config.routing as { balancers: unknown[] }).balancers.length).toBeGreaterThan(0);
     expect(
       (target.config.outbounds as { tag: string; protocol: string }[]).find(
@@ -86,6 +87,36 @@ describe('Outbound test plans', () => {
     expect(t.plan.rows.some((r) => r.key === 'node:test-block')).toBe(false);
     expect(JSON.stringify(g)).toBe(before);
   });
+  it('discards a failed group before picking a shared member’s retest origin', () => {
+    const graph = createPolicyExample();
+    const outer = makeNode('policy-group', { x: 0, y: 0 }, 'outer');
+    Object.assign(outer.data.settings, {
+      tag: 'outer',
+      sources: JSON.stringify({
+        version: 1,
+        manual: [
+          { type: 'node', nodeId: 'test-group' },
+          { type: 'node', nodeId: 'bad' },
+        ],
+        subscriptions: [],
+      }),
+    });
+    const bad = makeNode('direct-outbound', { x: 0, y: 0 }, 'bad');
+    Object.assign(bad.data.settings, { tag: 'bad', dialerProxy: 'absent' });
+    graph.nodes.unshift(outer, bad);
+    const input = { graph, stash: empty };
+    const failed = compactTestPlan({ ...input, nodeIds: ['outer'] });
+    expect(failed.preparedTargets).toHaveLength(0);
+    expect(failed.fragments).toHaveLength(0);
+    const { plan } = createTestPlan({ ...input, nodeIds: ['outer', 'test-group'] });
+    expect(plan.rows[0].error).toContain('absent');
+    expect(plan.targets).toHaveLength(2);
+    const { id, origin } = plan.targets[0];
+    expect(origin?.key).toBe('node:test-group');
+    const retry = compactTestPlan({ ...input, mode: 'speed', selection: { id, origin: origin! } });
+    expect(retry.plan.targets).toEqual([plan.targets[0]]);
+    expect(retry.preparedTargets.map((t) => t.id)).toEqual([id]);
+  });
   it('tests chains end to end, including a policy group as the final hop', () => {
     const g = createPolicyExample();
     const chain = makeNode('proxy-chain', { x: 0, y: 0 }, 'chain');
@@ -111,11 +142,9 @@ describe('Outbound test plans', () => {
     const row = t.plan.rows.find((r) => r.key === 'node:chain')!;
     expect(row.error).toBeUndefined();
     expect(row.targets).toHaveLength(1);
-    const batch = t.batch(row.targets);
-    expect(batch[0].outboundTag).toBe('chain');
-    expect((batch[0].config.routing as { balancers: unknown[] }).balancers.length).toBeGreaterThan(
-      0,
-    );
+    const target = t.targets.find((candidate) => candidate.id === row.targets[0])!;
+    expect(target.outboundTag).toBe('chain');
+    expect((target.config.routing as { balancers: unknown[] }).balancers.length).toBeGreaterThan(0);
   });
   it('includes DNS policies and their transport routes without ordinary traffic filters', () => {
     const g = createDnsExample();
@@ -125,7 +154,7 @@ describe('Outbound test plans', () => {
     const t = createTestPlan({ graph: g, stash: empty });
     const row = t.plan.rows.find((r) => r.key === 'node:isolated')!;
     expect(row.error).toBeUndefined();
-    const config = t.batch(row.targets)[0].config;
+    const config = t.targets.find((candidate) => candidate.id === row.targets[0])!.config;
     expect(config.dns).toBeDefined();
     expect(
       (config.routing as { rules: Record<string, unknown>[] }).rules.every((r) =>
@@ -176,7 +205,7 @@ describe('Outbound test plans', () => {
     const tested = graph.nodes.find((n) => n.data.settings.tag === 'tested')!;
     const plan = createTestPlan({ graph, stash: empty, nodeIds: [tested.id] });
     expect(plan.plan.rows[0].error).toBeUndefined();
-    const [target] = plan.batch(plan.plan.rows[0].targets);
+    const [target] = plan.targets;
     expect(target.outboundTag).toBe('tested');
     expect(target.config.dns).toEqual(dns);
     expect(target.config.routing).toMatchObject({
@@ -214,7 +243,7 @@ describe('Outbound test plans', () => {
     const test = createTestPlan({ graph, stash: { ...empty, groups }, entries: groups[0].entries });
     const [row] = test.plan.rows;
     expect(row.error).toBeUndefined();
-    const [{ config }] = test.batch(row.targets);
+    const [{ config }] = test.targets;
     const tags = (config.outbounds as { tag: string }[]).map((o) => o.tag);
     const { balancers } = config.routing as { balancers: { selector: string[] }[] };
     const { subjectSelector } = config.observatory as { subjectSelector: string[] };
@@ -233,7 +262,7 @@ describe('Outbound test plans', () => {
     const before = structuredClone(graph);
     const plan = createTestPlan({ graph, stash: empty });
     expect(plan.plan.rows[0].error).toBeUndefined();
-    const [target] = plan.batch(plan.plan.rows[0].targets);
+    const [target] = plan.targets;
     expect(target.outboundTag).toBeTruthy();
     expect(target.config.outbounds).toEqual([{ protocol: 'freedom', tag: target.outboundTag }]);
     expect(target.config.dns).toEqual(dns);
@@ -247,13 +276,14 @@ describe('Outbound test plans', () => {
     );
     const stash: Stash = { ...empty, groups: imported.groups };
     const g = setup();
-    const t = createTestPlan({
+    const t = compactTestPlan({
       graph: g,
       stash,
       entries: stash.groups[0].entries,
     });
     expect(t.plan.targets).toHaveLength(5000);
-    expect(t.batch(t.plan.targets.slice(0, 8).map((v) => v.id))).toHaveLength(8);
+    expect(t.preparedTargets.map((v) => v.id)).toEqual(t.plan.targets.map((v) => v.id));
+    expect(new Set(t.preparedTargets.map((v) => v.fields.routing)).size).toBe(1);
     expect(g.nodes).toHaveLength(0);
   });
 });
@@ -283,7 +313,7 @@ it('resolves dial-through dependencies from the graph instead of neighboring Sta
   const stash = { ...empty, groups: [{ ...defaultGroup(), entries }] };
   const planned = createTestPlan({ graph, stash, entries });
   expect(planned.plan.rows[0].error).toBeUndefined();
-  const [{ config, outboundTag }] = planned.batch(planned.plan.rows[0].targets);
+  const [{ config, outboundTag }] = planned.targets;
   const outbounds = config.outbounds as Record<string, unknown>[];
   expect(outbounds.find((o) => o.tag === outboundTag)?.protocol).toBe('socks');
   expect(outbounds.find((o) => o.tag === 'underlay')?.protocol).toBe('freedom');
@@ -309,7 +339,7 @@ it('includes the active XHTTP download underlay in isolated outbound tests', () 
   graph.nodes.push(node, underlay);
   const planned = createTestPlan({ graph, stash: empty, nodeIds: [node.id] });
   expect(planned.plan.rows[0].error).toBeUndefined();
-  expect(planned.batch(planned.plan.rows[0].targets)[0].config.outbounds).toEqual([
+  expect(planned.targets[0].config.outbounds).toEqual([
     expect.objectContaining({ tag: 'download' }),
     expect.objectContaining({ tag: 'underlay', protocol: 'freedom' }),
   ]);
@@ -348,7 +378,7 @@ it('tests through the same DNS download transport and fragment stages as routing
     const job = createTestPlan({ graph, stash: empty, nodeIds: [id] });
     const [row] = job.plan.rows;
     expect(row.error).toBeUndefined();
-    const [target] = job.batch(row.targets);
+    const [target] = job.targets;
     const outbounds = target.config.outbounds as {
       tag: string;
       protocol: string;
@@ -397,14 +427,14 @@ it('deduplicates structural identities without normalizing transport headers or 
   expect(testIdentity(config('a', 'a'), 'a')).not.toBe(testIdentity(config('b', 'b'), 'b'));
   const weighted = config('region-a', 'value'),
     renamed = config('other-a', 'value');
-  for (const object of [weighted, renamed])
-    Object.assign(object.routing.balancers[0], {
-      strategy: {
-        type: 'leastLoad',
-        settings: {
-          costs: [{ regexp: false, match: 'region-', value: 2 }],
+  for (const key of ['costs', 'Costs']) {
+    for (const object of [weighted, renamed])
+      Object.assign(object.routing.balancers[0], {
+        strategy: {
+          type: 'leastLoad',
+          settings: { [key]: [{ match: 'region-', value: 2 }] },
         },
-      },
-    });
-  expect(testIdentity(weighted, 'region-a')).not.toBe(testIdentity(renamed, 'other-a'));
+      });
+    expect(testIdentity(weighted, 'region-a')).not.toBe(testIdentity(renamed, 'other-a'));
+  }
 });

@@ -34,7 +34,7 @@ function respondToTests(
 ) {
   let round = 0;
   let reply: Record<string, unknown>;
-  let batch: ReturnType<ReturnType<typeof createTestPlan>['batch']> = [];
+  let batch: ReturnType<typeof createTestPlan>['targets'] = [];
   vi.mocked(serviceCall).mockImplementation(async (method, params) => {
     if (method !== 'outbounds.testPlanStart') {
       expect(method).toBe('outbounds.testGet');
@@ -58,7 +58,7 @@ function respondToTests(
       mode,
     });
     const { rows, targets } = prepared.plan;
-    batch = prepared.batch(targets.map(({ id }) => id));
+    batch = prepared.targets;
     const status = {
       job: round,
       busy: false,

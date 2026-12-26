@@ -1,91 +1,28 @@
 # Architecture
 
-| Component | Responsibility |
-| --- | --- |
-| React/TypeScript editor | Draft graph, atomic editors, library views, checks, user intent and diagnostics |
-| Pool editor | Per-user deliveries, shared layers, invitations and a routing-disabled preview of the subscriber experience |
-| Aquifer editor | Remote server graph, SSH/SFTP deployment and server-specific validation |
-| Shared core and UI packages | Pure Xray semantics, native-config editing, common controls and graph geometry |
-| Tauri desktop | Windows UI integration, protected owner storage, file dialogs, tray and authenticated service transport |
-| Browser Companion and native host | Current-tab request domains, read-only route correlation and requests to open the desktop rule editor and configure the calling browser’s timezone |
-| Rust networking service | Applied state, activation/recovery, core/helper lifetimes, subscriptions, Pool refresh, resources and owned system settings |
-| Restricted subscription engine helper | Fixed bundled parser/compiler code in QuickJS; no arbitrary OS/network imports |
-| Attribution worker | Contained native process and NAT observation, catalogue, Loopback and sharing operations; separate GPL leaf workspace |
-| Restricted Xray router | The main graph, including the regular and ICS TUN packet stacks, application routing, DNS, outbounds and telemetry |
-| Privileged adapter helper | Opens the service-owned Wintun adapter and transfers packets over private inherited pipes. Checks return traffic against captured endpoints |
-| ICS keeper | Independently manages Windows sharing, the shared adapter and its packet helper |
+Choose the owner by asking who can recover after the editor disappears.
 
-On a PC with both local and shared capture, two processes can have the name
-`wayrill-attribution.exe`. The service uses one worker for local application
-attribution and timezone requests. The ICS keeper uses the same executable
-to inspect and manage Windows sharing. Its worker does not start a second
-process observer. Adding traffic filters does not add workers.
+| Decision | Owner | Reason |
+| --- | --- | --- |
+| Edit, import or undo | [Graph editor](../../src/App.tsx) | A draft may contain unrelated unsaved edits. A Stash update must never publish them. |
+| Activate, restore or change Windows settings | [Service](../../service/daemon/src) | Only the service holds the committed profile and ownership journals across sessions. |
+| Deploy a server configuration | [Aquifer](../../aquifer/docs/CONFIG-DEPLOYMENT.md) | The remote job must survive a lost SSH session. |
+| Publish subscriber intent | [Pool](../../src/pool) | Publishers cannot infer a subscriber's adapters, installed programs or consent. |
 
-Draft, Stash, applied revision and runtime are separate state. Saving a draft is
-not activation. The service serializes mutations, stages/validates configuration,
-retains rollback state and selects the least disruptive supported plan. Rule-only
-updates can be live; outbound changes use guarded restarts. Compatible retained
-adapters/sharing ownership survive core replacement.
-
-With either TUN enabled, one restricted instance of `wayrill-tun.exe` receives
-the graph. Each adapter runs a separate packet helper without proxy credentials.
-Host and ICS stacks use separate channels and retain their own inbound tags.
-A live rule change replaces one routing table for both stacks. The
-[Xray customization inventory](xray-customizations.md#x20--tun-and-the-adapter-boundary)
-describes the packet boundary and how the lifetimes interact.
-
-Running intent survives intermittent failures and drives recovery until explicit
-Stop, subject to Windows session/boot behavior and saved startup preference.
-The coordinator's SCM Running state is not proof that traffic is routing.
-Monitors report observed state; stale replies cannot overwrite newer operations.
-
-System changes use narrow privileged methods and ownership journals. Restore
-compares current state against owned leases and preserves foreign changes.
-Helpers run in contained jobs; their exit/pipe lifetimes belong to the service.
-UI disconnection must not silently retire a healthy runtime.
-
-Wayrill and Aquifer share pure configuration behavior through `packages/core`:
-native JSON/projections and field-name correction, routing predicates and aliases,
-IP ranges, process selectors, listener validation/import, subscription link parsing,
-outbound-settings mapping/validation, default omission, transport tuning and
-outbound dependency checks. A shared schema-aware outbound reference walk owns
-transport precedence and separates references from payload data; validation,
-copying, chain expansion and isolated testing reuse it. App wrappers supply their own resource budgets,
-defaults and pinned schemas. The shared package
-must not import either app's graph model, service client or platform integration.
-Stash persistence and subscription maintenance remain app-owned; sharing a
-parser does not require identical storage formats or refresh policies.
-
-Common controls and canvas geometry belong in `packages/ui`, including node
-placement. Local capture/ICS activation and remote SSH deployment retain separate
-owners; similar orchestration code does not imply identical lifecycle semantics.
-Test shared behavior once, then exercise the app boundaries where import,
-editing, compilation or deployment can change it. The core integration suite
-compares both compilers' routing decisions with Xray's `TestRoute` handler.
-
-See [lifecycle](lifecycle.md), [reliability](reliability.md), [service API](service-api.md),
-[compiler](graph-compiler.md), [generated tags](generated-tags.md) and
-[Xray integrations](xray-customizations.md).
+A restricted router handles both TUN stacks. Keep adapter ownership and packet
+transport separate from proxy credentials. The [ICS keeper](../../service/daemon/src/tun/keeper.rs)
+must outlive a router replacement to keep native forwarding suspended. Its
+[worker](capture-worker.md) is independent of host process observation.
 
 ## Pool delivery compatibility
 
-Wayrill 0.38.14 is the baseline subscriber for Pool wire compatibility.
+The supported wire baseline is **0.38.14**. An older reader must be able to ignore
+a new optional capability without broadening a rule. For example, dropping the
+app from “app AND domain” would route every app visiting that domain. A standalone
+domain alternative in “app OR domain” can survive.
 
-Publish a baseline graph, Stash, and layer catalog that existing subscribers
-can apply. Put optional capabilities in independently versioned extensions
-alongside their graph or layer. Readers ignore unrecognized extensions.
-Keep incompatible node kinds, selector values, and other data out of the
-baseline fields that older clients validate.
-
-Project semantics as well as syntax. If the baseline cannot express a
-required condition, skip the affected rule. When it can keep an independent
-alternative, preserve that alternative and the rest of the rule. The published
-fallback still applies to traffic the baseline cannot classify. Preserve
-stable graph, layer, and rule IDs so an update never invalidates a user's
-selection just because the client ignores an extension.
-
-Test the serialized publication with the previous client and the current
-client. When the service learns to read a new extension, advance its delivery
-reader revision so an upgraded client reevaluates the same publication on the
-next sync. Keep the existing guarded apply and last-working-configuration
-behavior when a newly supported feature needs a local choice.
+[Projection](../../src/pool/deliveryCompatibility.ts) and [subscriber tests](../../src/pool/applications.test.ts)
+cover both cases. When adding reader support, review `DELIVERY_READER` in the
+[subscriber](../../service/daemon/src/subscriptions/pool.rs). A previously ignored
+extension may need reevaluation even when the publisher hasn't changed a byte.
+For a wire change, also try the serialized publication in an actual older client.

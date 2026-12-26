@@ -32,7 +32,15 @@ const replace = vi.fn(),
   browse = vi.fn(),
   error = vi.fn();
 function Harness({ enabled = true }: { enabled?: boolean }) {
-  useQuickSwitch({ graph, stash, enabled, onReplace: replace, onBrowse: browse, onError: error });
+  useQuickSwitch({
+    standalone: true,
+    graph,
+    stash,
+    enabled,
+    onReplace: replace,
+    onBrowse: browse,
+    onError: error,
+  });
   return null;
 }
 const settle = () =>
@@ -111,6 +119,15 @@ it('rejects stale targets and overlapping switches, and never invokes replacemen
   });
   expect(replace).toHaveBeenCalledOnce();
   await act(() => finish());
+  const modal = document.createElement('dialog');
+  modal.open = true;
+  document.body.append(modal);
+  try {
+    await act(() => select({ payload: { nodeId: 'main', choice: choice() } }));
+    expect(replace).toHaveBeenCalledOnce();
+  } finally {
+    modal.remove();
+  }
   graph = { ...graph, mainOutboundId: 'other' };
   await act(() => root.render(<Harness />));
   await act(() => select({ payload: { nodeId: 'main', choice: choice() } }));

@@ -100,9 +100,7 @@ describe('internal outbound sources', () => {
       );
       const job = createTestPlan({ graph, stash: stash([]), nodeIds: [groupNode(graph).id] });
       expect(job.plan.rows[0].error).toBeUndefined();
-      const tested = job
-        .batch(job.plan.rows[0].targets)
-        .find((target) => target.outboundTag === owner)!;
+      const tested = job.targets.find((target) => target.outboundTag === owner)!;
       expect(tested.config.outbounds).toEqual(
         [owner, via].map((tag) =>
           (config.outbounds as { tag: string }[]).find((o) => o.tag === tag),

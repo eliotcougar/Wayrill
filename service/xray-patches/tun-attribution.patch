@@ -1,0 +1,49 @@
+diff --git a/common/session/session.go b/common/session/session.go
+index 8d47bd77b449..daffed634da3 100644
+--- a/common/session/session.go
++++ b/common/session/session.go
+@@ -35,6 +35,7 @@
+ 
+ // Inbound is the metadata of an inbound connection.
+ type Inbound struct {
++	WayrillApplicationProof string
+ 	// Source address of the inbound connection.
+ 	Source net.Destination
+ 	// Local address of the inbound connection.
+diff --git a/proxy/tun/handler.go b/proxy/tun/handler.go
+index 59b643b5d153..4bdfa0acca02 100644
+--- a/proxy/tun/handler.go
++++ b/proxy/tun/handler.go
+@@ -122,12 +122,12 @@
+ 
+ func (t *Handler) Start() error {
+ 	tunName := t.config.Name
+-	tunInterface, err := NewTun(t.config)
+-	if err != nil {
+-		return err
+-	}
+-
+-	if t.config.AutoOutboundsInterface != "" {
++	tunInterface, err := wayrillDevice(t.config, t.tag)
++	if err != nil {
++		return err
++	}
++
++	if t.config.AutoOutboundsInterface != "" && wayrillOwnsDialer(t.tag) {
+ 		tunIndex, err := tunInterface.Index()
+ 		if err != nil {
+ 			_ = tunInterface.Close()
+@@ -231,6 +231,13 @@
+ 		},
+ 	}
+ 
++	email, err := wayrillProcessIdentity(ctx, source, destination, &inbound)
++	if err != nil {
++		errors.LogError(ctx, "TUN application attribution rejected connection: ", err)
++		return
++	}
++	inbound.User.Email = email
++
+ 	ctx = session.ContextWithInbound(ctx, &inbound)
+ 	ctx = session.ContextWithContent(ctx, &session.Content{
+ 		SniffingRequest: t.sniffingRequest,

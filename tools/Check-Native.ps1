@@ -38,6 +38,14 @@ try {
                 }
             }
             Write-Host "Checking native $taskComponent"
+            if ($taskComponent -ne 'capture') {
+                # Check the resolved graph, including renamed and transitive dependencies.
+                $taskTree = & cargo tree --manifest-path $taskManifest --locked --workspace --prefix none --edges normal,build
+                if ($LASTEXITCODE) { throw "Cannot inspect native dependencies for $taskComponent." }
+                if ($taskTree -match '^wayrill-capture ') {
+                    throw "The GPL attribution worker must stay a separate process from $taskComponent."
+                }
+            }
             & cargo fmt --manifest-path $taskManifest --all -- --check
             if ($LASTEXITCODE) { throw "$taskComponent formatting failed." }
             $taskCheckArgs = @('--manifest-path', $taskManifest, '--locked')

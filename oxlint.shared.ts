@@ -33,6 +33,20 @@ export default defineConfig({
   },
   overrides: [
     {
+      files: ['**/*.{ts,tsx}'],
+      excludeFiles: ['**/main.tsx', '**/simulationMain.tsx'],
+      rules: {
+        'eslint/no-restricted-imports': [
+          'error',
+          {
+            patterns: [
+              { group: ['**/*.css'], message: 'Load CSS from the stylesheet entry point.' },
+            ],
+          },
+        ],
+      },
+    },
+    {
       files: ['**/*.{ts,tsx}', 'extensions/companion/*.js'],
       excludeFiles: ['**/*.test.{ts,tsx,js}'],
       rules: { 'typescript/no-unsafe-type-assertion': 'error' },

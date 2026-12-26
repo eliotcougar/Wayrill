@@ -286,6 +286,9 @@ fn candidate(paths: &mut Candidates, path: PathBuf, name: &str, registered: bool
     {
         return;
     }
+    // Pool hints use '/' while directory scans use '\'. Rebuild the validated
+    // local path once so both sources contribute to the same candidate.
+    let path: PathBuf = path.components().collect();
     let item = paths
         .entry(path.to_string_lossy().to_lowercase())
         .or_insert(Candidate {

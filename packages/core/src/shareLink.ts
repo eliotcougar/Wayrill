@@ -1,4 +1,5 @@
 import { canonicalHost } from './addressValidation';
+import { certificatePins } from './outboundValidation';
 
 export function serverAddress(host: string): string {
   const address = canonicalHost(host);
@@ -73,6 +74,16 @@ export function parseShareUrl(source: string): URL {
     ['allowInsecure', 'insecure'].some((k) => q.has(k) && !['0', 'false', ''].includes(q.get(k)!))
   )
     throw new Error('The pinned core removed insecure TLS. Original retained.');
+  for (const key of ['pcs', 'pinSHA256']) {
+    const value = q.get(key);
+    if (value === null) continue;
+    const pins = certificatePins(value);
+    if (pins === null)
+      throw new Error(
+        'Each certificate hash must contain 32 bytes of hexadecimal. Original retained.',
+      );
+    q.set(key, pins);
+  }
   return url;
 }
 

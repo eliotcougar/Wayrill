@@ -1,4 +1,4 @@
-import { ownValue, jsonRecord, oneOf, hasKey } from './graph/xrayJson';
+import { ownValue, jsonRecord, oneOf } from './graph/xrayJson';
 export type RuntimeOperation = 'start' | 'restart' | 'reloadResources' | 'apply' | 'stop';
 export type RuntimeStage =
   | 'preflight'
@@ -48,7 +48,9 @@ export interface RuntimeProgress {
   percent: number | null;
   recovering: boolean;
 }
-const operations = {
+// Every command admitted by RuntimeSession must decide whether it needs
+// a routing receipt before asynchronous preparation can start.
+export const runtimeCommands = {
   'core.start': 'start',
   'core.restart': 'restart',
   'config.applyAndStart': 'apply',
@@ -56,10 +58,13 @@ const operations = {
   'config.apply': 'apply',
   'config.refreshOutbounds': 'apply',
   'core.stop': 'stop',
-} as const;
-export function runtimeOperation(method: string): RuntimeOperation | undefined {
-  return hasKey(operations, method) ? operations[method] : undefined;
-}
+  'config.validate': undefined,
+  'startup.set': undefined,
+  'traffic.reset': undefined,
+  'tun.adapters.set': undefined,
+  'tun.adapters.remove': undefined,
+} as const satisfies Record<string, RuntimeOperation | undefined>;
+export type RuntimeCommand = keyof typeof runtimeCommands;
 const titles: Record<RuntimeOperation, string> = {
   start: 'Starting networking',
   restart: 'Restarting networking',

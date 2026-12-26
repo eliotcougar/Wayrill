@@ -1857,7 +1857,7 @@ impl Manager {
         } else {
             uplink(settings)?
         };
-        if self.keeper.is_none() && self.core.is_none() {
+        if !self.has_capture() {
             self.sharing.preflight(&name, shared_uplink.is_some())?;
         }
         uplink_guard::Guard::preflight(
@@ -1877,7 +1877,7 @@ impl Manager {
     }
 
     pub(crate) fn outbound_egress(&self) -> Result<OutboundEgress> {
-        let captured = self.core.is_some() || self.keeper.is_some();
+        let captured = self.has_capture();
         let name = if captured {
             let selected = self.uplink.as_deref().ok_or_else(|| {
                 unavailable_uplink("The active capture has no usable upstream interface.")
@@ -1958,9 +1958,36 @@ impl Manager {
             )
             .collect()
     }
-    // Include retained, disabled slots as well as live disposable adapters.
+    pub(crate) fn has_capture(&self) -> bool {
+        self.core.is_some() || self.keeper.is_some()
+    }
+    pub(crate) fn host_pid(&self) -> Option<u32> {
+        self.core.as_ref().map(|core| core.pid)
+    }
+    pub(crate) fn shared_pid(&self) -> Option<u32> {
+        self.keeper.as_ref()?.core_pid()
+    }
+    pub(crate) fn sharing_intent(&self) -> sharing::NativeIntent {
+        match &self.keeper {
+            Some(keeper) => keeper.sharing_intent(),
+            None => self.sharing.native_intent(),
+        }
+    }
     pub fn status(&self) -> Value {
-        json!({"state":if self.core.is_some() || self.keeper.is_some(){"running"}else{"stopped"},"pid":self.core.as_ref().map(|c|c.pid),"name":self.adapter.as_ref().map(|a|&a.name),"interfaceIndex":self.adapter.as_ref().map(|a|a.index),"uplink":self.uplink,"sharing":self.keeper.as_ref().map(|k|k.sharing_status()).unwrap_or_else(||self.sharing.status()),"adapterRecoveryError":self.adapter_recovery_error,"keeperPid":self.keeper.as_ref().map(|k|k.pid()),"sharedPid":self.keeper.as_ref().and_then(|k|k.core_pid()),"sharedName":self.keeper.as_ref().and_then(|k|k.adapter_name()),"attribution":self.applications.as_ref().map(attribution::Provider::status)})
+        let keeper = self.keeper.as_ref();
+        json!({
+            "state": if self.has_capture() { "running" } else { "stopped" },
+            "pid": self.host_pid(),
+            "name": self.adapter.as_ref().map(|a| &a.name),
+            "interfaceIndex": self.adapter.as_ref().map(|a| a.index),
+            "uplink": self.uplink,
+            "sharing": keeper.map_or_else(|| self.sharing.status(), keeper::Client::sharing_status),
+            "adapterRecoveryError": self.adapter_recovery_error,
+            "keeperPid": keeper.map(keeper::Client::pid),
+            "sharedPid": self.shared_pid(),
+            "sharedName": keeper.and_then(keeper::Client::adapter_name),
+            "attribution": self.applications.as_ref().map(attribution::Provider::status),
+        })
     }
     pub fn start(
         &mut self,
@@ -2124,15 +2151,15 @@ impl Manager {
         }
         Ok(())
     }
-    pub fn restore_sharing_intent(&mut self, previous: Option<bool>) -> Result<()> {
-        let current = self.status()["sharing"]["restoreNativeOnBoot"].as_bool();
-        if previous == current {
+    pub fn restore_sharing_intent(&mut self, previous: sharing::NativeIntent) -> Result<()> {
+        use sharing::NativeIntent;
+        if previous == self.sharing_intent() {
             return Ok(());
         }
         match previous {
-            Some(true) => self.sharing.restore_intent(),
-            Some(false) => self.retire(crate::lifecycle::SharingExit::Disable),
-            None => Ok(()),
+            NativeIntent::Restore => self.sharing.restore_intent(),
+            NativeIntent::Disabled => self.retire(crate::lifecycle::SharingExit::Disable),
+            NativeIntent::NoPair | NativeIntent::Unobserved => Ok(()),
         }
     }
     pub fn request_sharing_handback(

@@ -22,10 +22,16 @@
       "directIPv6RoutePatchSha256": "74CA9F18BBDFD1BDD5CEFA6D4DE8DE07183BCDDE95B52E058F981FC8474F4E12",
       "routingFallbackPatch": "service/xray-patches/routing-fallback.patch",
       "routingFallbackPatchSha256": "C414F2817A930F4A0E14EE1C49B1867347E73442E2BB5F48C628601D33F40D1E",
+      "tunAttributionPatch": "service/xray-patches/tun-attribution.patch",
+      "tunAttributionPatchSha256": "74ED0C30A9BA333E0769E6F91281F93AF34DB5F411BAFA7DD1FA721DF582672B",
+      "tunAdapterPatch": "service/xray-patches/tun-adapter.patch",
+      "tunAdapterPatchSha256": "6EA52124C4498B29D9734F6B5900B634F587113A15F0A615695A2D943C172ABA",
       "tunUdpRoutesPatch": "service/xray-patches/tun-udp-routes.patch",
       "tunUdpRoutesPatchSha256": "85B6BA7F4D9215E187EB40DA7277E465C0912E25B0AC31E7F6673A8D664505BA",
       "tunTcpLifetimePatch": "service/xray-patches/tun-tcp-lifetime.patch",
       "tunTcpLifetimePatchSha256": "3F96D52F4419682979B7C16C0013883C6267961DB186CCEC5041021B1E30BC18",
+      "tunReadFailurePatch": "service/xray-patches/tun-read-failure.patch",
+      "tunReadFailurePatchSha256": "81DA6DC4B9D3503805F61385478A9AE3F71F91B9EC91F6CB23C53393A1B92EAF",
       "initializerFiles": {
         "udp_windows.go": "A8D638AFF1145152469653B1279723E85072847216D0DFECE9FBABE64C48C087",
         "udp_windows_test.go": "535B3D8AA6D34D6D4EC75CDA432B14372C019C3D6F55F7C35140AF207099BBC8"

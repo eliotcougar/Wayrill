@@ -274,8 +274,92 @@
       "required": ["apiVersion", "id", "method", "params"],
       "additionalProperties": false
     },
+    "routingMethod": {
+      "enum": ["config.apply", "config.applyAndStart", "config.refreshOutbounds", "config.rebuildRouting", "core.start", "core.restart", "core.stop"]
+    },
+    "routingTicket": { "type": "string", "pattern": "^[a-fA-F0-9]{32}$" },
     "request": {
       "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "apiVersion": { "const": 1 },
+            "id": { "type": "integer", "minimum": 0, "maximum": 18446744073709551615 },
+            "method": { "const": "service.operationPrepare" },
+            "params": {
+              "type": "object",
+              "properties": {"method": {"$ref": "#/$defs/routingMethod"}, "instanceId": {"type": "string"}},
+              "required": ["method", "instanceId"],
+              "additionalProperties": false
+            }
+          },
+          "required": ["apiVersion", "id", "method", "params"],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "apiVersion": { "const": 1 },
+            "id": { "type": "integer", "minimum": 0, "maximum": 18446744073709551615 },
+            "method": { "const": "service.operationGet" },
+            "params": {
+              "type": "object",
+              "properties": {"ticket": {"$ref": "#/$defs/routingTicket"}},
+              "required": ["ticket"],
+              "additionalProperties": false
+            }
+          },
+          "required": ["apiVersion", "id", "method", "params"],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "apiVersion": { "const": 1 },
+            "id": { "type": "integer", "minimum": 0, "maximum": 18446744073709551615 },
+            "method": { "const": "tun.adapters.get" },
+            "params": {
+              "type": "object",
+              "properties": {},
+              "required": [],
+              "additionalProperties": false
+            }
+          },
+          "required": ["apiVersion", "id", "method", "params"],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "apiVersion": { "const": 1 },
+            "id": { "type": "integer", "minimum": 0, "maximum": 18446744073709551615 },
+            "method": { "const": "tun.adapters.set" },
+            "params": {
+              "type": "object",
+              "properties": {"reuseAdapters": {"type": "boolean"}},
+              "required": ["reuseAdapters"],
+              "additionalProperties": false
+            }
+          },
+          "required": ["apiVersion", "id", "method", "params"],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "apiVersion": { "const": 1 },
+            "id": { "type": "integer", "minimum": 0, "maximum": 18446744073709551615 },
+            "method": { "const": "tun.adapters.remove" },
+            "params": {
+              "type": "object",
+              "properties": {"kind": {"enum": ["host", "ics"]}, "expectedId": {"type": "string"}},
+              "required": ["kind", "expectedId"],
+              "additionalProperties": false
+            }
+          },
+          "required": ["apiVersion", "id", "method", "params"],
+          "additionalProperties": false
+        },
         { "$ref": "#/$defs/privateForwardingRequest" },
         { "$ref": "#/$defs/routingActivity" },
         { "$ref": "#/$defs/companionRoutes" },
@@ -428,6 +512,7 @@
             "params": {
               "type": "object",
               "properties": {
+                "ticket": { "$ref": "#/$defs/routingTicket" },
                 "disableSharing": {
                   "type": "boolean",
                   "default": false
@@ -491,11 +576,12 @@
               "maximum": 18446744073709552000
             },
             "method": {
-              "const": "config.apply"
+              "enum": ["config.apply", "config.applyAndStart", "config.refreshOutbounds", "config.rebuildRouting"]
             },
             "params": {
               "type": "object",
               "properties": {
+                "ticket": { "$ref": "#/$defs/routingTicket" },
                 "config": {
                   "type": "object",
                   "description": "Complete Xray JSON; guarded/normalized by Rust and validated by the pinned core, maximum serialized size 16 MiB."
@@ -529,6 +615,7 @@
                 }
               },
               "required": ["config", "expectedRevision"],
+              "not": { "required": ["sourceGraph", "sourceGraphToken"] },
               "additionalProperties": false
             }
           },
@@ -547,41 +634,12 @@
               "maximum": 18446744073709552000
             },
             "method": {
-              "const": "core.start"
+              "enum": ["core.start", "core.restart"]
             },
             "params": {
               "type": "object",
               "properties": {
-                "revision": {
-                  "type": "integer",
-                  "minimum": 0,
-                  "maximum": 18446744073709552000
-                }
-              },
-              "required": ["revision"],
-              "additionalProperties": false
-            }
-          },
-          "required": ["apiVersion", "id", "method", "params"],
-          "additionalProperties": false
-        },
-        {
-          "type": "object",
-          "properties": {
-            "apiVersion": {
-              "const": 1
-            },
-            "id": {
-              "type": "integer",
-              "minimum": 0,
-              "maximum": 18446744073709552000
-            },
-            "method": {
-              "const": "core.restart"
-            },
-            "params": {
-              "type": "object",
-              "properties": {
+                "ticket": { "$ref": "#/$defs/routingTicket" },
                 "revision": {
                   "type": "integer",
                   "minimum": 0,
@@ -629,62 +687,6 @@
                 }
               },
               "required": ["afterSequence"],
-              "additionalProperties": false
-            }
-          },
-          "required": ["apiVersion", "id", "method", "params"],
-          "additionalProperties": false
-        },
-        {
-          "type": "object",
-          "properties": {
-            "apiVersion": {
-              "const": 1
-            },
-            "id": {
-              "type": "integer",
-              "minimum": 0,
-              "maximum": 18446744073709552000
-            },
-            "method": {
-              "const": "config.applyAndStart"
-            },
-            "params": {
-              "type": "object",
-              "properties": {
-                "config": {
-                  "type": "object",
-                  "description": "Complete Xray JSON; guarded/normalized by Rust and validated by the pinned core, maximum serialized size 16 MiB."
-                },
-                "expectedRevision": {
-                  "type": "integer",
-                  "minimum": 0,
-                  "maximum": 18446744073709552000
-                },
-                "capture": {
-                  "oneOf": [
-                    {
-                      "$ref": "#/$defs/capturePlan"
-                    },
-                    {
-                      "type": "null"
-                    }
-                  ]
-                },
-                "displayNames": {
-                  "$ref": "#/$defs/displayNames"
-                },
-                "sourceGraph": {
-                  "type": "string",
-                  "maxLength": 67108864,
-                  "description": "Authored graph, stored encrypted with the profile transaction. Prefer a sourceGraphToken for large graphs."
-                },
-                "sourceGraphToken": {
-                  "type": "string",
-                  "maxLength": 128
-                }
-              },
-              "required": ["config", "expectedRevision"],
               "additionalProperties": false
             }
           },
@@ -1814,62 +1816,6 @@
                 }
               },
               "required": ["file", "kind"],
-              "additionalProperties": false
-            }
-          },
-          "required": ["apiVersion", "id", "method", "params"],
-          "additionalProperties": false
-        },
-        {
-          "type": "object",
-          "properties": {
-            "apiVersion": {
-              "const": 1
-            },
-            "id": {
-              "type": "integer",
-              "minimum": 0,
-              "maximum": 18446744073709552000
-            },
-            "method": {
-              "const": "config.refreshOutbounds"
-            },
-            "params": {
-              "type": "object",
-              "properties": {
-                "config": {
-                  "type": "object",
-                  "description": "Complete Xray JSON; guarded/normalized by Rust and validated by the pinned core, maximum serialized size 16 MiB."
-                },
-                "expectedRevision": {
-                  "type": "integer",
-                  "minimum": 0,
-                  "maximum": 18446744073709552000
-                },
-                "capture": {
-                  "oneOf": [
-                    {
-                      "$ref": "#/$defs/capturePlan"
-                    },
-                    {
-                      "type": "null"
-                    }
-                  ]
-                },
-                "displayNames": {
-                  "$ref": "#/$defs/displayNames"
-                },
-                "sourceGraph": {
-                  "type": "string",
-                  "maxLength": 67108864,
-                  "description": "Authored graph, stored encrypted with the profile transaction. Prefer a sourceGraphToken for large graphs."
-                },
-                "sourceGraphToken": {
-                  "type": "string",
-                  "maxLength": 128
-                }
-              },
-              "required": ["config", "expectedRevision"],
               "additionalProperties": false
             }
           },

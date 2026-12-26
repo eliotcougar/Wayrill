@@ -1,14 +1,13 @@
 //! Read-only, paged DAT browsing. Parsing/search run on one lazy worker, never
-//! under the networking coordinator lock. One indexed file and eight page results.
+//! under the networking coordinator lock. One file, one bounded GeoIP group and eight pages.
 mod ip;
-use crate::resources::{fields, validate_dat_interruptible, MAX};
+use crate::resources::{dat, fields, MAX};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
     fs::{self, File},
     io::Read,
-    net::{Ipv4Addr, Ipv6Addr},
     ops::Range,
     os::windows::fs::MetadataExt,
     path::{Path, PathBuf},
@@ -163,6 +162,8 @@ struct Index {
     data: Vec<u8>,
     groups: BTreeMap<String, Group>,
     stamp: Stamp,
+    // Group offsets are unique within this immutable file generation.
+    active: Option<(usize, ip::Ranges)>,
 }
 fn text(bytes: &[u8]) -> Result<&str> {
     std::str::from_utf8(bytes).map_err(|_| invalid("Invalid UTF-8 in resource data."))
@@ -198,23 +199,20 @@ fn attributes(record: &[u8]) -> Result<BTreeSet<String>> {
     }
     Ok(result)
 }
-fn record_value<'a>(record: &'a [u8], kind: &str) -> Result<(&'a [u8], u64)> {
-    let mut value = &[][..];
-    let mut number = 0;
-    for f in fields(record) {
-        let (n, w, bytes, v) = f?;
-        if (kind == "geoip" && n == 1 && w == 2) || (kind == "geosite" && n == 2 && w == 2) {
-            value = bytes;
-        }
-        if (kind == "geoip" && n == 2 && w == 0) || (kind == "geosite" && n == 1 && w == 0) {
-            number = v;
-        }
-    }
-    Ok((value, number))
+fn domain_entry(record: &[u8], stop: &AtomicBool) -> Result<String> {
+    let (value, number) = dat::record(record, "geosite", || check_stopped(stop))?;
+    let prefix = match number {
+        0 => "keyword",
+        1 => "regexp",
+        2 => "domain",
+        3 => "full",
+        _ => return Err(invalid("Unknown GeoSite match type.")),
+    };
+    Ok(format!("{prefix}:{}", text(value)?))
 }
 impl Index {
     fn load(root: &Path, q: &Query, key: Stamp, stop: &AtomicBool) -> Result<Self> {
-        let mut data = Vec::new();
+        let mut data = Vec::with_capacity(usize::try_from(key.bytes).unwrap_or(0));
         let mut file = File::open(root.join(&q.file))
             .map_err(|_| invalid("Cannot read resource file."))?
             .take(MAX as u64 + 1);
@@ -232,83 +230,59 @@ impl Index {
         if stamp(root, q, key.generation)? != key {
             return Err(changed());
         }
-        validate_dat_interruptible(&data, &q.kind, || check_stopped(stop))?;
         let mut groups = BTreeMap::new();
-        for field in fields(&data) {
-            let (n, w, entry, _) = field?;
-            if n != 1 || w != 2 {
-                continue;
-            }
-            check_stopped(stop)?;
-            let mut code = String::new();
-            let start = entry.as_ptr().addr() - data.as_ptr().addr();
-            let mut group = Group {
-                range: start..start + entry.len(),
-                count: 0,
-                attributes: BTreeSet::new(),
-            };
-            for (index, f) in fields(entry).enumerate() {
-                if index.is_multiple_of(1024) {
-                    check_stopped(stop)?;
-                }
-                let (n, w, record, _) = f?;
-                match (n, w) {
-                    (1, 2) => code = text(record)?.to_ascii_lowercase(),
-                    (2, 2) => {
-                        group.count += 1;
-                        if group.count > MAX_GROUP_RECORDS {
+        let mut count = 0;
+        let mut names = BTreeSet::new();
+        dat::scan(
+            &data,
+            &q.kind,
+            || check_stopped(stop),
+            |item| {
+                match item {
+                    dat::Item::Record(record) => {
+                        count += 1;
+                        if count > MAX_GROUP_RECORDS {
                             return Err(invalid("Resource group has too many records."));
                         }
                         if q.kind == "geosite" {
-                            group.attributes.extend(attributes(record)?)
-                        }
-                        if group.attributes.len() > 256 {
-                            return Err(invalid("Resource group has too many attribute names."));
+                            names.extend(attributes(record)?);
+                            if names.len() > 256 {
+                                return Err(invalid(
+                                    "Resource group has too many attribute names.",
+                                ));
+                            }
                         }
                     }
-                    _ => {}
+                    dat::Item::EndGroup { code, encoded } => {
+                        let start = encoded.as_ptr().addr() - data.as_ptr().addr();
+                        let group = Group {
+                            range: start..start + encoded.len(),
+                            count: std::mem::take(&mut count),
+                            attributes: std::mem::take(&mut names),
+                        };
+                        if code.contains(['@', ':', '\n', '\r'])
+                            || groups.len() >= 65536
+                            || groups.insert(code.to_ascii_lowercase(), group).is_some()
+                        {
+                            return Err(invalid(
+                                "Resource dataset contains invalid or duplicate group names.",
+                            ));
+                        }
+                    }
                 }
-            }
-            if code.is_empty()
-                || code.contains(['@', ':', '\n', '\r'])
-                || groups.insert(code, group).is_some()
-                || groups.len() > 65536
-            {
-                return Err(invalid(
-                    "Resource dataset contains invalid or duplicate group names.",
-                ));
-            }
-        }
+                Ok(())
+            },
+        )?;
+        check_stopped(stop)?;
         Ok(Self {
             data,
             groups,
             stamp: key,
+            active: None,
         })
     }
-    fn entry(&self, record: &[u8], kind: &str) -> Result<String> {
-        let (value, number) = record_value(record, kind)?;
-        if kind == "geosite" {
-            let prefix = match number {
-                0 => "keyword",
-                1 => "regexp",
-                2 => "domain",
-                3 => "full",
-                _ => return Err(invalid("Unknown GeoSite match type.")),
-            };
-            Ok(format!("{prefix}:{}", text(value)?))
-        } else {
-            let address = match value.len() {
-                4 => Ipv4Addr::from(<[u8; 4]>::try_from(value).unwrap()).to_string(),
-                16 => Ipv6Addr::from(<[u8; 16]>::try_from(value).unwrap()).to_string(),
-                _ => return Err(invalid("Invalid GeoIP address.")),
-            };
-            if number > if value.len() == 4 { 32 } else { 128 } {
-                return Err(invalid("Invalid GeoIP prefix."));
-            }
-            Ok(format!("{address}/{number}"))
-        }
-    }
-    fn page(&self, q: &Query, stop: &AtomicBool) -> Result<Value> {
+    fn page(&mut self, q: &Query, stop: &AtomicBool) -> Result<Value> {
+        check_stopped(stop)?;
         let needle = q.query.to_lowercase();
         let mut rows = Vec::new();
         let mut total = 0;
@@ -323,15 +297,23 @@ impl Index {
         };
         if let Some(g) = group {
             if q.kind == "geoip" {
-                let mut prefixes = Vec::with_capacity(g.count);
-                for (i, record) in g.records(&self.data).enumerate() {
-                    if i.is_multiple_of(1024) {
-                        check_stopped(stop)?;
-                    }
-                    let (bytes, bits) = record_value(record?, "geoip")?;
-                    prefixes.push(ip::Prefix::from_bytes(bytes, bits)?);
-                }
-                let mut page = ip::page(&prefixes, q, stop)?;
+                let id = g.range.start;
+                let mut page = if let Some((_, ranges)) =
+                    self.active.as_ref().filter(|(group, _)| *group == id)
+                {
+                    ranges.page(q, stop)?
+                } else {
+                    self.active = None;
+                    let prefixes = g.records(&self.data).map(|record| {
+                        let (bytes, bits) = dat::record(record?, "geoip", || check_stopped(stop))?;
+                        ip::Prefix::from_bytes(bytes, bits)
+                    });
+                    let ranges = ip::Ranges::prepare(prefixes, stop)?;
+                    let page = ranges.page(q, stop)?;
+                    check_stopped(stop)?;
+                    self.active = ranges.into_cache().map(|ranges| (id, ranges));
+                    page
+                };
                 page["version"] = json!(format!(
                     "{}:{}:{}",
                     self.stamp.bytes, self.stamp.modified, self.stamp.generation
@@ -355,7 +337,7 @@ impl Index {
                         continue;
                     }
                 }
-                let value = self.entry(record, &q.kind)?;
+                let value = domain_entry(record, stop)?;
                 if !needle.is_empty() && !value.to_lowercase().contains(&needle) {
                     continue;
                 }
@@ -609,12 +591,13 @@ fn load_page(
     let result = if !q.domain.is_empty() {
         crate::routing_diagnostics::geosite(root, &q.file, &q.domain, q.offset, q.limit, stop)?
     } else if !q.cidr.is_empty() {
-        ip::page(&[ip::Prefix::parse(&q.cidr)?], q, stop)?
+        ip::Ranges::prepare([ip::Prefix::parse(&q.cidr)], stop)?.page(q, stop)?
     } else {
         if index.as_ref().is_none_or(|i| i.stamp != *key) {
+            *index = None;
             *index = Some(Index::load(root, q, key.clone(), stop)?);
         }
-        index.as_ref().unwrap().page(q, stop)?
+        index.as_mut().unwrap().page(q, stop)?
     };
     if stamp(root, q, key.generation)? != *key {
         return Err(changed());
@@ -630,6 +613,7 @@ impl Drop for Browser {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::net::Ipv6Addr;
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     fn wire(n: u8, data: &[u8]) -> Vec<u8> {
         let mut result = vec![(n << 3) | 2];
@@ -771,7 +755,7 @@ mod tests {
     }
     #[test]
     fn lists_groups_and_exact_domain_types_attributes_and_pages() {
-        let i = index("geosite");
+        let mut i = index("geosite");
         let mut q = query("geosite");
         let stop = AtomicBool::new(false);
         assert_eq!(
@@ -810,7 +794,7 @@ mod tests {
     }
     #[test]
     fn shows_ipv4_ipv6_and_reversed_ranges_without_mutating_data() {
-        let i = index("geoip");
+        let mut i = index("geoip");
         let mut q = query("geoip");
         q.group = "test".into();
         let stop = AtomicBool::new(false);
@@ -824,8 +808,54 @@ mod tests {
         assert_eq!(bytes, i.data);
     }
     #[test]
+    fn geoip_pages_survive_search_and_inverse_but_not_file_replacement() {
+        let root = std::env::temp_dir().join(format!("wayrill-ip-cache-{}", std::process::id()));
+        fs::create_dir_all(&root).unwrap();
+        let mut q = query("geoip");
+        q.group = "TeSt".into();
+        let path = root.join(&q.file);
+        let data = dataset("geoip");
+        fs::write(&path, &data).unwrap();
+        let old = stamp(&root, &q, 0).unwrap();
+        let mut index = None;
+        let stop = AtomicBool::new(false);
+        let first = load_page(&root, &q, &old, &mut index, &stop).unwrap();
+        q.limit = 1;
+        for offset in [0, 1, 0] {
+            q.offset = offset;
+            let page = load_page(&root, &q, &old, &mut index, &stop).unwrap();
+            assert_eq!(page["rows"][0], first["rows"][offset]);
+            assert_eq!(page["total"], 2);
+        }
+        q.inverse = true;
+        let inverse = load_page(&root, &q, &old, &mut index, &stop).unwrap();
+        assert_eq!(inverse["total"], 152);
+        q.inverse = false;
+        q.query = "::".into();
+        let filtered = load_page(&root, &q, &old, &mut index, &stop).unwrap();
+        assert_eq!(filtered["rows"][0]["value"], "::1/128");
+        assert_eq!(filtered["total"], 1);
+        stop.store(true, Ordering::Relaxed);
+        assert!(load_page(&root, &q, &old, &mut index, &stop).is_err());
+        stop.store(false, Ordering::Relaxed);
+        // Same filename and length, new resource generation.
+        let mut replacement = data;
+        let byte = replacement
+            .windows(4)
+            .position(|ip| ip == [1, 2, 3, 4])
+            .unwrap();
+        replacement[byte] = 9;
+        fs::write(&path, replacement).unwrap();
+        let fresh = stamp(&root, &q, 1).unwrap();
+        q.query.clear();
+        let updated = load_page(&root, &q, &fresh, &mut index, &stop).unwrap();
+        assert_eq!(updated["rows"][0]["value"], "9.2.3.0/24");
+        fs::remove_file(path).unwrap();
+        fs::remove_dir(root).unwrap();
+    }
+    #[test]
     fn bounds_input_and_rejects_paths_unknown_groups_and_bad_prefixes() {
-        let i = index("geoip");
+        let mut i = index("geoip");
         let mut q = query("geoip");
         q.file = "../geoip.dat".into();
         assert!(q.validate().is_err());
@@ -837,7 +867,7 @@ mod tests {
         assert!(i.page(&q, &AtomicBool::new(false)).is_err());
         let mut bad = wire(1, &[1, 2, 3, 4]);
         bad.extend([16, 250, 1]);
-        assert!(i.entry(&bad, "geoip").is_err());
+        assert!(dat::record(&bad, "geoip", || Ok(())).is_err());
     }
     #[test]
     fn asynchronously_caches_pages_and_invalidates_on_file_generation() {

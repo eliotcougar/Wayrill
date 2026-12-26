@@ -1,10 +1,10 @@
 //! Canonical prefixes for a single native GeoIP/CIDR selector. Negation applies
 //! only to address families present in the set, like the pinned IPSet matcher.
-use super::{invalid, Query};
+use super::{check_stopped, invalid, Query};
 use serde_json::{json, Value};
 use std::{
     net::{IpAddr, Ipv4Addr, Ipv6Addr},
-    sync::atomic::{AtomicBool, Ordering},
+    sync::atomic::AtomicBool,
 };
 use wayrill_protocol::Result;
 
@@ -82,70 +82,86 @@ impl Prefix {
         format!("{address}/{}", self.bits)
     }
 }
-fn stopped(stop: &AtomicBool) -> Result<()> {
-    if stop.load(Ordering::Relaxed) {
-        Err(invalid("Resource browsing stopped."))
-    } else {
-        Ok(())
-    }
+type Interval = (u128, u128);
+
+// Keep IPv4 compact even on a machine browsing a multi-million-record DAT.
+#[derive(Default)]
+pub(super) struct Ranges {
+    v4: Vec<(u32, u32)>,
+    v6: Vec<Interval>,
 }
-fn intervals(
-    prefixes: &[Prefix],
-    width: u32,
-    inverse: bool,
-    stop: &AtomicBool,
-) -> Result<Vec<(u128, u128)>> {
-    let mut ranges: Vec<_> = prefixes
-        .iter()
-        .filter(|p| p.width == width)
-        .map(|p| p.interval())
-        .collect();
+
+fn merge<T: Copy + Ord + Into<u128>>(ranges: &mut Vec<(T, T)>, stop: &AtomicBool) -> Result<()> {
+    check_stopped(stop)?;
     ranges.sort_unstable();
-    let mut merged: Vec<(u128, u128)> = Vec::new();
-    for (i, (low, high)) in ranges.into_iter().enumerate() {
-        if i % 1024 == 0 {
-            stopped(stop)?;
+    let mut used = 0;
+    for i in 0..ranges.len() {
+        if i.is_multiple_of(1024) {
+            check_stopped(stop)?;
         }
-        if let Some(last) = merged.last_mut() {
-            if low <= last.1 || last.1.checked_add(1) == Some(low) {
-                last.1 = last.1.max(high);
+        let (low, high) = ranges[i];
+        if used > 0 {
+            let end = &mut ranges[used - 1].1;
+            if low.into() <= (*end).into().saturating_add(1) {
+                *end = high.max(*end);
                 continue;
             }
         }
-        merged.push((low, high));
+        ranges[used] = (low, high);
+        used += 1;
     }
-    if !inverse || merged.is_empty() {
-        return Ok(merged);
-    }
-    let max = if width == 32 {
-        u32::MAX as u128
-    } else {
-        u128::MAX
-    };
-    let mut result = Vec::new();
-    let mut next = 0;
-    for (low, high) in merged {
-        if next < low {
-            result.push((next, low - 1));
-        }
-        if high == max {
-            return Ok(result);
-        }
-        next = high + 1;
-    }
-    result.push((next, max));
-    Ok(result)
+    ranges.truncate(used);
+    Ok(())
 }
-pub(super) fn page(prefixes: &[Prefix], q: &Query, stop: &AtomicBool) -> Result<Value> {
-    let mut rows = Vec::new();
-    let mut total = 0usize;
-    let mut visited = 0usize;
-    let needle = q.query.to_lowercase();
-    for width in [32u32, 128] {
-        for (mut low, high) in intervals(prefixes, width, q.inverse, stop)? {
+
+impl Ranges {
+    pub(super) fn prepare(
+        prefixes: impl IntoIterator<Item = Result<Prefix>>,
+        stop: &AtomicBool,
+    ) -> Result<Self> {
+        let mut ranges = Self::default();
+        for (i, prefix) in prefixes.into_iter().enumerate() {
+            if i.is_multiple_of(1024) {
+                check_stopped(stop)?;
+            }
+            let prefix = prefix?;
+            let (low, high) = prefix.interval();
+            if prefix.width == 32 {
+                ranges
+                    .v4
+                    .push((u32::try_from(low).unwrap(), u32::try_from(high).unwrap()));
+            } else {
+                ranges.v6.push((low, high));
+            }
+        }
+        merge(&mut ranges.v4, stop)?;
+        merge(&mut ranges.v6, stop)?;
+        Ok(ranges)
+    }
+    pub(super) fn into_cache(mut self) -> Option<Self> {
+        const MAX_BYTES: usize = 8 * 1024 * 1024;
+        // Merging overlapping prefixes can leave a small result in a very
+        // large allocation. Budget the merged set, then release unused space.
+        if size_of_val(self.v4.as_slice()) + size_of_val(self.v6.as_slice()) > MAX_BYTES {
+            return None;
+        }
+        self.v4.shrink_to_fit();
+        self.v6.shrink_to_fit();
+        Some(self)
+    }
+    pub(super) fn page(&self, q: &Query, stop: &AtomicBool) -> Result<Value> {
+        check_stopped(stop)?;
+        let v4 = self.v4.iter().map(|&(a, b)| (u128::from(a), u128::from(b)));
+        let v6 = self.v6.iter().copied();
+        let intervals = selected(v4, 32, q.inverse).chain(selected(v6, 128, q.inverse));
+        let mut rows = Vec::new();
+        let mut total = 0usize;
+        let mut visited = 0usize;
+        let needle = q.query.to_lowercase();
+        for (width, mut low, high) in intervals {
             loop {
                 if visited.is_multiple_of(1024) {
-                    stopped(stop)?;
+                    check_stopped(stop)?;
                 }
                 visited += 1;
                 if visited > 4_000_000 {
@@ -156,22 +172,27 @@ pub(super) fn page(prefixes: &[Prefix], q: &Query, stop: &AtomicBool) -> Result<
                 let span = high.checked_sub(low).and_then(|n| n.checked_add(1));
                 let fit = span.map_or(128, |n| 127 - n.leading_zeros());
                 let host = low.trailing_zeros().min(width).min(fit);
-                let value = Prefix {
-                    address: low,
-                    width,
-                    bits: width - host,
-                }
-                .display();
-                if needle.is_empty() || value.to_lowercase().contains(&needle) {
-                    if total >= q.offset && rows.len() < q.limit {
-                        rows.push(json!({"value":value,"preview":value}));
-                    }
+                let visible = total >= q.offset && rows.len() < q.limit;
+                if !visible && needle.is_empty() {
                     total += 1;
+                } else {
+                    let value = Prefix {
+                        address: low,
+                        width,
+                        bits: width - host,
+                    }
+                    .display();
+                    if needle.is_empty() || value.contains(&needle) {
+                        if visible {
+                            rows.push(json!({"value":value,"preview":value}));
+                        }
+                        total += 1;
+                    }
                 }
-                if host == 128 {
+                let Some(step) = 1u128.checked_shl(host) else {
                     break;
-                }
-                let Some(next) = low.checked_add(1u128 << host) else {
+                };
+                let Some(next) = low.checked_add(step) else {
                     break;
                 };
                 if next > high {
@@ -180,10 +201,38 @@ pub(super) fn page(prefixes: &[Prefix], q: &Query, stop: &AtomicBool) -> Result<
                 low = next;
             }
         }
+        Ok(
+            json!({"ready":true,"total":total,"offset":q.offset,"limit":q.limit,"rows":rows,"group":null}),
+        )
     }
-    Ok(
-        json!({"ready":true,"total":total,"offset":q.offset,"limit":q.limit,"rows":rows,"group":null}),
-    )
+}
+
+// The complement is the gaps before, between and after the merged intervals.
+// No records in a family means no match for that family even under negation.
+fn selected(
+    ranges: impl Iterator<Item = Interval>,
+    width: u32,
+    inverse: bool,
+) -> impl Iterator<Item = (u32, u128, u128)> {
+    let max = if width == 32 {
+        u128::from(u32::MAX)
+    } else {
+        u128::MAX
+    };
+    let mut next = None;
+    ranges.map(Some).chain([None]).filter_map(move |range| {
+        if !inverse {
+            return range.map(|(a, b)| (width, a, b));
+        }
+        if let Some((low, high)) = range {
+            let start = next.unwrap_or(0);
+            next = high.checked_add(1);
+            (start < low).then(|| (width, start, low - 1))
+        } else {
+            next.filter(|&start| start <= max)
+                .map(|start| (width, start, max))
+        }
+    })
 }
 
 #[cfg(test)]
@@ -192,16 +241,22 @@ mod tests {
     fn preview(values: &[&str], inverse: bool) -> Value {
         let mut q = super::super::tests::query("geoip");
         q.inverse = inverse;
-        page(
-            &values
-                .iter()
-                .map(|s| Prefix::parse(s).unwrap())
-                .collect::<Vec<_>>(),
-            &q,
-            &AtomicBool::new(false),
-        )
-        .unwrap()
+        let stop = AtomicBool::new(false);
+        Ranges::prepare(values.iter().map(|s| Prefix::parse(s)), &stop)
+            .unwrap()
+            .page(&q, &stop)
+            .unwrap()
     }
+    #[test]
+    fn overlapping_records_fit_the_cache_after_merging() {
+        let stop = AtomicBool::new(false);
+        let prefix = Prefix::parse("::/0").unwrap();
+        let ranges = Ranges::prepare((0..=262_144).map(|_| Ok(prefix)), &stop).unwrap();
+        let cached = ranges.into_cache().unwrap();
+        assert_eq!(cached.v6, [(0, u128::MAX)]);
+        assert!(cached.v6.capacity() * size_of::<Interval>() <= 8 * 1024 * 1024);
+    }
+
     #[test]
     fn merges_masks_and_presents_the_actual_complement() {
         let p = preview(&["192.0.2.129/25", "192.0.2.1/25", "192.0.2.0/24"], false);

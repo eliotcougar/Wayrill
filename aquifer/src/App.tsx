@@ -34,7 +34,6 @@ import {
   redact,
   ruleConditions,
   unplacedOutbounds,
-  type RemoteView,
 } from './remoteModel';
 import { nodeSettings, replaceNodeSettings } from './nodeSettings';
 import { applyRoutingOutputs, retainRoutingOutputs, type RoutingOutput } from './routingOutputs';
@@ -46,13 +45,18 @@ import { withoutApiPlumbing, apiPlumbing, type ApiListener } from './apiPlumbing
 import { get } from './nativeProperties';
 import { compileRemote } from './remoteExport';
 import PrivateForwardingDialog from './PrivateForwardingDialog';
-import { addPrivateForwards, type PrivateForwarding } from './privateForwarding';
+import { addPrivateForwards } from './privateForwarding';
+import { saveRemoteDocument, type RemoteLayout } from './remoteDocument';
 import {
-  emptyLayout,
-  restoreRemoteDocument,
-  saveRemoteDocument,
-  type RemoteLayout,
-} from './remoteDocument';
+  bindTarget,
+  confirmDeployment,
+  emptyWorkspace,
+  newConfigurationFor,
+  openConfiguration,
+  remoteSource,
+  targetsServer,
+  type EditorDocument,
+} from './editorWorkspace';
 import {
   desktopAvailable,
   errorMessage,
@@ -112,8 +116,39 @@ export default function App({
   const [library, setLibrary] = useState<UserLibrary>(emptyLibrary);
   const [libraryReady, setLibraryReady] = useState(false),
     [libraryError, setLibraryError] = useState('');
-  const [users, setUsers] = useState<UserWorkspace | null>(null),
-    [usersBaseline, setUsersBaseline] = useState('');
+  const [configuration, setConfiguration] = useState(emptyWorkspace);
+  const { draft, source, documentSynced } = configuration;
+  const {
+    view,
+    users,
+    layout,
+    forwarding,
+    documentBaseline,
+    usersBaseline,
+    settingsDirty,
+    inlineDirty,
+  } = draft;
+  const shownNodes = layout.shown;
+  const snapshot = source?.snapshot;
+  const updateDraft = useCallback((change: Partial<EditorDocument>) => {
+    setConfiguration((current) => ({ ...current, draft: { ...current.draft, ...change } }));
+  }, []);
+  const setInlineDirty = useCallback(
+    (dirty: boolean) => updateDraft({ inlineDirty: dirty }),
+    [updateDraft],
+  );
+  const setUsers = (users: UserWorkspace) => updateDraft({ users });
+  const changeLayout = useCallback(
+    (change: Partial<RemoteLayout>) =>
+      setConfiguration((current) => ({
+        ...current,
+        draft: { ...current.draft, layout: { ...current.draft.layout, ...change } },
+      })),
+    [],
+  );
+  const showInLayout = (id: string) => {
+    if (!shownNodes.includes(id)) changeLayout({ shown: [...shownNodes, id] });
+  };
   const [usersDialog, setUsersDialog] = useState<{
     initial: UserSet | null;
     protocol?: UserProtocol;
@@ -148,12 +183,8 @@ export default function App({
   const [statusOpen, setStatusOpen] = useState(false);
   const [statusTarget, setStatusTarget] = useState('');
   const [deploymentOpen, setDeploymentOpen] = useState(false);
-  const [forwarding, setForwarding] = useState<PrivateForwarding>();
   const [forwardingOpen, setForwardingOpen] = useState(false);
-  const [sourceSession, setSourceSession] = useState('');
   const [statusError, setStatusError] = useState('');
-  const [snapshot, setSnapshot] = useState<ConfigSnapshot | null>(null),
-    [view, setView] = useState<RemoteView | null>(null);
   const [busy, setBusy] = useState(''),
     [error, setError] = useState(''),
     [selected, setSelected] = useState('');
@@ -174,27 +205,20 @@ export default function App({
   } | null>(null);
   const canvas = useRef<CanvasActions>(null);
   const [showStash, setShowStash] = useState(false);
-  const [shownNodes, setShownNodes] = useState<string[]>([]);
-  const [layout, setLayout] = useState<RemoteLayout>(emptyLayout);
-  const [documentBaseline, setDocumentBaseline] = useState('');
-  const [documentSynced, setDocumentSynced] = useState(false);
   const [chainRoot, setChainRoot] = useState<number | null>(null);
   const [setupError, setSetupError] = useState('');
   const [settingsId, setSettingsId] = useState('');
-  const [settingsDirty, setSettingsDirty] = useState(false);
-  const [inlineDirty, setInlineDirty] = useState(false);
   const [inlineRevision, setInlineRevision] = useState(0);
   const [filesOpen, setFilesOpen] = useState(true);
-  const [sourceLabel, setSourceLabel] = useState(''),
-    [generation, setGeneration] = useState(0);
+  const [generation, setGeneration] = useState(0);
   const requests = useRef({ sequence: 0, controller: null as AbortController | null }).current,
     fileInput = useRef<HTMLInputElement>(null);
   const activeServer = servers.find((item) => item.id === serverId);
   const activeProfile = sessions.find((item) => item.id === activeServer?.link.id);
   const activeSession = activeProfile?.issue ? undefined : activeProfile;
   const session = activeSession?.id ?? '';
-  const sourceHost =
-    activeServer && sourceSession === activeServer.link.id ? activeServer.link.host : undefined;
+  const bound = targetsServer(source, activeServer);
+  const sourceHost = bound ? activeServer?.link.host : undefined;
   const statusServer = servers.find((item) => item.id === statusTarget);
   const sshConfigured = !!inventory?.executable && !inventory.compatibilityError;
   const sshAvailable = sshConfigured && !inventoryLoading;
@@ -231,11 +255,8 @@ export default function App({
     return snapshot?.nginx && sourceHost ? withNginx(visible, snapshot.nginx, sourceHost) : visible;
   }, [view, users, compilation, snapshot?.nginx, sourceHost]);
   const documentText = useMemo(
-    () =>
-      view && users
-        ? saveRemoteDocument(view, users, { ...layout, shown: shownNodes }, forwarding)
-        : '',
-    [view, users, layout, shownNodes, forwarding],
+    () => (view && users ? saveRemoteDocument(view, users, layout, forwarding) : ''),
+    [view, users, layout, forwarding],
   );
   const documentDirty = !!documentBaseline && documentText !== documentBaseline;
   const usersDirty = !!users && stable(users) !== usersBaseline;
@@ -268,7 +289,7 @@ export default function App({
   const visibleNodeIds = new Set(canvasView?.nodes.map((node) => node.id));
   const showGraphNode = (id: string) => {
     if (!selectNode(id)) return;
-    setShownNodes((current) => (current.includes(id) ? current : [...current, id]));
+    showInLayout(id);
     setShowStash(false);
     canvas.current?.focus(id);
   };
@@ -288,15 +309,13 @@ export default function App({
       setError(errorMessage(reason));
     }
   };
-  const disconnectSet = (id: string, inbound: number) =>
-    setUsers((current) =>
-      current
-        ? {
-            ...current,
-            bindings: current.bindings.filter((b) => b.set !== id || b.inbound !== inbound),
-          }
-        : current,
-    );
+  const disconnectSet = (id: string, inbound: number) => {
+    if (users)
+      setUsers({
+        ...users,
+        bindings: users.bindings.filter((b) => b.set !== id || b.inbound !== inbound),
+      });
+  };
 
   const acceptInventory = useCallback((result: SessionInventory) => {
     setInventory(result);
@@ -369,71 +388,26 @@ export default function App({
       setError(errorMessage(reason));
     }
   };
-  const present = (result: ConfigSnapshot, label: string, origin = '') => {
-    setSourceSession(origin);
+  const resetDocumentUI = () => {
     setDeploymentOpen(false);
-    setSettingsDirty(false);
-    setInlineDirty(false);
     setSettingsId('');
-    setShownNodes([]);
-    setLayout(emptyLayout());
-    setDocumentBaseline('');
-    setDocumentSynced(false);
     setChainRoot(null);
     setShowStash(false);
-    setDiscoveryNote('');
-    setSnapshot(result);
-    setSourceLabel(label);
+    setUsersDialog(null);
     setSelected('');
-    setShowConfig(false);
     setReveal(false);
-    setNoticesOpen(false);
     setPoolCacheError('');
-    setForwarding(undefined);
     setForwardingOpen(false);
-    setFilesOpen(false);
+    setDiscoveryNote('');
     setGeneration((current) => current + 1);
-    try {
-      let nextView = remoteView(result.text);
-      let workspace = createUserWorkspace(nextView.original, library);
-      let nextLayout = emptyLayout();
-      let nextForwarding: PrivateForwarding | undefined;
-      if (typeof result.companion?.text === 'string') {
-        try {
-          const restored = restoreRemoteDocument(result.text, result.companion.text);
-          nextView = restored.view;
-          workspace = restored.users;
-          nextLayout = restored.layout;
-          nextForwarding = restored.forwarding;
-          setDocumentSynced(true);
-        } catch (reason) {
-          setNoticesOpen(true);
-          nextView.notices.push(
-            'Wayrill file ignored: ' +
-              errorMessage(reason) +
-              ' Loaded the Xray configuration instead.',
-          );
-        }
-      }
-      if (result.companion?.error) {
-        setNoticesOpen(true);
-        nextView.notices.push('Wayrill file: ' + result.companion.error);
-      }
-      setLayout(nextLayout);
-      setShownNodes(nextLayout.shown);
-      setDocumentBaseline(saveRemoteDocument(nextView, workspace, nextLayout, nextForwarding));
-      setForwarding(nextForwarding);
-      setView(nextView);
-      setUsers(workspace);
-      setUsersBaseline(stable(workspace));
-      setError('');
-    } catch (reason) {
-      setView(null);
-      setUsers(null);
-      setUsersBaseline('');
-      setShowConfig(true);
-      setError('Graph conversion: ' + errorMessage(reason));
-    }
+  };
+  const present = ({ workspace, notices, error }: ReturnType<typeof openConfiguration>) => {
+    resetDocumentUI();
+    setConfiguration(workspace);
+    setFilesOpen(false);
+    setNoticesOpen(notices);
+    setShowConfig(!!error);
+    setError(error);
   };
   const cacheObserved = (server: SavedSession | undefined, result: ConfigSnapshot) => {
     if (!server || !desktopAvailable || client !== nativeClient) return;
@@ -470,7 +444,7 @@ export default function App({
     setBusy('Reading configuration');
     const result = await client.read(target.link.id, filename, signal);
     if (!isCurrentRequest(token, signal)) return;
-    present(result, target.name, target.link.id);
+    present(openConfiguration(remoteSource(target, result), library));
     cacheObserved(target.link, result);
   };
   const connect = async (target = activeServer) => {
@@ -494,7 +468,7 @@ export default function App({
       // Reopening a card uses its preferred file. Refreshing an open graph
       // reads the same file, even if a different default was detected earlier.
       const filename =
-        snapshot && sourceSession === target.link.id ? snapshot.path : target.configPath;
+        snapshot && targetsServer(source, target) ? snapshot.path : target.configPath;
       if (filename) {
         setPath(filename);
         await read(target, filename, token, signal);
@@ -626,62 +600,39 @@ export default function App({
     requests.controller?.abort();
     setStatusError('Status check cancelled.');
   };
-  const clear = () => {
-    requests.controller?.abort();
-    requests.controller = null;
-    requests.sequence++;
+  const resetServer = () => {
     setDiscovery(null);
     setDiscoveryNote('');
-    setPoolCacheError('');
     setStatus(null);
     setStatusOpen(false);
     setStatusTarget('');
     setStatusError('');
-    setPath(DEFAULT_CONFIG_PATH);
-    setSnapshot(null);
-    setSourceSession('');
-    setDeploymentOpen(false);
-    setForwarding(undefined);
-    setForwardingOpen(false);
-    setView(null);
-    setLayout(emptyLayout());
-    setDocumentBaseline('');
-    setDocumentSynced(false);
-    setUsers(null);
-    setUsersBaseline('');
-    setSettingsDirty(false);
-    setInlineDirty(false);
-    setSettingsId('');
-    setShownNodes([]);
-    setChainRoot(null);
-    setShowStash(false);
-    setUsersDialog(null);
-    setSelected('');
-    setError('');
-    setReveal(false);
-    setShowConfig(false);
-    setSourceLabel('');
-    setFilesOpen(true);
-    setQuery('');
   };
   const disconnect = async (nextServerId?: string) => {
-    const keepLocalDraft = nextServerId !== undefined && !!view && !sourceSession;
+    const keepLocalDraft = nextServerId !== undefined && !!view && !source?.server;
     if (!keepLocalDraft && !mayReplaceDraft()) return;
+    const { token, signal } = beginRequest();
     setBusy('Disconnecting');
     try {
       await client.disconnect();
-      if (keepLocalDraft) {
-        setDiscovery(null);
-        setStatus(null);
-        setStatusOpen(false);
-      } else clear();
+      if (!isCurrentRequest(token, signal)) return;
+      resetServer();
+      if (!keepLocalDraft) {
+        resetDocumentUI();
+        setConfiguration(emptyWorkspace());
+        setError('');
+        setShowConfig(false);
+        setNoticesOpen(false);
+        setFilesOpen(true);
+        setQuery('');
+      }
       setServerId(nextServerId ?? '');
       const nextServer = servers.find(({ id }) => id === nextServerId);
       setPath(nextServer?.configPath || DEFAULT_CONFIG_PATH);
     } catch (reason) {
-      setError(errorMessage(reason));
+      if (isCurrentRequest(token, signal)) setError(errorMessage(reason));
     } finally {
-      setBusy('');
+      finishRequest(token);
     }
   };
   const configure = async (action: () => Promise<SessionInventory | null>) => {
@@ -716,7 +667,15 @@ export default function App({
       const text = new TextDecoder('utf-8', { fatal: true }).decode(bytes);
       if (!isCurrentRequest(token, signal)) return;
       setDiscovery(null);
-      present({ text, path: file.name, bytes: file.size, sha256: '' }, 'Local file');
+      present(
+        openConfiguration(
+          {
+            snapshot: { text, path: file.name, bytes: file.size, sha256: '' },
+            label: 'Local file',
+          },
+          library,
+        ),
+      );
     } catch {
       if (isCurrentRequest(token, signal)) setError('This file could not be read as UTF-8 JSON.');
     } finally {
@@ -752,8 +711,7 @@ export default function App({
         });
     }
     if (next !== view) {
-      setView(next);
-      setSettingsDirty(true);
+      updateDraft({ view: next, settingsDirty: true });
     }
     setSettingsId('');
     setInlineDirty(false);
@@ -788,7 +746,7 @@ export default function App({
   const canRead = !!session && sshAvailable && !blocked;
   const canDeploy =
     canRead &&
-    sourceSession === session &&
+    bound &&
     /^[a-f0-9]{64}$/.test(snapshot?.sha256 ?? '') &&
     !!compilation &&
     !compilation.errors.length;
@@ -857,33 +815,13 @@ export default function App({
         ),
       );
       const workspace = createUserWorkspace(view.original, library, credentials);
-      setUsers(workspace);
-      setUsersBaseline(stable(workspace));
+      updateDraft({ users: workspace, usersBaseline: stable(workspace) });
     }
   };
   const newConfiguration = () => {
     if (!mayReplaceDraft()) return;
-    const next = remoteView('{}');
-    const workspace = createUserWorkspace(next.original, library);
-    if (sourceSession && snapshot) {
-      setView(next);
-      setForwarding(undefined);
-      setUsers(workspace);
-      setUsersBaseline(stable(workspace));
-      setLayout(emptyLayout());
-      setShownNodes([]);
-      setSettingsDirty(true);
-      setInlineDirty(false);
-      setSettingsId('');
-      setChainRoot(null);
-      setShowStash(false);
-      setSelected('');
-      setShowConfig(false);
-      setGeneration((current) => current + 1);
-    } else {
-      clear();
-      present({ text: '{}', path: 'new-config.json', bytes: 2, sha256: '' }, 'New configuration');
-    }
+    if (!source?.server) resetServer();
+    present(newConfigurationFor(source, library));
   };
   const addLibraryNode = (entry: string, position?: { x: number; y: number }) => {
     if (!view || !discardInline()) return;
@@ -893,20 +831,12 @@ export default function App({
     }
     try {
       const result = createRemoteNode(view, entry);
-      setView(result.view);
+      if (result.view !== view) updateDraft({ view: result.view, settingsDirty: true });
       if (!view.nodes.some((node) => node.id === result.id)) {
         const point = position ?? canvas.current?.placement();
-        if (point)
-          setLayout((current) => ({
-            ...current,
-            positions: { ...current.positions, [result.id]: point },
-          }));
+        if (point) changeLayout({ positions: { ...layout.positions, [result.id]: point } });
       }
-      if (result.view !== view) setSettingsDirty(true);
-      if (!visibleNodeIds.has(result.id))
-        setShownNodes((current) =>
-          current.includes(result.id) ? current : [...current, result.id],
-        );
+      if (!visibleNodeIds.has(result.id)) showInLayout(result.id);
       setSelected(result.id);
       setShowConfig(false);
       setPropertiesVisible(true);
@@ -920,12 +850,13 @@ export default function App({
     }
   };
   const prepareDeployment = async () => {
-    if (!discardInline() || !compilation || compilation.errors.length || !canRead) return;
-    if (sourceSession === session && snapshot?.sha256) {
+    if (!activeServer || !discardInline() || !compilation || compilation.errors.length || !canRead)
+      return;
+    if (canDeploy) {
       setDeploymentOpen(true);
       return;
     }
-    if (sourceSession) return;
+    if (source?.server || !session) return;
     const filename = path.trim();
     if (!filename.startsWith('/')) {
       setError('Enter an absolute remote configuration path.');
@@ -936,10 +867,7 @@ export default function App({
     try {
       const target = await client.read(session, filename, signal);
       if (!isCurrentRequest(token, signal)) return;
-      setSnapshot(target);
-      setSourceSession(session);
-      setSourceLabel(activeServer?.name ?? 'Remote server');
-      setDocumentSynced(false);
+      setConfiguration((current) => bindTarget(current, activeServer, target));
       setDeploymentOpen(true);
       setError('');
     } catch (reason) {
@@ -949,18 +877,24 @@ export default function App({
     }
   };
   const canPrepareDeployment =
-    canDeploy || (canRead && !sourceSession && !!compilation && !compilation.errors.length);
+    canDeploy || (canRead && !source?.server && !!compilation && !compilation.errors.length);
   const loadExample = (config: Record<string, unknown> = demoConfig) => {
     if (!mayReplaceDraft()) return;
-    clear();
+    resetServer();
+    setQuery('');
     present(
-      {
-        text: JSON.stringify(config, null, 2),
-        path: 'example-server.json',
-        sha256: '',
-        bytes: 0,
-      },
-      'Example',
+      openConfiguration(
+        {
+          snapshot: {
+            text: JSON.stringify(config, null, 2),
+            path: 'example-server.json',
+            sha256: '',
+            bytes: 0,
+          },
+          label: 'Example',
+        },
+        library,
+      ),
     );
   };
   const findNodes = () => {
@@ -1113,10 +1047,7 @@ export default function App({
               action: () => void refreshServers(),
             }
           : {
-              label:
-                session && snapshot && sourceSession === session
-                  ? 'Refresh from server'
-                  : 'Read server',
+              label: session && snapshot && bound ? 'Refresh from server' : 'Read server',
               shortcut: 'Ctrl+R',
               disabled: !canRead,
               action: () => void connect(),
@@ -1267,9 +1198,7 @@ export default function App({
               }}
             >
               <RefreshCw size={16} />
-              {session && snapshot && sourceSession === session
-                ? 'Refresh from server'
-                : 'Read server'}
+              {session && snapshot && bound ? 'Refresh from server' : 'Read server'}
             </button>
             <button
               className="secondary-button status-open"
@@ -1448,7 +1377,7 @@ export default function App({
             </div>
             <div className="graph-heading">
               <strong>
-                {snapshot ? sourceLabel : (activeServer?.name ?? 'Remote configuration')}
+                {source ? source.label : (activeServer?.name ?? 'Remote configuration')}
               </strong>
               <span title={snapshot?.path}>
                 {snapshot?.path ?? (activeServer ? sessionAddress(activeServer.link) : undefined)}
@@ -1520,7 +1449,7 @@ export default function App({
               <RemoteCanvas
                 view={canvasView}
                 layout={layout}
-                onLayout={(change) => setLayout((current) => ({ ...current, ...change }))}
+                onLayout={changeLayout}
                 ref={canvas}
                 mode={mode}
                 onEdit={openNode}
@@ -1772,13 +1701,9 @@ export default function App({
       <footer className="app-footer">
         <span>
           <ShieldCheck size={14} />
-          {settingsDirty || usersDirty || documentDirty || inlineDirty
-            ? 'Local draft'
-            : snapshot
-              ? 'Configuration snapshot'
-              : 'Ready'}
+          {draftDirty ? 'Local draft' : snapshot ? 'Configuration snapshot' : 'Ready'}
         </span>
-        <span>{sourceLabel || 'SSH / SFTP'}</span>
+        <span>{source?.label || 'SSH / SFTP'}</span>
         {snapshot?.sha256 && (
           <span className="snapshot-hash" title={snapshot.sha256}>
             SHA-256 {snapshot.sha256.slice(0, 12)}
@@ -1837,84 +1762,62 @@ export default function App({
           initial={forwarding}
           onSave={(plan) => {
             if (plan) addPrivateForwards(compileRemote(view, users).config, plan);
-            setForwarding(plan);
+            updateDraft({ forwarding: plan });
             setForwardingOpen(false);
           }}
           onClose={() => setForwardingOpen(false)}
         />
       )}
-      {deploymentOpen &&
-        snapshot &&
-        compilation &&
-        activeServer &&
-        activeSession &&
-        sourceSession === session && (
-          <ConfigDeploymentDialog
-            key={session}
-            client={client}
-            sessionId={session}
-            server={activeServer.name}
-            path={snapshot.path}
-            expectedSha256={snapshot.sha256}
-            configText={deploymentConfigText}
-            wayrillText={documentText}
-            wayrillPath={snapshot.companion?.path}
-            expectedWayrillSha256={snapshot.companion?.sha256 ?? null}
-            companionAvailable={!snapshot.companion?.error}
-            configChanged={!jsonEqual(compilation.config, sourceJson)}
-            services={
-              (discovery?.files.find((file) => file.path === snapshot.path)?.services ??
-                (statusTarget === serverId &&
-                  status?.xray.services.map((service) => service.name))) || ['xray.service']
-            }
-            changed={serverDraftChanged}
-            onApplied={(sha256, wayrillSha256, installed) => {
-              if (installed) {
-                const document = installed.companion?.text;
-                if (document !== undefined) {
-                  const baseline = restoreRemoteDocument(installed.text, document);
-                  setUsersBaseline(stable(baseline.users));
-                }
-                setDocumentBaseline(document ?? '');
-                setDocumentSynced(document !== undefined);
-                setSnapshot(installed);
-                cacheObserved(activeSession, installed);
-                return;
-              }
-              const text = deploymentConfigText;
-              const applied = {
-                path: snapshot.path,
-                nginx: snapshot.nginx,
-                text,
-                sha256,
-                bytes: new TextEncoder().encode(text).length,
-                companion: {
-                  path:
-                    snapshot.companion?.path ??
-                    snapshot.path.replace(/\.[^/.]+$/, '') + '.wayrill.json',
-                  text: documentText,
-                  sha256: wayrillSha256,
-                },
-              };
-              setSnapshot(applied);
-              cacheObserved(activeSession, applied);
-              setDocumentBaseline(documentText);
-              setDocumentSynced(true);
-              setSettingsDirty(false);
-              setInlineDirty(false);
-              if (users) setUsersBaseline(stable(users));
-            }}
-            onClose={() => setDeploymentOpen(false)}
-          />
-        )}
+      {deploymentOpen && snapshot && compilation && activeServer && activeSession && bound && (
+        <ConfigDeploymentDialog
+          key={session}
+          client={client}
+          sessionId={session}
+          server={activeServer.name}
+          path={snapshot.path}
+          expectedSha256={snapshot.sha256}
+          configText={deploymentConfigText}
+          wayrillText={documentText}
+          wayrillPath={snapshot.companion?.path}
+          expectedWayrillSha256={snapshot.companion?.sha256 ?? null}
+          companionAvailable={!snapshot.companion?.error}
+          configChanged={!jsonEqual(compilation.config, sourceJson)}
+          services={
+            (discovery?.files.find((file) => file.path === snapshot.path)?.services ??
+              (statusTarget === serverId &&
+                status?.xray.services.map((service) => service.name))) || ['xray.service']
+          }
+          changed={serverDraftChanged}
+          onApplied={(sha256, wayrillSha256, installed) => {
+            const text = deploymentConfigText;
+            const applied = installed ?? {
+              path: snapshot.path,
+              nginx: snapshot.nginx,
+              text,
+              sha256,
+              bytes: new TextEncoder().encode(text).length,
+              companion: {
+                path:
+                  snapshot.companion?.path ??
+                  snapshot.path.replace(/\.[^/.]+$/, '') + '.wayrill.json',
+                text: documentText,
+                sha256: wayrillSha256,
+              },
+            };
+            const confirmed = confirmDeployment(configuration, applied, !installed);
+            setConfiguration((current) => (current === configuration ? confirmed : current));
+            cacheObserved(activeSession, applied);
+          }}
+          onClose={() => setDeploymentOpen(false)}
+        />
+      )}
       {view && showStash && (
         <RemoteStash
           view={view}
           visible={visibleNodeIds}
           canAdd={discardInline}
           onAdd={(next) => {
-            setView(next);
-            setSettingsDirty(true);
+            updateDraft({ view: next, settingsDirty: true });
           }}
           onEdit={(id) => {
             if (discardInline()) setSettingsId(id);
@@ -1937,8 +1840,7 @@ export default function App({
                 view,
                 remoteView(JSON.stringify(applyChain(view.original, outbounds))),
               );
-              setView(next);
-              setSettingsDirty(true);
+              updateDraft({ view: next, settingsDirty: true });
             }
             setChainRoot(null);
           }}

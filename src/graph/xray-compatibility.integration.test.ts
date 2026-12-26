@@ -185,7 +185,7 @@ const cases: { name: string; kind?: NodeKind; settings: Record<string, SettingVa
   {
     name: 'vless-tls-pinning',
     settings: {
-      pinnedPeerCertSha256: 'AA'.repeat(32),
+      pinnedPeerCertSha256: ['AA'.repeat(32), 'bb'.repeat(32)].join(','),
       verifyPeerCertByName: 'www.example.net',
       tlsMinVersion: '1.2',
       tlsMaxVersion: '1.3',

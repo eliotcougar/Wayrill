@@ -30,6 +30,9 @@
     "./StashOutboundPicker": "./src/StashOutboundPicker.tsx",
     "./browserTestSetup": "./src/browserTestSetup.ts"
   },
+  "dependencies": {
+    "@wayrill/core": "*"
+  },
   "peerDependencies": {
     "@tauri-apps/api": "^2.13.0",
     "react": "^19.3.0",

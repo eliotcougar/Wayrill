@@ -89,7 +89,8 @@ import XrayImportDialog from './components/XrayImportDialog';
 import SystemCaptureSettings from './components/SystemCaptureSettings';
 import Inspector from './components/Inspector';
 import { TagGraphContext } from './components/TagReferencePicker';
-import MenuBar, { type Menu } from './components/MenuBar';
+import { commandMenu, commandScope, editorShortcut } from './editorCommands';
+import MenuBar from './components/MenuBar';
 import NodePalette from './components/NodePalette';
 import RuleNode from './components/RuleNode';
 import { OutboundInterfacesContext, useOutboundInterfaces } from './outboundInterfaces';
@@ -211,6 +212,7 @@ export default function App(props: AppProps) {
 }
 
 function GraphEditor({ layer, simulation }: AppProps) {
+  const standalone = !layer && !simulation;
   const [savingLayer, setSavingLayer] = useState(false);
   const layerOperation = useRef(false);
   const theme = useTheme();
@@ -228,7 +230,7 @@ function GraphEditor({ layer, simulation }: AppProps) {
   const stash = useStash((layer ?? simulation)?.stash, closeHandoff);
   const { runtime, session } = useRuntime();
   const poolStatus = usePoolStatus(
-    !layer && runtime.connected && runtime.capabilities.includes('pool.managed'),
+    standalone && runtime.connected && runtime.capabilities.includes('pool.managed'),
     poolOpen === 'connect',
   );
   const poolConnection = poolStatus.status?.connection;
@@ -341,9 +343,13 @@ function GraphEditor({ layer, simulation }: AppProps) {
   const [defaultsSection, setDefaultsSection] = useState<string | undefined>();
   const [windowsCaptureOpen, setWindowsCaptureOpen] = useState<boolean | 'applied'>(false);
   const [connectionRequest, setConnectionRequest] = useState<ConnectionRequest | null>(null);
-  const [editingNodeId, setEditingNodeId] = useState<string | null>(null);
-  const [editingGraph, setEditingGraph] = useState<GraphState | null>(null);
-  const [editorInitialTab, setEditorInitialTab] = useState<'log' | 'export' | undefined>();
+  const [nodeSession, setNodeSession] = useState<{
+    nodeId: string;
+    base: GraphState;
+    tab?: 'log' | 'export';
+    focus?: DiagnosticFocusRequest;
+  } | null>(null);
+  const editingGraph = nodeSession?.base;
   const [diagnosticFocus, setDiagnosticFocus] = useState<DiagnosticFocusRequest | null>(null);
   const graphCheckTrigger = useRef<HTMLButtonElement>(null);
   const runtimeTrigger = useRef<HTMLButtonElement>(null);
@@ -365,24 +371,17 @@ function GraphEditor({ layer, simulation }: AppProps) {
       cancelled = true;
     };
   }, [portIssue, flow, inspectorVisible]);
-  const editingNode = editingGraph?.nodes.find((node) => node.id === editingNodeId);
+  const editingNode = editingGraph?.nodes.find((node) => node.id === nodeSession?.nodeId);
   const editorActions = useRef(editor);
   editorActions.current = editor;
   const openNodeEditor = useCallback((id: string, tab?: 'log' | 'export') => {
     const editor = editorActions.current;
-    setEditorInitialTab(tab);
     setDiagnosticFocus(null);
     editor.selectNode(id);
-    setEditingGraph(editor.getGraph());
     setSpaceHeld(false);
-    setEditingNodeId(id);
+    setNodeSession({ nodeId: id, base: editor.getGraph(), tab });
   }, []);
-  const closeNodeEditor = () => {
-    setEditingNodeId(null);
-    setEditingGraph(null);
-    setEditorInitialTab(undefined);
-    setDiagnosticFocus(null);
-  };
+  const closeNodeEditor = () => setNodeSession(null);
   const requireGraphSave = (accepted: boolean) => {
     if (!accepted)
       throw new Error(
@@ -414,9 +413,12 @@ function GraphEditor({ layer, simulation }: AppProps) {
       setDiagnosticFocus(null);
       setPortIssue({ ...issue });
     } else if (hasNodeEditor(node.data)) {
-      setDiagnosticFocus({ issue, surface: 'editor', returnFocus });
-      setEditingGraph(editor.getGraph());
-      setEditingNodeId(node.id);
+      setDiagnosticFocus(null);
+      setNodeSession({
+        nodeId: node.id,
+        base: editor.getGraph(),
+        focus: { issue, surface: 'editor', returnFocus },
+      });
     } else setDiagnosticFocus({ issue, surface: 'inspector' });
   };
   const [feedback, setFeedback] = useState<{
@@ -433,7 +435,7 @@ function GraphEditor({ layer, simulation }: AppProps) {
     if (notice) notify(notice, true);
   }, [editor.storageReady, stash.ready, notify]);
   const companionRule = useCompanionRuleRequest(
-    !layer && editor.storageReady && stash.ready && !graphBlocked,
+    standalone && editor.storageReady && stash.ready && !graphBlocked,
   );
   useEffect(() => {
     if (companionRule.error) notify(companionRule.error, true);
@@ -581,7 +583,7 @@ function GraphEditor({ layer, simulation }: AppProps) {
     subscriptionMaintenance.appliedRevision,
     subscriptionMaintenance.appliedSourceHash,
   );
-  const managed = !!poolConnection && !layer && !simulation;
+  const managed = !!poolConnection && standalone;
   const poolEditor = useManagedPoolGraph(
     editor,
     appliedGraph,
@@ -682,13 +684,14 @@ function GraphEditor({ layer, simulation }: AppProps) {
     notify(message, true);
   };
   useQuickSwitch({
+    standalone,
     graph: editor.graph,
     stash: stash.stash,
     enabled:
       editor.storageReady &&
       stash.ready &&
       !graphBlocked &&
-      !editingNodeId &&
+      !nodeSession &&
       !stashOpen &&
       !connectionRequest &&
       !deletingSelection &&
@@ -989,61 +992,58 @@ function GraphEditor({ layer, simulation }: AppProps) {
       .sort((a, b) => a.id.localeCompare(b.id));
   }, [editor.graph.edges, executionGraph.nodes]);
 
+  const localEdit = commandScope(standalone, graphBlocked);
+  const desktop = commandScope(standalone);
+  const edit = commandScope(true, graphBlocked);
+  const canvasCommand = commandScope(true);
+  const show = (open: (value: boolean) => void) => () => {
+    setSpaceHeld(false);
+    open(true);
+  };
+  const serviceAvailable = desktopServiceAvailable();
+  const storagePending = !stash.ready || !editor.storageReady;
+  const commands = {
+    open: localEdit('Open graph…', () => fileInput.current?.click(), { shortcut: 'Ctrl+O' }),
+    save: layer
+      ? edit('Save layer', () => void saveLayer(), { shortcut: 'Ctrl+S' })
+      : localEdit('Export graph…', () => void exportGraph(), { shortcut: 'Ctrl+S' }),
+    undo: edit('Undo', editor.undo, { shortcut: 'Ctrl+Z', disabled: !editor.canUndo }),
+    redo: edit('Redo', editor.redo, { shortcut: 'Ctrl+Shift+Z', disabled: !editor.canRedo }),
+    duplicate: edit('Duplicate selection', duplicateSelected, {
+      shortcut: 'Ctrl+D',
+      disabled: !editor.canDuplicate,
+    }),
+    remove: edit('Delete selection', deleteSelection, {
+      shortcut: 'Del',
+      disabled: !selectedCount,
+    }),
+    selectAll: edit('Select all nodes', editor.selectAll, { shortcut: 'Ctrl+A' }),
+    fit: canvasCommand('Fit graph', fit, { shortcut: 'F' }),
+    zoomIn: canvasCommand('Zoom in', () => void flow.zoomIn({ duration: 150 })),
+    zoomOut: canvasCommand('Zoom out', () => void flow.zoomOut({ duration: 150 })),
+    addNode: edit('Add node…', showNodeLibrary, { shortcut: 'N' }),
+    connect: edit('Add connection…', newConnection),
+    check: commandScope(!layer, graphBlocked)('Check graph', () => setDialog('validation')),
+    select: edit('Select', () => setMode('select'), { shortcut: 'V' }),
+    pan: edit('Pan', () => setMode('pan'), { shortcut: 'H' }),
+    holdPan: edit('Pan canvas', () => setSpaceHeld(true)),
+    stash: edit('Configuration stash / import…', () => openStash()),
+    traffic: desktop('Traffic statistics…', show(setTrafficOpen)),
+    status: desktop('Status…', () => setRuntimeOpen(true)),
+    help: localEdit('Keyboard & canvas', () => setDialog('help'), { shortcut: '?' }),
+  };
   useEffect(() => {
     const keydown = (event: KeyboardEvent) => {
-      // Modal dialogs own the keyboard, including dialogs added after this handler.
       if (
         event.defaultPrevented ||
-        graphBlocked ||
         nodeContext ||
-        document.querySelector('dialog[open]')
+        document.querySelector('dialog[open], [role="menu"]')
       )
         return;
-      const target = event.target;
-      if (!(target instanceof Element)) return;
-      const typing = target.closest('input,textarea,select,[contenteditable="true"]');
-      const key = event.key.toLowerCase();
-      const control = event.ctrlKey || event.metaKey;
-      if (control && key === 's') {
-        event.preventDefault();
-        if (layer) void saveLayer();
-        else void exportGraph();
-        return;
-      }
-      if (control && key === 'o') {
-        event.preventDefault();
-        if (!layer) fileInput.current?.click();
-        return;
-      }
-      if (typing) return;
-      if (control && key === 'z') {
-        event.preventDefault();
-        if (event.shiftKey) editor.redo();
-        else editor.undo();
-      } else if (control && key === 'y') {
-        event.preventDefault();
-        editor.redo();
-      } else if (control && key === 'd') {
-        event.preventDefault();
-        duplicateSelected();
-      } else if (control && key === 'a') {
-        event.preventDefault();
-        editor.selectAll();
-      } else if (key === 'delete' || key === 'backspace') {
-        event.preventDefault();
-        deleteSelection();
-      } else if (key === ' ' && target.tagName !== 'BUTTON') {
-        event.preventDefault();
-        setSpaceHeld(true);
-      } else if (!control && key === 'f') {
-        event.preventDefault();
-        fit();
-      } else if (!control && key === 'n') {
-        event.preventDefault();
-        showNodeLibrary();
-      } else if (!control && key === 'v') setMode('select');
-      else if (!control && key === 'h') setMode('pan');
-      else if (key === '?') setDialog('help');
+      const id = editorShortcut(event);
+      if (!id) return;
+      event.preventDefault();
+      commands[id].action();
     };
     const keyup = (event: KeyboardEvent) => {
       if (event.key === ' ') setSpaceHeld(false);
@@ -1059,275 +1059,129 @@ function GraphEditor({ layer, simulation }: AppProps) {
     };
   });
 
-  const menus: Menu[] = [
-    {
-      label: 'File',
-      items: [
-        {
-          label: 'New graph',
-          action: () => {
-            loadGraph({ name: 'Untitled graph', nodes: [], edges: [] });
-            notify('New graph. Undo restores your previous workspace.');
-          },
-        },
-        {
-          label: 'Open graph…',
-          shortcut: 'Ctrl+O',
-          action: () => fileInput.current?.click(),
-        },
-        {
-          label: 'Export graph…',
-          shortcut: 'Ctrl+S',
-          action: () => void exportGraph(),
-        },
-        {
-          label: 'Export graph to Pool…',
-          disabled: !desktopServiceAvailable() || !stash.ready || !editor.storageReady,
-          action: () => setPoolOpen('graph'),
-        },
-        {
-          label: 'Export Stash layer to Pool…',
-          disabled: !desktopServiceAvailable() || !stash.ready,
-          action: () => setPoolOpen('stash'),
-        },
-        {
-          label: 'Back up…',
-          disabled: !stash.ready || !editor.storageReady,
-          action: () => setBackupOpen({ mode: 'create' }),
-        },
-        {
-          label: 'Restore backup…',
-          disabled: !stash.ready || !editor.storageReady,
-          action: () => setBackupOpen({ mode: 'restore' }),
-        },
-        { label: 'Configuration stash / import…', action: () => openStash() },
-        {
-          label: 'Import Xray config as graph…',
-          action: () => setXrayImportOpen(true),
-        },
-        {
-          label: 'Export Xray configuration…',
-          action: () => void exportXray(),
-        },
-        { label: '', separator: true },
-        {
-          label: 'Load Example',
-          items: bundledExamples.flatMap((example, index) => [
-            ...(index > 0 && example.category !== bundledExamples[index - 1].category
-              ? [{ label: '', separator: true }]
-              : []),
-            {
-              label: example.label,
-              action: () => {
-                if (loadGraph(example.create())) notify(example.message);
+  const menus = [
+    ...(standalone
+      ? [
+          commandMenu(
+            'File',
+            [
+              localEdit('New graph', () => {
+                if (loadGraph({ name: 'Untitled graph', nodes: [], edges: [] }))
+                  notify('New graph. Undo restores your previous workspace.');
+              }),
+              commands.open,
+              commands.save,
+              localEdit('Export graph to Pool…', () => setPoolOpen('graph'), {
+                disabled: !serviceAvailable || storagePending,
+              }),
+              localEdit('Export Stash layer to Pool…', () => setPoolOpen('stash'), {
+                disabled: !serviceAvailable || !stash.ready,
+              }),
+              localEdit('Back up…', () => setBackupOpen({ mode: 'create' }), {
+                disabled: storagePending,
+              }),
+              localEdit('Restore backup…', () => setBackupOpen({ mode: 'restore' }), {
+                disabled: storagePending,
+              }),
+              commands.stash,
+              localEdit('Import Xray config as graph…', () => setXrayImportOpen(true)),
+              localEdit('Export Xray configuration…', () => void exportXray()),
+            ],
+            [
+              {
+                label: 'Load Example',
+                visible: true,
+                disabled: graphBlocked,
+                items: bundledExamples.flatMap((example, index) => [
+                  ...(index > 0 && example.category !== bundledExamples[index - 1].category
+                    ? [{ label: '', separator: true }]
+                    : []),
+                  localEdit(example.label, () => {
+                    if (loadGraph(example.create())) notify(example.message);
+                  }),
+                ]),
               },
-            },
-          ]),
-        },
-        ...(closeDesktop
-          ? [
-              { label: '', separator: true },
-              { label: 'Close Wayrill', action: closeDesktop },
-            ]
-          : []),
+            ],
+            closeDesktop ? [desktop('Close Wayrill', closeDesktop)] : [],
+          ),
+        ]
+      : []),
+    commandMenu(
+      'Edit',
+      [commands.undo, commands.redo],
+      [commands.duplicate, commands.remove, commands.selectAll],
+    ),
+    commandMenu(
+      'View',
+      [commands.traffic],
+      [commands.fit, commands.zoomIn, commands.zoomOut],
+      [
+        canvasCommand(`${libraryVisible ? 'Hide' : 'Show'} node library`, () =>
+          setLibraryVisible((value) => !value),
+        ),
+        canvasCommand(`${inspectorVisible ? 'Hide' : 'Show'} properties`, () =>
+          setInspectorVisible((value) => !value),
+        ),
       ],
-    },
-    {
-      label: 'Edit',
-      items: [
+    ),
+    commandMenu('Graph', [
+      edit('Space overlapping nodes', space),
+      commands.addNode,
+      commands.connect,
+      edit(
+        'Edit selected connection…',
+        () => openConnection({ edgeId: editor.selectedEdges[0]?.id }),
         {
-          label: 'Undo',
-          shortcut: 'Ctrl+Z',
-          disabled: !editor.canUndo,
-          action: editor.undo,
-        },
-        {
-          label: 'Redo',
-          shortcut: 'Ctrl+Shift+Z',
-          disabled: !editor.canRedo,
-          action: editor.redo,
-        },
-        { label: '', separator: true },
-        {
-          label: 'Duplicate selection',
-          shortcut: 'Ctrl+D',
-          disabled: !editor.canDuplicate,
-          action: duplicateSelected,
-        },
-        {
-          label: 'Delete selection',
-          shortcut: 'Del',
-          disabled: !selectedCount,
-          action: deleteSelection,
-        },
-        {
-          label: 'Select all nodes',
-          shortcut: 'Ctrl+A',
-          action: editor.selectAll,
-        },
-      ],
-    },
-    {
-      label: 'View',
-      items: [
-        {
-          label: 'Traffic statistics…',
-          action: () => {
-            setSpaceHeld(false);
-            setTrafficOpen(true);
-          },
-        },
-        { label: '', separator: true },
-        { label: 'Fit graph', shortcut: 'F', action: fit },
-        { label: 'Zoom in', action: () => void flow.zoomIn({ duration: 150 }) },
-        {
-          label: 'Zoom out',
-          action: () => void flow.zoomOut({ duration: 150 }),
-        },
-        { label: '', separator: true },
-        {
-          label: `${libraryVisible ? 'Hide' : 'Show'} node library`,
-          action: () => setLibraryVisible((value) => !value),
-        },
-        {
-          label: `${inspectorVisible ? 'Hide' : 'Show'} properties`,
-          action: () => setInspectorVisible((value) => !value),
-        },
-      ],
-    },
-    {
-      label: 'Graph',
-      items: [
-        { label: 'Space overlapping nodes', action: space },
-        { label: 'Add node…', shortcut: 'N', action: showNodeLibrary },
-        { label: 'Add connection…', action: newConnection },
-        {
-          label: 'Edit selected connection…',
           disabled:
             editor.selectedEdges.length !== 1 ||
             !!editor.selectedNodes.length ||
             !connectionIsEditable(editor.graph, editor.selectedEdges[0]),
-          action: () => openConnection({ edgeId: editor.selectedEdges[0]?.id }),
         },
-        { label: 'Check graph', action: () => setDialog('validation') },
+      ),
+      commands.check,
+    ]),
+    commandMenu(
+      'Settings',
+      [
+        localEdit('General settings…', show(setDefaultsOpen)),
+        localEdit('System traffic capture…', show(setWindowsCaptureOpen)),
       ],
-    },
-    {
-      label: 'Settings',
-      items: [
-        {
-          label: 'General settings…',
-          disabled: graphBlocked,
-          action: () => {
-            setSpaceHeld(false);
-            setDefaultsOpen(true);
-          },
-        },
-        {
-          label: 'System traffic capture…',
-          disabled: graphBlocked,
-          action: () => {
-            setSpaceHeld(false);
-            setWindowsCaptureOpen(true);
-          },
-        },
-        { label: '', separator: true },
-        {
-          label: 'Appearance…',
-          action: () => {
-            setSpaceHeld(false);
-            setAppearanceOpen(true);
-          },
-        },
-        {
-          label: 'Startup…',
-          action: () => {
-            setSpaceHeld(false);
-            setStartupOpen(true);
-          },
-        },
-        {
-          label: 'TUN adapters…',
-          action: () => {
-            setSpaceHeld(false);
-            setTunAdaptersOpen(true);
-          },
-        },
+      [
+        desktop('Appearance…', show(setAppearanceOpen)),
+        desktop('Startup…', show(setStartupOpen)),
+        desktop('TUN adapters…', show(setTunAdaptersOpen)),
       ],
-    },
-    {
-      label: 'Tools',
-      items: [
-        {
-          label: 'Wayrill Pool…',
-          disabled: !desktopServiceAvailable(),
-          action: () => void openPool().catch((reason: unknown) => notify(errorText(reason))),
-        },
-        {
-          label: 'Connect to Pool…',
-          disabled: !desktopServiceAvailable(),
-          action: () => setPoolOpen('connect'),
-        },
-        {
-          label: 'Wayrill Aquifer…',
-          disabled: !desktopServiceAvailable(),
-          action: () => void openAquifer().catch((reason) => notify(errorText(reason))),
-        },
-        {
-          label: 'Browser Companion…',
-          action: () => {
-            setSpaceHeld(false);
-            setCompanionOpen(true);
-          },
-        },
-        {
-          label: 'Timezone spoofing…',
-          action: () => {
-            setSpaceHeld(false);
-            setTimezoneOpen(true);
-          },
-        },
-        {
-          label: 'Private port forwarding…',
-          disabled: !desktopServiceAvailable(),
-          action: () => {
-            setSpaceHeld(false);
-            setPrivateForwardingOpen(true);
-          },
-        },
-      ],
-    },
-    {
-      label: 'Service',
-      items: [
-        { label: 'Status…', action: () => setRuntimeOpen(true) },
-        { label: 'Routing playground…', action: () => setPlayground({ mode: 'route' }) },
-        { label: 'Test this domain…', action: () => setPlayground({ mode: 'dns' }) },
-      ],
-    },
-    {
-      label: 'Help',
-      items: [
-        {
-          label: 'Keyboard & canvas',
-          shortcut: '?',
-          action: () => setDialog('help'),
-        },
-        { label: 'Application logs…', action: () => setLogsOpen(true) },
-        { label: 'Check for updates…', action: () => setDialog('updates') },
-        { label: 'About Wayrill', action: () => setDialog('about') },
-      ],
-    },
-  ].map((menu) =>
-    ['File', 'Edit', 'Graph'].includes(menu.label) && graphBlocked
-      ? {
-          ...menu,
-          items: menu.items.map((item) =>
-            item.label === 'Close Wayrill' ? item : { ...item, disabled: true },
-          ),
-        }
-      : menu,
-  );
+    ),
+    commandMenu('Tools', [
+      desktop(
+        'Wayrill Pool…',
+        () => void openPool().catch((reason: unknown) => notify(errorText(reason))),
+        { disabled: !serviceAvailable },
+      ),
+      desktop('Connect to Pool…', () => setPoolOpen('connect'), { disabled: !serviceAvailable }),
+      desktop(
+        'Wayrill Aquifer…',
+        () => void openAquifer().catch((reason) => notify(errorText(reason))),
+        { disabled: !serviceAvailable },
+      ),
+      desktop('Browser Companion…', show(setCompanionOpen)),
+      desktop('Timezone spoofing…', show(setTimezoneOpen)),
+      desktop('Private port forwarding…', show(setPrivateForwardingOpen), {
+        disabled: !serviceAvailable,
+      }),
+    ]),
+    commandMenu('Service', [
+      commands.status,
+      desktop('Routing playground…', () => setPlayground({ mode: 'route' })),
+      desktop('Test this domain…', () => setPlayground({ mode: 'dns' })),
+    ]),
+    commandMenu('Help', [
+      commands.help,
+      desktop('Application logs…', () => setLogsOpen(true)),
+      desktop('Check for updates…', () => setDialog('updates')),
+      desktop('About Wayrill', () => setDialog('about')),
+    ]),
+  ].filter((menu) => menu.items.length);
 
   if (editor.loading)
     return (
@@ -1349,7 +1203,7 @@ function GraphEditor({ layer, simulation }: AppProps) {
             <MainOutboundContext.Provider value={editor.graph.mainOutboundId}>
               <GraphDiagnosticsContext.Provider value={issuesByNode}>
                 <NodeEditorContext.Provider value={openNodeEditor}>
-                  <DiagnosticFocusContext.Provider value={diagnosticFocus}>
+                  <DiagnosticFocusContext.Provider value={nodeSession?.focus ?? diagnosticFocus}>
                     <div className="app-shell" inert={closeHandoff}>
                       <MenuBar
                         brand={
@@ -1359,21 +1213,7 @@ function GraphEditor({ layer, simulation }: AppProps) {
                               ? 'Wayrill Pool'
                               : undefined
                         }
-                        menus={
-                          layer || simulation
-                            ? menus
-                                .filter((menu) => ['Edit', 'View', 'Graph'].includes(menu.label))
-                                .map((menu) => ({
-                                  ...menu,
-                                  items: menu.items.filter(
-                                    (item) =>
-                                      !item.separator &&
-                                      item.label !== 'Traffic statistics…' &&
-                                      (!layer || item.label !== 'Check graph'),
-                                  ),
-                                }))
-                            : menus
-                        }
+                        menus={menus}
                       />
                       {outboundTests.open && <OutboundTestResults tests={outboundTests} />}
                       {poolTest && (
@@ -1490,7 +1330,7 @@ function GraphEditor({ layer, simulation }: AppProps) {
                             if (!prepared && !restored.preferences) return;
                             setRestoringBackup(true);
                             try {
-                              if (!layer && !simulation && protectedStorageAvailable()) {
+                              if (standalone && protectedStorageAvailable()) {
                                 const saved = await restoreProtectedWorkspace({
                                   workspace: prepared?.serialize(),
                                   stash: restored.stash
@@ -1587,8 +1427,8 @@ function GraphEditor({ layer, simulation }: AppProps) {
                         <div className="tool-group">
                           <button
                             className="icon-button"
-                            onClick={editor.undo}
-                            disabled={graphBlocked || !editor.canUndo}
+                            onClick={commands.undo.action}
+                            disabled={commands.undo.disabled}
                             title="Undo (Ctrl+Z)"
                             aria-label="Undo"
                           >
@@ -1596,8 +1436,8 @@ function GraphEditor({ layer, simulation }: AppProps) {
                           </button>
                           <button
                             className="icon-button"
-                            onClick={editor.redo}
-                            disabled={graphBlocked || !editor.canRedo}
+                            onClick={commands.redo.action}
+                            disabled={commands.redo.disabled}
                             title="Redo (Ctrl+Shift+Z)"
                             aria-label="Redo"
                           >
@@ -1608,7 +1448,8 @@ function GraphEditor({ layer, simulation }: AppProps) {
                         <div className="segmented-tools" inert={graphBlocked}>
                           <button
                             className={`icon-button${!pan ? ' active' : ''}`}
-                            onClick={() => setMode('select')}
+                            onClick={commands.select.action}
+                            disabled={commands.select.disabled}
                             title="Select and move nodes (V)"
                             aria-label="Select tool"
                             aria-pressed={!pan}
@@ -1617,7 +1458,8 @@ function GraphEditor({ layer, simulation }: AppProps) {
                           </button>
                           <button
                             className={`icon-button${pan ? ' active' : ''}`}
-                            onClick={() => setMode('pan')}
+                            onClick={commands.pan.action}
+                            disabled={commands.pan.disabled}
                             title="Pan canvas (H or hold Space)"
                             aria-label="Pan tool"
                             aria-pressed={pan}
@@ -1626,7 +1468,8 @@ function GraphEditor({ layer, simulation }: AppProps) {
                           </button>
                           <button
                             className="icon-button"
-                            onClick={newConnection}
+                            onClick={commands.connect.action}
+                            disabled={commands.connect.disabled}
                             ref={connectionTrigger}
                             title="Add connection"
                             aria-label="Add connection"
@@ -1637,8 +1480,8 @@ function GraphEditor({ layer, simulation }: AppProps) {
                         <div className="toolbar-divider" />
                         <button
                           className="secondary-button"
-                          disabled={graphBlocked}
-                          onClick={() => openStash()}
+                          disabled={commands.stash.disabled}
+                          onClick={commands.stash.action}
                         >
                           Stash
                         </button>
@@ -1695,8 +1538,8 @@ function GraphEditor({ layer, simulation }: AppProps) {
                             </button>
                             <button
                               className="primary-button"
-                              disabled={savingLayer}
-                              onClick={() => void saveLayer()}
+                              disabled={commands.save.disabled}
+                              onClick={commands.save.action}
                             >
                               Save layer
                             </button>
@@ -1736,7 +1579,7 @@ function GraphEditor({ layer, simulation }: AppProps) {
                             <button
                               className={`runtime-indicator${runtimeView.running ? ' running' : ''}`}
                               title={runtimeView.description}
-                              onClick={() => setRuntimeOpen(true)}
+                              onClick={commands.status.action}
                               aria-label={`Open Status. ${runtimeView.description}`}
                             >
                               <span aria-hidden="true" className="runtime-dot" />
@@ -1751,9 +1594,9 @@ function GraphEditor({ layer, simulation }: AppProps) {
                             />
                             <GraphRuntimeToolbar
                               actions={graphActions}
-                              onCheck={() => setDialog('validation')}
+                              onCheck={commands.check.action}
                               onResult={notify}
-                              onError={() => setRuntimeOpen(true)}
+                              onError={commands.status.action}
                             />
                           </>
                         )}
@@ -1960,7 +1803,7 @@ function GraphEditor({ layer, simulation }: AppProps) {
                                       <button
                                         className="icon-button"
                                         aria-label="Zoom out"
-                                        onClick={() => void flow.zoomOut({ duration: 150 })}
+                                        onClick={commands.zoomOut.action}
                                       >
                                         <ZoomOut size={16} />
                                       </button>
@@ -1968,13 +1811,13 @@ function GraphEditor({ layer, simulation }: AppProps) {
                                       <button
                                         className="icon-button"
                                         aria-label="Zoom in"
-                                        onClick={() => void flow.zoomIn({ duration: 150 })}
+                                        onClick={commands.zoomIn.action}
                                       >
                                         <ZoomIn size={16} />
                                       </button>
                                       <button
                                         className="icon-button fit-button"
-                                        onClick={fit}
+                                        onClick={commands.fit.action}
                                         title="Fit graph (F)"
                                         aria-label="Fit graph"
                                       >
@@ -1993,7 +1836,11 @@ function GraphEditor({ layer, simulation }: AppProps) {
                                         <br />
                                         and choose where the path leads.
                                       </p>
-                                      <button className="primary-button" onClick={showNodeLibrary}>
+                                      <button
+                                        className="primary-button"
+                                        onClick={commands.addNode.action}
+                                        disabled={commands.addNode.disabled}
+                                      >
                                         <Plus size={16} /> Add your first node
                                       </button>
                                     </div>
@@ -2044,7 +1891,7 @@ function GraphEditor({ layer, simulation }: AppProps) {
                             onEditConnection={(edgeId) => openConnection({ edgeId })}
                             onShowConnection={showConnection}
                             onEdit={openNodeEditor}
-                            onDelete={deleteSelection}
+                            onDelete={commands.remove.action}
                             onClose={() => setInspectorVisible(false)}
                           />
                         )}
@@ -2055,13 +1902,13 @@ function GraphEditor({ layer, simulation }: AppProps) {
                             {resourceScheduleError}
                           </span>
                         )}
-                        {!layer && (
+                        {commands.status.visible && (
                           <button
                             ref={runtimeTrigger}
                             className={`status-runtime${runtimeView.running ? ' online' : ''}`}
                             title={runtimeView.description}
                             aria-label={`Open Status. ${runtimeView.description}`}
-                            onClick={() => setRuntimeOpen(true)}
+                            onClick={commands.status.action}
                           >
                             {runtimeView.footer}
                           </button>
@@ -2084,13 +1931,14 @@ function GraphEditor({ layer, simulation }: AppProps) {
                               : 'Space + drag to pan · Scroll to zoom'}
                         </span>
 
-                        {!layer && (
+                        {commands.check.visible && (
                           <button
                             ref={graphCheckTrigger}
                             aria-busy={analysis.pending}
                             className={`graph-status${errors ? ' has-errors' : issues.length ? ' has-warnings' : ''}`}
                             title="Check the graph, then validate it with Xray."
-                            onClick={() => setDialog('validation')}
+                            onClick={commands.check.action}
+                            disabled={commands.check.disabled}
                           >
                             {issues.length ? <AlertCircle size={13} /> : <Check size={13} />}
                             {analysis.pending
@@ -2135,18 +1983,23 @@ function GraphEditor({ layer, simulation }: AppProps) {
                                     ? 'Draft unsaved'
                                     : 'Save failed'}
                         </span>
-                        {!simulation && !layer && (
-                          <LiveTrafficRates runtime={runtime} onOpen={() => setTrafficOpen(true)} />
+                        {commands.traffic.visible && (
+                          <LiveTrafficRates runtime={runtime} onOpen={commands.traffic.action} />
                         )}
                       </footer>
-                      <input
-                        className="file-input"
-                        ref={fileInput}
-                        type="file"
-                        accept=".json,.wayrill.json,application/json"
-                        aria-label="Open graph file"
-                        onChange={(event) => void openFile(event)}
-                      />
+                      {commands.open.visible && (
+                        <input
+                          disabled={commands.open.disabled}
+                          className="file-input"
+                          ref={fileInput}
+                          type="file"
+                          accept=".json,.wayrill.json,application/json"
+                          aria-label="Open graph file"
+                          onChange={(event) => {
+                            if (!commands.open.disabled) void openFile(event);
+                          }}
+                        />
+                      )}
                       {nodeContext && contextNode && (
                         <NodeContextMenu
                           x={nodeContext.x}
@@ -2191,7 +2044,7 @@ function GraphEditor({ layer, simulation }: AppProps) {
                                   },
                                 ]
                               : []),
-                            ...(isBackupFilter(contextNode.data.kind)
+                            ...(standalone && isBackupFilter(contextNode.data.kind)
                               ? [
                                   {
                                     label: 'Back up filter…',
@@ -2302,14 +2155,17 @@ function GraphEditor({ layer, simulation }: AppProps) {
                             {
                               label: 'Duplicate',
                               shortcut: 'Ctrl+D',
-                              disabled: !canDuplicateNode(contextNode, editor.graph),
-                              action: duplicateSelected,
+                              disabled:
+                                commands.duplicate.disabled ||
+                                !canDuplicateNode(contextNode, editor.graph),
+                              action: commands.duplicate.action,
                             },
                             {
                               label: 'Delete',
                               shortcut: 'Del',
                               destructive: true,
-                              action: deleteSelection,
+                              disabled: commands.remove.disabled,
+                              action: commands.remove.action,
                             },
                           ]}
                         />
@@ -2407,7 +2263,7 @@ function GraphEditor({ layer, simulation }: AppProps) {
                           )}
                         />
                       )}
-                      {runtimeOpen && (
+                      {commands.status.visible && runtimeOpen && (
                         <RuntimePanel
                           analysis={analysis}
                           actions={graphActions}
@@ -2664,7 +2520,8 @@ function GraphEditor({ layer, simulation }: AppProps) {
                                 : (settings) => testDnsDraft(editingNode.id, settings)
                             }
                             onExportPool={
-                              desktopServiceAvailable() &&
+                              standalone &&
+                              serviceAvailable &&
                               editingNode.data.kind === 'dns-routing-filter'
                                 ? (filter) =>
                                     sendPoolExport({
@@ -2682,10 +2539,10 @@ function GraphEditor({ layer, simulation }: AppProps) {
                             resourceWarnings={
                               runtime.connected ? runtime.snapshot?.resources : undefined
                             }
-                            initialTab={editorInitialTab}
+                            initialTab={nodeSession?.tab}
                             layerMode={!!layer}
                             onExportPool={
-                              desktopServiceAvailable() && stash.ready
+                              standalone && serviceAvailable && stash.ready
                                 ? (table) =>
                                     sendPoolExport({
                                       kind: 'traffic',

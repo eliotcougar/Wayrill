@@ -1,7 +1,8 @@
 import type { SubscriptionStatus } from './profiles/serviceSubscriptions';
 import {
   canSupersedeRoutingCommand,
-  runtimeOperation,
+  runtimeCommands,
+  type RuntimeCommand,
   type CommandStage,
   type RuntimeOperation,
   isNativeActivity,
@@ -78,7 +79,7 @@ function commandOutcomeError(code: string, message: string) {
   return Object.assign(new Error(message), { code });
 }
 
-function commandNotice(method: string, snapshot: ServiceSnapshot | null): string {
+function commandNotice(method: RuntimeCommand, snapshot: ServiceSnapshot | null): string {
   if (method === 'config.validate')
     return 'The submitted configuration passed Xray validation. The running configuration was not changed.';
   if (!snapshot) return 'Command completed. Refresh to check the current runtime state.';
@@ -426,7 +427,7 @@ export class RuntimeSession {
   }
 
   run = async (
-    method: string,
+    method: RuntimeCommand,
     params: Record<string, unknown> = {},
     prepare?: () => Promise<Record<string, unknown>>,
   ) => {
@@ -442,7 +443,7 @@ export class RuntimeSession {
     this.receiptWait = undefined;
     const command = ++this.command;
     const current = () => this.command === command;
-    const operation = runtimeOperation(method);
+    const operation = runtimeCommands[method];
     this.update({
       busy: true,
       pendingOperation: operation,

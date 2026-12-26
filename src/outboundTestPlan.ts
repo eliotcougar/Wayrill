@@ -31,7 +31,7 @@ import {
   ProfileDialerTags,
 } from '@wayrill/core/outboundReferences';
 import { requireRecords, parseJsonObject, cloneJson, xrayStringList } from '@wayrill/core/xrayJson';
-import { nativeKey } from '@wayrill/core/nativeProperties';
+import { nativeKey, nativeValue } from '@wayrill/core/nativeProperties';
 
 export interface TestRow {
   key: string;
@@ -149,9 +149,10 @@ export function testIdentity(config: Record<string, unknown>, tag: string): stri
       replace(group, 'tag', groups);
       replace(group, 'fallbackTag', tags);
       select(group, 'selector');
-      const strategy = record(group.strategy) ? group.strategy : {};
-      const settings = record(strategy.settings) ? strategy.settings : {};
-      if (Array.isArray(settings.costs) && settings.costs.length) weightedTags = true;
+      const strategy = nativeValue(group, 'strategy');
+      const settings = record(strategy) && nativeValue(strategy, 'settings');
+      const costs = record(settings) && nativeValue(settings, 'costs');
+      if (Array.isArray(costs) && costs.length) weightedTags = true;
     }
   for (const key of ['observatory', 'burstObservatory'])
     if (record(copy[key])) select(copy[key], 'subjectSelector');
@@ -170,7 +171,13 @@ export function testIdentity(config: Record<string, unknown>, tag: string): stri
         : v;
   return JSON.stringify({ config: walk(copy), target: tags.get(tag) ?? tag, weightTagNames });
 }
-export function createTestPlan(input: TestPlanInput, onTarget?: (target: TestTarget) => void) {
+export function createTestPlan(input: TestPlanInput) {
+  return prepareTestPlan(input, (target) => target);
+}
+
+// Project each distinct configuration while it is in hand. Large interactive
+// jobs can retain shared fragments instead of a full document per target.
+export function prepareTestPlan<T>(input: TestPlanInput, project: (target: TestTarget) => T) {
   const selection = input.selection;
   const selectedTarget = selection && 'id' in selection ? selection.id : undefined;
   if (selection) {
@@ -291,11 +298,9 @@ export function createTestPlan(input: TestPlanInput, onTarget?: (target: TestTar
   const options = graph.nodes.find((n) => n.data.kind === 'xray-options');
   const policy = options ? nativeConfig(options.data).policy : undefined;
   const environment = udpListenerEnvironment(graph.defaults ?? factoryDefaults());
-  const targets = new Map<
-      string,
-      { node: RuleNode; name: string; origin: TestOrigin; group?: RuleNode }
-    >(),
-    identities = new Map<string, string>();
+  const targets = new Map<string, { name: string; origin: TestOrigin; value: T }>();
+  const identities = new Map<string, string>();
+  const pending: string[] = [];
   const rows: TestRow[] = [];
   const dependencies = new Map(
     allOutboundNodes(graph)
@@ -377,7 +382,7 @@ export function createTestPlan(input: TestPlanInput, onTarget?: (target: TestTar
         : {}),
     };
   }
-  function configuration(node: RuleNode, group?: RuleNode): TestTarget & { identity: string } {
+  function configuration(node: RuleNode, group?: RuleNode) {
     let scope: ReturnType<typeof profileScope> | undefined;
     function bundleFor(member: RuleNode, profile: boolean) {
       const bundle = runtimeOutboundBundle(member.data);
@@ -482,7 +487,14 @@ export function createTestPlan(input: TestPlanInput, onTarget?: (target: TestTar
       if (dnsResult instanceof Error) throw dnsResult;
       mergeTestDns(config, dnsResult);
     }
-    return { id: '', config, outboundTag, identity };
+    const root = outputs.find((o) => o.tag === outboundTag);
+    if (
+      !root ||
+      ['blackhole', 'dns'].includes(String(root.protocol)) ||
+      (root.protocol === 'loopback' && !['proxy-chain', 'policy-group'].includes(node.data.kind))
+    )
+      throw new Error('This outbound does not provide an independent HTTP connection.');
+    return { config, outboundTag, identity };
   }
   function collect(
     node: RuleNode,
@@ -503,15 +515,7 @@ export function createTestPlan(input: TestPlanInput, onTarget?: (target: TestTar
         ),
       ];
     }
-    const config = configuration(node, group);
-    const root = requireRecords(config.config.outbounds).find((o) => o.tag === config.outboundTag);
-    if (
-      !root ||
-      ['blackhole', 'dns'].includes(String(root.protocol)) ||
-      (root.protocol === 'loopback' && !['proxy-chain', 'policy-group'].includes(node.data.kind))
-    )
-      throw new Error('This outbound does not provide an independent HTTP connection.');
-    const identity = config.identity;
+    const { config, outboundTag, identity } = configuration(node, group);
     const existing = identities.get(identity);
     if (existing) {
       // Prefer a directly selected root over an indirect policy dependency.
@@ -519,11 +523,12 @@ export function createTestPlan(input: TestPlanInput, onTarget?: (target: TestTar
       return [existing];
     }
     const id = `test-${stableProfileKey(identity)}`;
+    if (selectedTarget !== undefined && id !== selectedTarget) return [id];
     if (targets.has(id)) throw new Error('Conflicting outbound test identities.');
-    if (!selectedTarget || id === selectedTarget)
-      onTarget?.({ id, config: config.config, outboundTag: config.outboundTag });
+    const value = project({ id, config, outboundTag });
     identities.set(identity, id);
-    targets.set(id, { node, name: node.data.label, origin, group });
+    targets.set(id, { name: node.data.label, origin, value });
+    pending.push(identity);
     return [id];
   }
   for (const row of roots) {
@@ -532,6 +537,7 @@ export function createTestPlan(input: TestPlanInput, onTarget?: (target: TestTar
       continue;
     }
     const node = nodesById.get(row.node.id)!;
+    pending.length = 0;
     let result: TestRow;
     try {
       const ids = collect(node, { key: row.key, mode: input.mode ?? 'latency' });
@@ -544,6 +550,12 @@ export function createTestPlan(input: TestPlanInput, onTarget?: (target: TestTar
         ...(!ids.length ? { error: 'No outbound candidates.' } : {}),
       };
     } catch (error) {
+      // A later member can invalidate the entire group. Never let it supply
+      // the configuration or retest origin of a subsequent valid row.
+      for (const identity of pending) {
+        targets.delete(identities.get(identity)!);
+        identities.delete(identity);
+      }
       result = {
         key: row.key,
         name: row.name,
@@ -568,41 +580,26 @@ export function createTestPlan(input: TestPlanInput, onTarget?: (target: TestTar
           hidden: true,
         });
   }
-  // A rejected group may have collected valid members before a later member failed.
-  const requested = new Set(rows.flatMap((row) => row.targets));
-  for (const id of targets.keys()) if (!requested.has(id)) targets.delete(id);
-  let plan: TestPlan = {
-    rows,
-    targets: [...targets].map(([id, t]) => ({ id, name: t.name, origin: t.origin })),
-  };
-  if (selection && 'id' in selection) {
-    const target = plan.targets.find((t) => t.id === selection.id);
-    if (!target) throw new Error('This outbound changed. Run the group test again.');
-    plan = {
-      rows: [
-        ...plan.rows.filter(
-          (row) =>
-            row.kind !== 'policy-group' && row.targets.length === 1 && row.targets[0] === target.id,
-        ),
-        {
-          key: `target:${target.id}`,
-          name: target.name,
-          kind: 'outbound',
-          targets: [target.id],
-          hidden: true,
-        },
-      ],
-      targets: [target],
-    };
+  const plan: TestPlan = { rows, targets: [] };
+  const prepared: T[] = [];
+  for (const [id, { name, origin, value }] of targets) {
+    plan.targets.push({ id, name, origin });
+    prepared.push(value);
   }
-  return {
-    plan,
-    batch: (ids: string[]) =>
-      ids.map((id) => {
-        const t = targets.get(id);
-        if (!t) throw new Error('Unknown test target.');
-        const target = configuration(t.node, t.group);
-        return { id, config: target.config, outboundTag: target.outboundTag };
-      }),
-  };
+  if (selectedTarget !== undefined) {
+    const target = plan.targets.find(({ id }) => id === selectedTarget);
+    if (!target) throw new Error('This outbound changed. Run the group test again.');
+    plan.rows = rows.filter(
+      (row) =>
+        row.kind !== 'policy-group' && row.targets.length === 1 && row.targets[0] === target.id,
+    );
+    plan.rows.push({
+      key: `target:${target.id}`,
+      name: target.name,
+      kind: 'outbound',
+      targets: [target.id],
+      hidden: true,
+    });
+  }
+  return { plan, targets: prepared };
 }

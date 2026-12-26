@@ -149,16 +149,10 @@ fn pending_source(kernel: &Arc<Mutex<Kernel>>, current: &Library) -> Result<Opti
     {
         return Ok(None);
     }
-    let source = kernel
+    kernel
         .lock()
         .map_err(|_| invalid("Routing controller unavailable."))?
-        .subscription_source_graph()?;
-    Ok(source.map(|(graph, revision, hash, source_hash)| Applied {
-        graph,
-        revision,
-        hash,
-        source_hash,
-    }))
+        .subscription_source_graph()
 }
 fn synchronize_applied(
     kernel: &Arc<Mutex<Kernel>>,
@@ -1041,9 +1035,8 @@ pub(super) fn run(kernel: Arc<Mutex<Kernel>>, manager: Manager, shutdown: Arc<At
                 }
             }
         }
-        if !pool_pending && Instant::now() >= next_pool && library(&manager).pool.is_some() {
-            if let Some(reservation) = manager.gate.background() {
-                manager.state.lock().unwrap().pool_busy = true;
+        if Instant::now() >= next_pool {
+            if let Some(reservation) = manager.reserve_pool_refresh() {
                 let result = pool::perform(
                     &kernel,
                     &manager,

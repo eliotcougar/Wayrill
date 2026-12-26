@@ -4,7 +4,6 @@ import { useEffect, useRef, useState } from 'react';
 import { FolderOpen, Plus, RefreshCw, Trash2 } from 'lucide-react';
 import Dialog from './Dialog';
 import { desktopServiceAvailable, errorText, serviceCall } from '../serviceClient';
-import './TimezoneSettings.css';
 
 type Selection = { groupId: string; entryId: string; version: number };
 type Policy = {

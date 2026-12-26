@@ -1,4 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
+import api from '../service/api.schema.json';
+import { runtimeCommands } from './runtimeProgress';
 import {
   RuntimeSession,
   routingCommandSuperseded,
@@ -62,6 +64,13 @@ function service() {
 }
 
 describe('runtime synchronization', () => {
+  it('reserves receipts for exactly the routing mutations admitted by the service', () => {
+    const tracked = Object.entries(runtimeCommands)
+      .filter(([, operation]) => operation !== undefined)
+      .map(([method]) => method);
+    expect(tracked.sort()).toEqual([...api.$defs.routingMethod.enum].sort());
+  });
+
   it('keeps upgrade receipts and telemetry-only changes out of editor state', async () => {
     const env = service();
     await env.session.refresh();

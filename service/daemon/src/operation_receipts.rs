@@ -8,39 +8,32 @@ use std::{
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
-use wayrill_protocol::{params, ApiError, Result};
+use wayrill_protocol::{params, ApiError, CommandKind, Result};
 
 const DIAGNOSTIC: &str = "routing.diagnosticStart";
 const CAPACITY: usize = 64;
 
-fn preparation_lifetime(method: &str) -> Duration {
-    // The editor can wait up to five minutes for required DAT files before dispatch.
-    Duration::from_secs(
-        if matches!(
-            method,
-            "config.apply"
-                | "config.applyAndStart"
-                | "config.rebuildRouting"
-                | "config.refreshOutbounds"
-        ) {
-            600
-        } else {
-            120
-        },
+fn configuration_write(kind: CommandKind) -> bool {
+    use CommandKind::*;
+    matches!(
+        kind,
+        Apply | ApplyAndStart | RebuildRouting | RefreshOutbounds
     )
 }
 
-pub fn tracks_routing(method: &str) -> bool {
-    matches!(
-        method,
-        "core.start"
-            | "core.restart"
-            | "core.stop"
-            | "config.apply"
-            | "config.applyAndStart"
-            | "config.rebuildRouting"
-            | "config.refreshOutbounds"
-    )
+fn preparation_lifetime(method: &str) -> Duration {
+    // The editor can wait up to five minutes for required DAT files before dispatch.
+    Duration::from_secs(if configuration_write(method.into()) {
+        600
+    } else {
+        120
+    })
+}
+
+fn tracks_routing(method: &str) -> bool {
+    use CommandKind::*;
+    let kind = CommandKind::from(method);
+    configuration_write(kind) || matches!(kind, Start | Restart | Stop)
 }
 
 #[derive(Deserialize)]
@@ -362,9 +355,18 @@ mod tests {
 
     #[test]
     fn receipt_proves_completion_and_closes_unused_tickets_before_reporting() {
+        let api: Value = serde_json::from_str(include_str!("../../api.schema.json")).unwrap();
+        let methods = api["$defs"]["routingMethod"]["enum"].as_array().unwrap();
+        for method in methods {
+            check_receipt(method.as_str().unwrap());
+        }
+    }
+
+    fn check_receipt(method: &str) {
         let receipts = Receipts::default();
-        let method = "core.restart";
-        let input = receipts.prepare(method).unwrap();
+        let input = receipts
+            .prepare_routing(json!({"instanceId":"current","method":method}), "current")
+            .unwrap();
         let mut payload = input.clone();
         let admission = receipts.admit(method, &mut payload).unwrap().unwrap();
         assert_eq!(payload, json!({}));

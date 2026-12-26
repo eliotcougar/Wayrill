@@ -22,6 +22,7 @@ mod pool_open;
 mod pool_transfer;
 mod release_update;
 mod routing_source;
+mod settings_notifications;
 mod shell;
 mod shutdown;
 mod startup;
@@ -30,6 +31,7 @@ mod vault;
 #[path = "../../service/win_size.rs"]
 mod win_size;
 
+use settings_notifications::send as notify_windows;
 use tauri::Manager;
 struct VaultLock {
     write: Mutex<()>,
@@ -145,28 +147,7 @@ async fn service_request(method: String, params: Value) -> Result<Value, ApiErro
             &format!("{method}: {}: {}", error.code, error.message),
         );
     }
-    if method == "system.capture.setScope" && result.is_ok() {
-        wayrill_ipc::windows::notify_proxy_scope();
-    }
-    if result.is_ok()
-        && ((method.starts_with("system.capture.") && method != "system.capture.diagnose")
-            || method == "core.stop"
-            || method == "core.restart"
-            || method == "config.applyAndStart"
-            || method == "config.rebuildRouting"
-            || method == "config.refreshOutbounds")
-    {
-        wayrill_ipc::windows::refresh_environment();
-    }
-    if (method.starts_with("system.capture.") && method != "system.capture.diagnose")
-        || method == "core.stop"
-        || method == "core.restart"
-        || method == "config.applyAndStart"
-        || method == "config.rebuildRouting"
-        || method == "config.refreshOutbounds"
-    {
-        wayrill_ipc::windows::refresh_proxy_cache();
-    }
+    notify_windows(settings_notifications::after_request(&method));
     result
 }
 #[tauri::command]
@@ -189,13 +170,7 @@ fn service_events_start(app: tauri::AppHandle, worker: tauri::State<shutdown::Sh
                         match &message {
                             Message::Event { sequence, kind, .. } => {
                                 event_sequence.fetch_max(*sequence, Ordering::SeqCst);
-                                if kind == "system.captureScopeChanged" {
-                                    wayrill_ipc::windows::notify_proxy_scope();
-                                }
-                                if kind.starts_with("system.capture") || kind == "core.state" {
-                                    wayrill_ipc::windows::refresh_environment();
-                                    wayrill_ipc::windows::refresh_proxy_cache();
-                                }
+                                notify_windows(settings_notifications::on_event(kind));
                             }
                             Message::Response {
                                 ok: true, result, ..
@@ -208,8 +183,7 @@ fn service_events_start(app: tauri::AppHandle, worker: tauri::State<shutdown::Sh
                                 *last = next;
                                 drop(last);
                                 event_established.store(true, Ordering::SeqCst);
-                                wayrill_ipc::windows::refresh_environment();
-                                wayrill_ipc::windows::refresh_proxy_cache();
+                                notify_windows(settings_notifications::REFRESH);
                             }
                             _ => {}
                         }

@@ -870,6 +870,25 @@ impl IdleMonitor {
     }
 }
 
+/// Only an explicitly disabled pair suppresses automatic sharing recovery.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum NativeIntent {
+    Unobserved,
+    NoPair,
+    Restore,
+    Disabled,
+}
+
+impl NativeIntent {
+    fn observed(restore: Option<bool>) -> Self {
+        match restore {
+            None => Self::NoPair,
+            Some(true) => Self::Restore,
+            Some(false) => Self::Disabled,
+        }
+    }
+}
+
 /// A native observation, shared by the coordinator and its keeper. Runtime
 /// policy reads these fields directly; JSON is only the public representation.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -884,6 +903,12 @@ pub(super) struct Status {
     private: Option<String>,
     ipv6_forwarding: Option<Value>,
     ipv6_clients: Option<Value>,
+}
+
+impl Status {
+    pub(super) fn native_intent(&self) -> NativeIntent {
+        NativeIntent::observed(self.restore_native_on_boot)
+    }
 }
 
 pub struct Manager {
@@ -1209,13 +1234,19 @@ impl Manager {
     pub(super) fn recovery_pending(&self) -> bool {
         self.last_error.is_some()
     }
+    fn restore_native_on_boot(&self) -> Option<bool> {
+        self.remembered.as_ref().map(|pair| pair.restore_native)
+    }
+    pub(super) fn native_intent(&self) -> NativeIntent {
+        NativeIntent::observed(self.restore_native_on_boot())
+    }
     pub(super) fn observation(&self) -> Status {
         Status {
             managed: self.journal.is_some(),
             recovery_pending: self.recovery_pending(),
             last_error: self.last_error.clone(),
             monitor_error: self.idle.error.clone(),
-            restore_native_on_boot: self.remembered.as_ref().map(|p| p.restore_native),
+            restore_native_on_boot: self.restore_native_on_boot(),
             upstream: self
                 .journal
                 .as_ref()
@@ -2309,6 +2340,11 @@ mod tests {
             manager.inspection(&inactive(&pair))["restoreNativeOnBoot"],
             false
         );
+        assert_eq!(manager.native_intent(), NativeIntent::Disabled);
+        assert_eq!(manager.status()["restoreNativeOnBoot"], false);
+        manager.remembered = None;
+        assert_eq!(manager.native_intent(), NativeIntent::NoPair);
+        assert_eq!(manager.status()["restoreNativeOnBoot"], Value::Null);
     }
     #[test]
     fn external_sharing_changes_suspend_only_automatic_restore_and_preserve_selection() {

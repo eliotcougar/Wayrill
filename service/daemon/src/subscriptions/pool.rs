@@ -144,10 +144,22 @@ pub(super) struct Pending {
     connection: Connection,
     source_digest: String,
     config_hash: String,
+    // Older receipts and deliveries that reuse running routes have no activation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    activation_revision: Option<u64>,
     stash: String,
     catalog: Vec<Group>,
     #[serde(default)]
     base_version: Option<u64>,
+}
+
+impl Pending {
+    fn matches(&self, applied: &Applied) -> bool {
+        self.activation_revision
+            .is_none_or(|revision| revision == applied.revision)
+            && self.config_hash == applied.hash
+            && self.source_digest == digest(&applied.graph)
+    }
 }
 
 #[derive(Clone, Deserialize)]
@@ -390,8 +402,222 @@ pub(super) fn require_refresh_ready(routing: &RuntimeSource) -> Result<()> {
     Ok(())
 }
 
+mod prepare;
+use prepare::{Delivery, Outcome};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    Preview { use_defaults: bool },
+    Enroll { start: bool },
+    Rebind,
+    Refresh,
+}
+
+struct Expected<'a> {
+    revision: u64,
+    source_hash: Option<&'a str>,
+    digest: Option<&'a str>,
+}
+
+struct Request<'a> {
+    mode: Mode,
+    source: &'a Source,
+    expected: Option<Expected<'a>>,
+    capture: &'a str,
+    selection: Option<&'a Selection>,
+    bindings: Option<&'a BTreeMap<String, String>>,
+    application_changes: Option<&'a ApplicationChanges>,
+    reset_preferences: Option<&'a BTreeMap<String, Vec<String>>>,
+    refresh_minutes: u64,
+}
+
+struct Snapshot {
+    runtime: RuntimeSource,
+    applied: Option<Applied>,
+    attribution: PathBuf,
+}
+
+impl Snapshot {
+    fn read(kernel: &Kernel, request: &Request<'_>) -> Result<Self> {
+        let runtime = kernel.subscription_profile();
+        if let Some(expected) = &request.expected {
+            if expected.revision != runtime.revision
+                || expected
+                    .source_hash
+                    .is_some_and(|h| h != runtime.source_hash.as_deref().unwrap_or_default())
+            {
+                return Err(error(
+                    "The applied graph changed. Review the capture choice and try again.",
+                ));
+            }
+        }
+        if request.mode == Mode::Refresh {
+            require_refresh_ready(&runtime)?;
+        }
+        Ok(Self {
+            runtime,
+            applied: kernel.pool_source()?,
+            attribution: kernel.attribution_root(),
+        })
+    }
+
+    fn recheck(&self, observed: &RuntimeSource, mode: Mode) -> Result<()> {
+        if observed.revision != self.runtime.revision
+            || observed.hash != self.runtime.hash
+            || observed.source_hash != self.runtime.source_hash
+            || observed.wants_running != self.runtime.wants_running
+        {
+            return Err(error(
+                "Routing changed during the Pool check. The previous configuration was kept.",
+            ));
+        }
+        if mode == Mode::Refresh {
+            require_refresh_ready(observed)?;
+        }
+        Ok(())
+    }
+}
+
+fn controller(kernel: &Mutex<Kernel>) -> Result<std::sync::MutexGuard<'_, Kernel>> {
+    kernel
+        .lock()
+        .map_err(|_| error("Routing controller unavailable."))
+}
+
+struct Check<'a> {
+    current: &'a Library,
+    kernel: &'a Mutex<Kernel>,
+    stop: &'a AtomicBool,
+    shutdown: &'a AtomicBool,
+}
+
+impl Check<'_> {
+    fn disconnect(&self, manager: &Manager, keep_stash: bool) -> Result<()> {
+        let mut next = self.current.clone();
+        // The controller retains the applied profile and its recovery checkpoint.
+        next.pool_pending = None;
+        if let Some(connection) = next.pool.take().filter(|_| !keep_stash) {
+            let (recipient, _) = connection.source.parts()?;
+            let prefix = format!("pool-{recipient}-");
+            if next
+                .catalog
+                .iter()
+                .any(|group| group.id.starts_with(&prefix))
+            {
+                let response = worker::helper(
+                    &json!({"operation": "poolForgetStash", "recipient": recipient,
+                            "stash": next.stash, "trusted": true}),
+                    self.stop,
+                    self.shutdown,
+                )?;
+                return worker::accept(manager, next, response, []);
+            }
+        }
+        manager.commit(next)
+    }
+
+    fn set_interval(&self, manager: &Manager, minutes: u64) -> Result<()> {
+        let mut next = self.current.clone();
+        let connection = next
+            .pool
+            .as_mut()
+            .ok_or_else(|| error("Connect to a Pool first."))?;
+        connection.refresh_minutes = minutes;
+        manager.commit(next)
+    }
+
+    fn deliver(&self, manager: &Manager, job: Option<u64>, request: Request<'_>) -> Result<()> {
+        let snapshot = {
+            let kernel = controller(self.kernel)?;
+            Snapshot::read(&kernel, &request)?
+        };
+        let outcome = self.prepare(&request, &snapshot)?;
+        worker::check(self.stop, self.shutdown)?;
+        match outcome {
+            Outcome::Preview(preview) => {
+                let id = job.ok_or_else(|| error("Missing Pool preview job."))?;
+                manager.state.lock().unwrap().pool_preview = Some((id, preview));
+                Ok(())
+            }
+            Outcome::Unchanged => Ok(()),
+            Outcome::Metadata(connection) => {
+                let kernel = controller(self.kernel)?;
+                snapshot.recheck(&kernel.subscription_profile(), request.mode)?;
+                worker::check(self.stop, self.shutdown)?;
+                let mut next = self.current.clone();
+                next.pool = Some(*connection);
+                manager.commit(next)
+            }
+            Outcome::Prepared(delivery) => self.apply(manager, &snapshot, request.mode, *delivery),
+        }
+    }
+
+    fn apply(
+        &self,
+        manager: &Manager,
+        snapshot: &Snapshot,
+        mode: Mode,
+        delivery: Delivery,
+    ) -> Result<()> {
+        let mut routing = controller(self.kernel)?;
+        worker::check(self.stop, self.shutdown)?;
+        let observed = routing.subscription_profile();
+        snapshot.recheck(&observed, mode)?;
+        let Delivery {
+            mut pending,
+            graph,
+            config,
+            capture,
+            display_names,
+            files,
+        } = delivery;
+        // Changing an unselected layer can update the Stash without a restart.
+        let already_applied = matches!(mode, Mode::Refresh | Mode::Rebind)
+            && snapshot
+                .applied
+                .as_ref()
+                .is_some_and(|a| a.graph == graph && a.hash == pending.config_hash);
+        if !already_applied {
+            // Re-enrolling can require starting the *same* graph. Its previous
+            // revision (or a rollback of it) must not confirm a failed start.
+            pending.activation_revision = Some(crate::kernel::advance_revision(observed.revision)?);
+        }
+        routing.install_pool_resources(&config, files, self.stop)?;
+        worker::check(self.stop, self.shutdown)?;
+        let mut next = self.current.clone();
+        next.pool_pending = Some(pending);
+        manager.commit(next)?;
+
+        // From here on, reconcile even on cancellation or failed activation.
+        // A checkpoint still awaiting recovery leaves the journal in place.
+        let result = if already_applied {
+            Ok(())
+        } else {
+            let start = observed.wants_running
+                || observed.running
+                || matches!(mode, Mode::Enroll { start: true });
+            routing
+                .handle(
+                    if start {
+                        "config.applyAndStart"
+                    } else {
+                        "config.apply"
+                    },
+                    json!({
+                        "config": config, "capture": capture, "displayNames": display_names,
+                        "sourceGraph": graph, "expectedRevision": observed.revision,
+                    }),
+                )
+                .map(|_| ())
+        };
+        drop(routing);
+        let reconciled = finish_pending(self.kernel, manager, self.stop, self.shutdown);
+        result.and(reconciled)
+    }
+}
+
 pub(super) fn perform(
-    kernel: &Arc<Mutex<Kernel>>,
+    kernel: &Mutex<Kernel>,
     manager: &Manager,
     task: Task,
     job: Option<u64>,
@@ -399,485 +625,105 @@ pub(super) fn perform(
     shutdown: &AtomicBool,
 ) -> Result<()> {
     let current = manager.state.lock().unwrap().library.clone();
-    let initial = match &task {
-        Task::Disconnect { keep_stash } => {
-            let mut next = (*current).clone();
-            // Disconnect abandons only the unverified delivery. The routing
-            // controller retains its own applied profile and recovery checkpoint.
-            next.pool_pending = None;
-            if let Some(connection) = next.pool.as_ref().filter(|_| !keep_stash) {
-                let (recipient, _) = connection.source.parts()?;
-                let prefix = format!("pool-{recipient}-");
-                if next
-                    .catalog
-                    .iter()
-                    .any(|group| group.id.starts_with(&prefix))
-                {
-                    let response = worker::helper(
-                        &json!({
-                            "operation": "poolForgetStash",
-                            "recipient": recipient,
-                            "stash": next.stash,
-                            "trusted": true,
-                        }),
-                        stop,
-                        shutdown,
-                    )?;
-                    next.pool = None;
-                    return worker::accept(manager, next, response, []);
-                }
-            }
-            next.pool = None;
-            return manager.commit(next);
-        }
-        Task::SetInterval(minutes) => {
-            let mut next = (*current).clone();
-            let connection = next
-                .pool
-                .as_mut()
-                .ok_or_else(|| error("Connect to a Pool first."))?;
-            connection.refresh_minutes = *minutes;
-            return manager.commit(next);
-        }
-        Task::Enroll(input) if current.pool.is_none() => Some(input),
-        Task::Enroll(_) => {
-            return Err(error(
-                "Disconnect from the current Pool before enrolling again.",
-            ))
-        }
-        Task::Preview(_) | Task::Bind(_) | Task::Refresh => None,
-    };
-    let preview = if let Task::Preview(input) = &task {
-        Some(input)
-    } else {
-        None
-    };
-    let rebind = if let Task::Bind(input) = &task {
-        Some(input)
-    } else {
-        None
-    };
-    if preview.is_some_and(|input| input.source.is_some()) && current.pool.is_some() {
-        return Err(error("Disconnect before reviewing a different Pool."));
-    }
-    let source = initial
-        .map(|input| &input.source)
-        .or_else(|| preview.and_then(|input| input.source.as_ref()))
-        .or_else(|| current.pool.as_ref().map(|pool| &pool.source))
-        .ok_or_else(|| error("Connect to a Pool first."))?;
-    let capture = initial
-        .map(|input| input.capture.as_str())
-        .or_else(|| preview.map(|input| input.capture.as_str()))
-        .or_else(|| rebind.map(|input| input.capture.as_str()))
-        .unwrap_or("current");
-    let expected_revision = initial
-        .map(|input| input.expected_revision)
-        .or_else(|| preview.map(|input| input.expected_revision))
-        .or_else(|| rebind.map(|input| input.expected_revision));
-    let expected_digest = initial
-        .and_then(|input| input.expected_digest.as_deref())
-        .or_else(|| rebind.map(|input| input.expected_digest.as_str()))
-        .or_else(|| preview.and_then(|input| input.expected_digest.as_deref()));
-    let expected_source_hash = initial
-        .and_then(|i| i.expected_source_hash.as_deref())
-        .or_else(|| preview.and_then(|i| i.expected_source_hash.as_deref()))
-        .or_else(|| rebind.and_then(|i| i.expected_source_hash.as_deref()));
-    let saved_selection = current
-        .pool
-        .as_ref()
-        .and_then(|pool| pool.selection.as_ref());
-    let mut selection = initial
-        .and_then(|input| input.selection.as_ref())
-        .or_else(|| rebind.and_then(|input| input.selection.as_ref()))
-        .or_else(|| preview.and_then(|input| input.selection.as_ref()))
-        .or_else(|| saved_selection.filter(|_| !preview.is_some_and(|p| p.use_defaults)))
-        .cloned();
-    let bindings = initial
-        .and_then(|input| input.bindings.as_ref())
-        .or_else(|| rebind.map(|input| &input.bindings))
-        .or_else(|| preview.and_then(|input| input.bindings.as_ref()))
-        .or_else(|| {
-            current
-                .pool
-                .as_ref()
-                .filter(|_| !preview.is_some_and(|input| input.reset_bindings))
-                .and_then(|connection| connection.bindings.as_ref())
-        });
-    let (recipient, _) = source.parts()?;
-    let refresh = matches!(task, Task::Refresh);
-    let (proof, applied, owner, attribution) = {
-        let routing = kernel
-            .lock()
-            .map_err(|_| error("Routing controller unavailable."))?;
-        let proof = routing.subscription_profile();
-        if let Some(expected) = expected_revision {
-            if expected != proof.revision
-                || expected_source_hash
-                    .is_some_and(|h| h != proof.source_hash.as_deref().unwrap_or_default())
-            {
-                return Err(error(
-                    "The applied graph changed. Review the capture choice and try again.",
-                ));
-            }
-        }
-        if refresh {
-            require_refresh_ready(&proof)?;
-        }
-        (
-            proof,
-            routing.pool_source()?,
-            current.owner_sid.clone(),
-            routing.attribution_root(),
-        )
-    };
-    if matches!(task, Task::Refresh)
-        && applied
-            .as_ref()
-            .and_then(|value| serde_json::from_str::<Value>(&value.0).ok())
-            .is_none_or(|graph| graph["poolId"] != recipient)
-    {
-        return Err(ApiError::new("POOL_LOCAL_ROUTING", "Pool updates are paused because a local graph was applied. Open Edit configuration choices to resume managed routing."));
-    }
-    let identity = if source.kind == "folder" {
-        crate::native::CoreIdentity::Owner(&owner)
-    } else {
-        crate::native::CoreIdentity::LocalService
-    };
-    let connection = current.pool.as_ref().filter(|_| initial.is_none());
-    let saved_apps = connection
-        .filter(|c| refresh && c.delivery_reader == DELIVERY_READER)
-        .map(|c| &c.portable_applications);
-    let previous_detection = saved_apps
-        .map(|apps| detect_apps(&attribution, &owner, &apps.descriptors, stop, shutdown))
-        .transpose()?;
-    let applications_changed = saved_apps
-        .zip(previous_detection.as_ref())
-        .is_some_and(|(apps, detected)| apps.paths != detected_paths(detected));
-    let validator = connection
-        .filter(|c| {
-            refresh
-                && !applications_changed
-                && c.delivery_reader == DELIVERY_READER
-                && !c.preference_base.is_null()
-        })
-        .and_then(|p| p.etag.as_ref());
-    let request = json!({"operation":"poolDownload","source":source,"etag":validator});
-    let response = match worker::helper_as(&request, identity, stop, shutdown) {
-        Err(error) if source.kind == "folder" && error.code == "OWNER_NOT_LOGGED_ON" => {
-            worker::helper(&request, stop, shutdown)
-        }
-        result => result,
-    }?;
-    let fetched: crate::subscription_http::Fetched =
-        serde_json::from_value(response).map_err(|_| error("Invalid Pool download response."))?;
-    let (bundle, published_version, content_digest) = match fetched.text {
-        Some(text) => crate::pool_access::publication(&text)?,
-        None => {
-            let saved = connection
-                .filter(|_| validator.is_some() && fetched.etag.as_ref() == validator)
-                .ok_or_else(|| error("The Pool server returned no publication."))?;
-            (Value::Null, saved.published_version, saved.digest.clone())
-        }
-    };
-    let pool_name = bundle["poolName"].as_str().map(str::to_owned);
-    if let Some((graph, device_layers)) = bundle["defaultGraph"]
-        .as_str()
-        .zip(saved_selection.and_then(|choice| choice.device_layers.as_ref()))
-        .filter(|_| selection.is_none() && preview.is_some_and(|input| input.use_defaults))
-    {
-        selection = Some(Selection {
-            graph: graph.into(),
-            follow_default: true,
-            device_layers: Some(device_layers.clone()),
-            ..Default::default()
-        });
-    }
-    if refresh || preview.is_some() {
-        if let Some(choice) = selection.as_mut().filter(|choice| choice.follow_default) {
-            if let Some(default) = bundle["defaultGraph"].as_str() {
-                choice.graph = default.into();
-            }
-        }
-    }
-    let mut migrated = None;
-    if let Some(connection) = connection {
-        if connection.published_version > published_version
-            || (published_version != 0
-                && connection.published_version == published_version
-                && connection.digest != content_digest)
-        {
-            return Err(error(
-                "The source returned an older or conflicting Pool publication.",
-            ));
-        }
-        let verified =
-            proof.source_hash.is_some() && connection.verified_source == proof.source_hash;
-        if refresh && (!verified || connection.preference_base.is_null()) {
-            let state = verify_routing(
-                connection,
-                applied.as_ref().map(|value| value.0.as_str()),
-                (connection.preference_base.is_null() && connection.digest == content_digest)
-                    .then_some(&bundle),
-                stop,
-                shutdown,
-            )?;
-            if connection.preference_base.is_null() {
-                migrated = Some((
-                    state["poolPreferenceBase"].clone(),
-                    digest(&state["managedRoutingState"].to_string()),
-                ));
-            }
-        }
-        if refresh
-            && !applications_changed
-            && connection.delivery_reader == DELIVERY_READER
-            && connection.digest == content_digest
-        {
-            if connection.published_version < published_version
-                || connection.etag != fetched.etag
-                || migrated.is_some()
-                || (!verified && connection.routing_digest.is_some())
-            {
-                let mut next = (*current).clone();
-                let saved = next.pool.as_mut().unwrap();
-                saved.published_version = published_version;
-                saved.etag = fetched.etag;
-                if let Some((base, hash)) = migrated {
-                    saved.preference_base = base;
-                    saved.routing_digest = Some(hash);
-                }
-                if saved.routing_digest.is_some() {
-                    saved.verified_source = proof.source_hash;
-                }
-                return manager.commit(next);
-            }
-            return Ok(());
-        }
-    }
-    if expected_digest.is_some_and(|expected| expected != content_digest) {
-        return Err(error(
-            "The Pool changed since your review. Reopen the latest Pool choices and try again.",
-        ));
-    }
-    let choice_names = connection.map(|pool| &pool.choice_names);
-    let same_graph = saved_selection.map(|s| &s.graph) == selection.as_ref().map(|s| &s.graph);
-    let preference_base = same_graph
-        .then(|| {
-            migrated
-                .as_ref()
-                .map(|m| &m.0)
-                .or_else(|| connection.map(|c| &c.preference_base))
-        })
-        .flatten();
-    let application_changes = initial
-        .and_then(|input| input.application_changes.as_ref())
-        .or_else(|| rebind.and_then(|input| input.application_changes.as_ref()));
-    let (descriptors, detection, preview_entries) = if applications_changed
-        && connection.is_some_and(|connection| connection.digest == content_digest)
-    {
-        let apps = saved_apps.unwrap();
-        (apps.descriptors.clone(), previous_detection.unwrap(), None)
-    } else if preview.is_some() || bundle["extensions"]["portableExecutablesV1"] == true {
-        let mut response = worker::helper(
-            &json!({"operation":"poolInspect","recipient":recipient,"appliedGraph":applied.as_ref().map(|value| &value.0),
-            "bundle":bundle,"capture":capture,"bindings":bindings,"poolSelection":selection,"poolChoiceNames":choice_names,
-            "poolPreferenceBase":preference_base}),
-            stop,
-            shutdown,
-        )?;
-        let entries = response["poolEntries"].take();
-        let manual = applied
-            .as_ref()
-            .and_then(|value| serde_json::from_str::<Value>(&value.0).ok())
-            .filter(|graph| graph["poolId"] == recipient);
-        let descriptors = entries["applications"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(|app| {
-                let id = app["id"].as_str()?;
-                let descriptor = app.get("executable")?;
-                let manual = application_changes
-                    .and_then(|changes| changes.get(id))
-                    .map_or_else(
-                        || {
-                            manual
-                                .as_ref()
-                                .and_then(|graph| graph["poolApplicationBindings"].get(id))
-                                .is_some()
-                        },
-                        |binding| binding.is_some(),
-                    );
-                (preview.is_some() || !manual).then(|| (id.to_owned(), descriptor.clone()))
-            })
-            .collect();
-        let detection = detect_apps(&attribution, &owner, &descriptors, stop, shutdown)?;
-        (descriptors, detection, Some(entries))
-    } else {
-        (BTreeMap::new(), json!({}), None)
-    };
-    if preview.is_some() {
-        let mut preview = preview_entries.ok_or_else(|| error("Missing Pool preview."))?;
-        let entries = preview
-            .as_object_mut()
-            .ok_or_else(|| error("Invalid Pool preview."))?;
-        entries.insert("digest".into(), json!(content_digest));
-        entries.insert("revision".into(), json!(proof.revision));
-        entries.insert(
-            "sourceHash".into(),
-            json!(proof.source_hash.unwrap_or_default()),
-        );
-        if let Some(applications) = entries
-            .get_mut("applications")
-            .and_then(Value::as_array_mut)
-        {
-            for application in applications {
-                if let Some(value) = application["id"].as_str().and_then(|id| detection.get(id)) {
-                    application["detection"] = value.clone();
-                }
-            }
-        }
-        let id = job.ok_or_else(|| error("Missing Pool preview job."))?;
-        manager.state.lock().unwrap().pool_preview = Some((id, preview));
-        return Ok(());
-    }
-    let candidate = worker::helper(
-        &json!({"operation":"poolPrepare","stash":current.stash.as_deref().unwrap_or(""),
-        "appliedGraph":applied.as_ref().map(|value| &value.0),"bundle":bundle,"recipient":recipient,
-        "capture":capture,"bindings":bindings,"poolSelection":selection,"poolChoiceNames":choice_names,
-        "applicationChanges":application_changes,"detectedApplications":detection,
-        "poolPreferenceBase":preference_base,"resetPreferences":rebind.map(|r| &r.reset_preferences),
-        "reconcileBindings":refresh}),
+    let check = Check {
+        current: &current,
+        kernel,
         stop,
         shutdown,
-    )?;
-    let graph = candidate["graph"]
-        .as_str()
-        .ok_or_else(|| error("Pool preparation omitted the graph."))?;
-    let stash = candidate["stash"]
-        .as_str()
-        .filter(|text| text.len() <= 64 * 1024 * 1024)
-        .ok_or_else(|| error("The combined Pool and local Stash exceeds 64 MiB."))?;
-    let catalog: Vec<Group> = serde_json::from_value(candidate["catalog"].clone())
-        .map_err(|_| error("Invalid prepared Pool Stash."))?;
-    if catalog.len() > 500
-        || catalog
-            .iter()
-            .map(|group| group.entries.len())
-            .sum::<usize>()
-            > 50000
-    {
-        return Err(error(
-            "The combined Pool and local Stash exceeds its capacity.",
-        ));
-    }
-    let name = candidate["name"]
-        .as_str()
-        .ok_or_else(|| error("Missing Pool configuration name."))?;
-    let mut device_settings = if candidate["poolDeviceSettings"].is_null() {
-        crate::pool_device::Settings::default()
-    } else {
-        serde_json::from_value(candidate["poolDeviceSettings"].clone())
-            .map_err(|_| error("Invalid prepared Pool Windows settings."))?
     };
-    device_settings.validate()?;
-    let pending = Pending {
-        connection: Connection {
-            source: source.clone(),
-            name: name.into(),
-            pool_name,
-            digest: content_digest,
-            etag: fetched.etag,
-            verified_source: None,
-            checked_at: now(),
-            refresh_minutes: initial.map_or_else(
-                || {
-                    current
-                        .pool
-                        .as_ref()
-                        .map_or_else(default_minutes, |pool| pool.refresh_minutes)
+    let saved = current.pool.as_ref();
+    let connected = || saved.ok_or_else(|| error("Connect to a Pool first."));
+    let request = match &task {
+        Task::Disconnect { keep_stash } => return check.disconnect(manager, *keep_stash),
+        Task::SetInterval(minutes) => return check.set_interval(manager, *minutes),
+        Task::Enroll(input) => {
+            if saved.is_some() {
+                return Err(error(
+                    "Disconnect from the current Pool before enrolling again.",
+                ));
+            }
+            Request {
+                mode: Mode::Enroll { start: input.start },
+                source: &input.source,
+                expected: Some(Expected {
+                    revision: input.expected_revision,
+                    source_hash: input.expected_source_hash.as_deref(),
+                    digest: input.expected_digest.as_deref(),
+                }),
+                capture: &input.capture,
+                selection: input.selection.as_ref(),
+                bindings: input.bindings.as_ref(),
+                application_changes: input.application_changes.as_ref(),
+                reset_preferences: None,
+                refresh_minutes: input.refresh_minutes,
+            }
+        }
+        Task::Preview(input) => {
+            let source = match &input.source {
+                Some(_) if saved.is_some() => {
+                    return Err(error("Disconnect before reviewing a different Pool."))
+                }
+                Some(source) => source,
+                None => &connected()?.source,
+            };
+            Request {
+                mode: Mode::Preview {
+                    use_defaults: input.use_defaults,
                 },
-                |input| input.refresh_minutes,
-            ),
-            published_version,
-            delivery_reader: DELIVERY_READER,
-            bindings: Some(
-                serde_json::from_value(candidate["bindings"].clone())
-                    .map_err(|_| error("Invalid prepared Pool inbound assignments."))?,
-            ),
-            selection: serde_json::from_value(candidate["poolSelection"].clone())
-                .map_err(|_| error("Invalid prepared Pool selection."))?,
-            choice_names: candidate["poolChoiceNames"].clone(),
-            routing_digest: Some(digest(&candidate["poolRoutingState"].to_string())),
-            preference_base: candidate["poolPreferenceBase"].clone(),
-            device_settings,
-            portable_applications: PortableApplications {
-                descriptors,
-                paths: detected_paths(&detection),
-            },
-        },
-        source_digest: digest(graph),
-        config_hash: Kernel::subscription_candidate_hash(&candidate)?,
-        stash: stash.into(),
-        catalog,
-        base_version: Some(current.version),
+                source,
+                expected: Some(Expected {
+                    revision: input.expected_revision,
+                    source_hash: input.expected_source_hash.as_deref(),
+                    digest: input.expected_digest.as_deref(),
+                }),
+                capture: &input.capture,
+                selection: input
+                    .selection
+                    .as_ref()
+                    .or_else(|| saved.filter(|_| !input.use_defaults)?.selection.as_ref()),
+                bindings: input
+                    .bindings
+                    .as_ref()
+                    .or_else(|| saved.filter(|_| !input.reset_bindings)?.bindings.as_ref()),
+                application_changes: None,
+                reset_preferences: None,
+                refresh_minutes: saved.map_or_else(default_minutes, |s| s.refresh_minutes),
+            }
+        }
+        Task::Bind(input) => {
+            let pool = connected()?;
+            Request {
+                mode: Mode::Rebind,
+                source: &pool.source,
+                expected: Some(Expected {
+                    revision: input.expected_revision,
+                    source_hash: input.expected_source_hash.as_deref(),
+                    digest: Some(&input.expected_digest),
+                }),
+                capture: &input.capture,
+                selection: input.selection.as_ref().or(pool.selection.as_ref()),
+                bindings: Some(&input.bindings),
+                application_changes: input.application_changes.as_ref(),
+                reset_preferences: Some(&input.reset_preferences),
+                refresh_minutes: pool.refresh_minutes,
+            }
+        }
+        Task::Refresh => {
+            let pool = connected()?;
+            Request {
+                mode: Mode::Refresh,
+                source: &pool.source,
+                expected: None,
+                capture: "current",
+                selection: pool.selection.as_ref(),
+                bindings: pool.bindings.as_ref(),
+                application_changes: None,
+                reset_preferences: None,
+                refresh_minutes: pool.refresh_minutes,
+            }
+        }
     };
-    let (plans, proxy) = kernel
-        .lock()
-        .map_err(|_| error("Routing controller unavailable."))?
-        .pool_resource_downloads(
-            &candidate["config"],
-            serde_json::from_value(candidate["resources"].clone())
-                .map_err(|_| error("Invalid prepared Pool resource files."))?,
-        )?;
-    worker::check(stop, shutdown)?;
-    let files = crate::resources::download_files(&plans, stop, proxy);
-    worker::check(stop, shutdown)?;
-    let files = files?;
-    let mut routing = kernel
-        .lock()
-        .map_err(|_| error("Routing controller unavailable."))?;
-    worker::check(stop, shutdown)?;
-    let observed = routing.subscription_profile();
-    if observed.revision != proof.revision
-        || observed.source_hash != proof.source_hash
-        || observed.wants_running != proof.wants_running
-    {
-        return Err(error(
-            "Routing changed during the Pool check. The previous configuration was kept.",
-        ));
-    }
-    if refresh {
-        require_refresh_ready(&observed)?;
-    }
-    let mut next = (*current).clone();
-    routing.install_pool_resources(&candidate["config"], files, stop)?;
-    // A publication can change an unselected graph or Stash without changing
-    // this computer's routing. Commit its delivery without invoking activation.
-    let already_applied = (refresh || rebind.is_some())
-        && applied
-            .as_ref()
-            .is_some_and(|(source, _, hash, _)| source == graph && hash == &pending.config_hash);
-    next.pool_pending = Some(pending);
-    manager.commit(next)?;
-    if already_applied {
-        drop(routing);
-        return finish_pending(kernel, manager, stop, shutdown);
-    }
-    let activate =
-        observed.wants_running || observed.running || initial.is_some_and(|input| input.start);
-    let result = routing.handle(if activate { "config.applyAndStart" } else { "config.apply" }, json!({
-        "config":candidate["config"],"capture":candidate["capture"],"displayNames":candidate["displayNames"],
-        "sourceGraph":graph,"expectedRevision":observed.revision,
-    }));
-    drop(routing);
-    if let Err(failure) = result {
-        // Reconcile against the authoritative profile after any guarded rollback.
-        // If recovery still owns a checkpoint, leave the Pool journal intact.
-        let _ = finish_pending(kernel, manager, stop, shutdown);
-        return Err(failure);
-    }
-    finish_pending(kernel, manager, stop, shutdown)
+    check.deliver(manager, job, request)
 }
 
 pub(super) fn finish_pending(
@@ -887,33 +733,15 @@ pub(super) fn finish_pending(
     shutdown: &AtomicBool,
 ) -> Result<()> {
     let current = manager.state.lock().unwrap().library.clone();
-    let Some(pending) = &current.pool_pending else {
+    let mut next = (*current).clone();
+    let Some(mut pending) = next.pool_pending.take() else {
         return Ok(());
     };
-    let controller = || {
-        kernel
-            .lock()
-            .map_err(|_| error("Routing controller unavailable."))
-    };
-    let mut routing = controller()?;
-    let mut next = (*current).clone();
-    next.pool_pending = None;
-    let Some((graph, revision, hash, source_hash)) =
-        routing.pool_source()?.filter(|(graph, _, hash, _)| {
-            hash == &pending.config_hash && digest(graph) == pending.source_digest
-        })
-    else {
+    let mut routing = controller(kernel)?;
+    let Some(applied) = routing.pool_source()?.filter(|a| pending.matches(a)) else {
         return manager.commit(next);
     };
-    let applied = Applied {
-        graph,
-        revision,
-        hash,
-        source_hash,
-    };
-    let mut connection = pending.connection.clone();
-    connection.verified_source = Some(applied.source_hash.clone());
-    next.pool = Some(connection);
+    pending.connection.verified_source = Some(applied.source_hash.clone());
     if pending.base_version != Some(current.version) {
         // Regular subscriptions can change while the routing proof is deferred.
         // Only the committed Pool's groups come from the frozen delivery.
@@ -925,14 +753,16 @@ pub(super) fn finish_pending(
             stop,
             shutdown,
         )?;
-        routing = controller()?;
+        routing = controller(kernel)?;
         require_same_source(&routing, &applied)?;
+        next.pool = Some(pending.connection);
         next.applied = Some(applied);
         return worker::accept(manager, next, stash, []);
     }
     next.applied = Some(applied);
-    next.stash = Some(pending.stash.clone());
-    next.catalog = pending.catalog.clone();
+    next.pool = Some(pending.connection);
+    next.stash = Some(pending.stash);
+    next.catalog = pending.catalog;
     next.version = next
         .version
         .checked_add(1)
@@ -941,14 +771,11 @@ pub(super) fn finish_pending(
 }
 
 fn require_same_source(routing: &Kernel, applied: &Applied) -> Result<()> {
-    if routing
-        .pool_source()?
-        .is_none_or(|(_, revision, hash, source_hash)| {
-            revision != applied.revision
-                || hash != applied.hash
-                || source_hash != applied.source_hash
-        })
-    {
+    if routing.pool_source()?.is_none_or(|now| {
+        now.revision != applied.revision
+            || now.hash != applied.hash
+            || now.source_hash != applied.source_hash
+    }) {
         return Err(error(
             "Routing changed while restoring the Pool delivery. Wayrill will check again.",
         ));
@@ -992,4 +819,35 @@ pub(super) fn next_check(state: &State) -> Instant {
         Duration::from_secs(60 * minutes)
     };
     Instant::now() + delay
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reenrollment_cannot_be_confirmed_by_identical_routes_before_start_or_after_rollback() {
+        let mut applied = Applied {
+            graph: "same graph".into(),
+            revision: 12,
+            hash: "config".into(),
+            source_hash: "source".into(),
+        };
+        let mut pending: Pending = serde_json::from_value(json!({
+            "connection": {"source":{"kind":"folder","address":"C:\\Pool","invite":"fixture"},
+                "name":"Test","digest":"delivery","checkedAt":1},
+            "sourceDigest":digest(&applied.graph),"configHash":"config","stash":"{}","catalog":[]
+        }))
+        .unwrap();
+        assert!(pending.matches(&applied)); // Legacy journal, no revision proof.
+        pending.activation_revision =
+            Some(crate::kernel::advance_revision(applied.revision).unwrap());
+        let reopened: Pending =
+            serde_json::from_slice(&serde_json::to_vec(&pending).unwrap()).unwrap();
+        assert!(!reopened.matches(&applied));
+        applied.revision += 1;
+        assert!(reopened.matches(&applied));
+        applied.revision += 1;
+        assert!(!reopened.matches(&applied));
+    }
 }

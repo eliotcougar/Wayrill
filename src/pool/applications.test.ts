@@ -318,11 +318,9 @@ it('publishes a usable baseline for old clients and restores only supported exte
     graphs: wire.graphs.map(({ id, bundle }) => ({ id, bundle })),
     layers: wire.layers.map(({ id, name, data }) => ({ id, name, data })),
   };
-  const read = (delivery: PoolDelivery, selectLayer = false) =>
-    resolvePoolDelivery(
-      delivery,
-      selectLayer ? { graph: 'graph', filters: { filter: 'optional' } } : undefined,
-    ).bundle;
+  const selection = { graph: 'graph', filters: { filter: 'optional' } };
+  const read = (value: unknown, selectLayer = false) =>
+    resolvePoolDelivery(value, selectLayer ? selection : undefined).bundle;
   expect(table(read(previous, true)).rules[0]).toMatchObject({
     enabled: true,
     applications: [],
@@ -330,6 +328,19 @@ it('publishes a usable baseline for old clients and restores only supported exte
   });
   expect(table(read(wire)).rules).toEqual(table(baseline).rules);
   expect(table(read(wire, true)).rules[0].applications).toEqual(table(layer).rules[0].applications);
-  wire.graphs[0].extensions = { futureCapabilityV2: { unknownShape: [1, 2, 3] } };
-  expect(table(read(wire)).rules).toEqual(table(read(previous)).rules);
+  // A subscriber with a saved layer selection must still be able to refresh
+  // when a publisher adds optional features at any level of the catalog.
+  const future = { futureCapabilityV2: { unknownShape: [1, 2, 3] } };
+  const updated = {
+    ...wire,
+    extensions: future,
+    graphs: [{ ...wire.graphs[0], extensions: future }],
+    layers: [{ ...wire.layers[0], extensions: future }],
+  };
+  const saved = resolvePoolDelivery(wire, selection).selection;
+  const received: unknown = JSON.parse(JSON.stringify(updated));
+  expect(table(read(received)).rules).toEqual(table(read(previous)).rules);
+  expect(table(resolvePoolDelivery(received, saved).bundle).rules).toEqual(
+    table(read(previous, true)).rules,
+  );
 });

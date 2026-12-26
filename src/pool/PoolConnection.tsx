@@ -1,6 +1,5 @@
 import { useRef, useState } from 'react';
 import Dialog from '../components/Dialog';
-import './pool.css';
 import { parseGraph } from '../graph/model';
 import { recordOrEmpty, ownValue } from '../graph/xrayJson';
 import { exportFile } from '../exportFile';

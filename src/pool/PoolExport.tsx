@@ -6,7 +6,6 @@ import type { Stash } from '../profiles/import';
 import { errorText } from '../serviceClient';
 import { capturePoolGraph, capturePoolStash, poolInputs } from './model';
 import { sendPoolExport } from './handoff';
-import './pool.css';
 
 export default function PoolExport({
   mode,

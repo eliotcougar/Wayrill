@@ -1175,6 +1175,61 @@ it('reads a local draft deployment target before allowing remote validation', as
   expect(host.querySelector('[aria-label="Validate and apply configuration"]')).not.toBeNull();
   expect(client.validateConfig).not.toHaveBeenCalled();
 });
+it('keeps the selected remote file when replacing a graph with a local example', async () => {
+  await act(async () => button('Open graph').click());
+  await menuAction('File', 'Load Example');
+  await act(async () => button('Server configuration').click());
+  await act(async () => button('Apply…').click());
+  expect(client.read).toHaveBeenCalledTimes(2);
+  expect(client.read).toHaveBeenLastCalledWith('FlauntVPN', snapshot.path, expect.any(AbortSignal));
+});
+
+it('keeps a late deployment target read from binding another server to the first server’s hashes', async () => {
+  vi.mocked(client.sessions).mockResolvedValue({
+    ...inventory,
+    sessions: [...inventory.sessions, otherProfile],
+  });
+  await act(async () => button('Import servers').click());
+  await act(async () =>
+    host.querySelector<HTMLInputElement>('.server-catalog-options input')!.click(),
+  );
+  await act(async () => button('Import selected').click());
+  const other = loadServers().find((server) => server.name === otherProfile.name)!;
+  await menuAction('File', 'Load Example');
+  await act(async () => button('Server configuration').click());
+  await selectServer();
+  let resolve!: (snapshot: ConfigSnapshot) => void;
+  vi.mocked(client.read)
+    .mockReturnValueOnce(
+      new Promise<ConfigSnapshot>((done) => {
+        resolve = done;
+      }),
+    )
+    .mockResolvedValueOnce({
+      ...snapshot,
+      sha256: 'b'.repeat(64),
+      companion: { path: '/etc/xray/second.wayrill.json', sha256: 'd'.repeat(64) },
+    });
+  await act(async () => button('Apply…').click());
+  await selectServer(other.id);
+  await act(async () => button('Apply…').click());
+  await act(async () =>
+    resolve({
+      ...snapshot,
+      companion: { path: '/etc/xray/first.wayrill.json', sha256: 'c'.repeat(64) },
+    }),
+  );
+  await act(async () => button('Validate on server').click());
+  expect(client.validateConfig).toHaveBeenCalledWith(
+    otherProfile.id,
+    expect.objectContaining({
+      expectedSha256: 'b'.repeat(64),
+      expectedWayrillSha256: 'd'.repeat(64),
+    }),
+    expect.any(AbortSignal),
+  );
+});
+
 it('updates the server snapshot and draft baseline only after confirmed successful apply', async () => {
   vi.stubGlobal('crypto', {
     randomUUID: () => webcrypto.randomUUID(),
@@ -1188,9 +1243,10 @@ it('updates the server snapshot and draft baseline only after confirmed successf
   await act(async () => nodeButton('direct').click());
   await inputValue('Outbound tag', 'renamed-direct');
   await act(async () => button('Apply changes').click());
+  let plan = 0;
   vi.mocked(client.validateConfig).mockImplementation(async (_session, request) => ({
     version: 1,
-    id: 'b'.repeat(32),
+    id: String(++plan).padStart(32, '0'),
     valid: true,
     path: request.path,
     service: request.service,
@@ -1219,7 +1275,7 @@ it('updates the server snapshot and draft baseline only after confirmed successf
     configResult: {
       path: snapshot.path,
       service: 'xray.service',
-      planId: 'b'.repeat(32),
+      planId: request.planId!,
       backupPath: '/private/config.backup',
       originalSha256: 'a'.repeat(64),
       installedSha256: hash(submitted().configText),
@@ -1233,6 +1289,25 @@ it('updates the server snapshot and draft baseline only after confirmed successf
     [...host.querySelectorAll<HTMLButtonElement>('dialog button')].find(
       (item) => item.textContent.trim() === 'Apply…',
     )!;
+  vi.mocked(client.startAction).mockImplementationOnce(async (_session, request) => ({
+    version: 1,
+    id: request.id,
+    action: 'applyConfig',
+    state: 'failed',
+    stage: 'Failed',
+    percent: null,
+    message: 'Rolled back',
+    logs: [],
+    createdAt: Date.now() / 1000,
+    updatedAt: Date.now() / 1000,
+    bootId: 'boot',
+  }));
+  await act(async () => modalApply().click());
+  await act(async () => button('Apply & restart').click());
+  expect(host.querySelector('.snapshot-hash')?.getAttribute('title')).toBe(snapshot.sha256);
+  expect(host.querySelector('.users-draft-label')).not.toBeNull();
+  await act(async () => button('Validate on server').click());
+  expect(vi.mocked(client.validateConfig).mock.calls[1][1].configText).toBe(submitted().configText);
   await act(async () => modalApply().click());
   await act(async () => button('Apply & restart').click());
   expect(host.querySelector('.snapshot-hash')?.getAttribute('title')).toBe(

@@ -8,6 +8,71 @@ import { compileXrayGraph, syncXrayConnections } from './xrayCompiler';
 import { importXrayConfig } from './xrayImport';
 import { cloneJson, jsonDifferences, parseXrayJson } from './xrayJson';
 import { nativeOutputs } from './xrayNodes';
+import { importXrayConfig as importServer } from '../../aquifer/src/graph/xrayImport';
+import { compileXrayGraph as compileServer } from '../../aquifer/src/graph/xrayCompiler';
+
+it('routes by namespace without expanding the entire native outbound pool in either editor', () => {
+  const source = {
+    outbounds: [
+      { protocol: 'freedom' },
+      ...Array.from({ length: 300 }, (_, i) => ({ tag: `regional-${i}`, protocol: 'freedom' })),
+    ],
+    routing: {
+      rules: [
+        { type: 'field', domain: ['full:a.example'], outboundTag: 'regional-299' },
+        { type: 'field', domain: ['full:b.example'], balancerTag: 'regional-299' },
+      ],
+      balancers: [{ tag: 'regional-299', selector: ['regional-'], fallbackTag: 'regional-42' }],
+    },
+  };
+  const input = JSON.stringify(source);
+  const local = importXrayConfig(input);
+  const server = importServer(input);
+  for (const graph of [local, server]) {
+    expect(graph.xray?.outboundPool).toHaveLength(298);
+    const filter = graph.nodes.find((node) => node.data.kind === 'routing-filter')!;
+    const table = readRuleTable(filter.data.settings);
+    const target = (output: string) =>
+      graph.edges.find((edge) => edge.source === filter.id && edge.sourceHandle === output)?.target;
+    expect(target(table.rules[0].output)).toBe(graph.xray?.outboundOrder[300]);
+    expect(target(table.rules[1].output)).toBe(graph.xray?.balancerOrder[0]);
+    expect(target(table.defaultOutput)).toBe(graph.xray?.outboundOrder[0]);
+  }
+  expect(compileXrayGraph(local).config).toEqual(source);
+  expect(compileServer(server).config).toEqual(source);
+});
+
+it('keeps a case-insensitive native Tag visible when referenced from a large pool', () => {
+  const tag = 'a'.repeat(63) + '🌎';
+  const source = {
+    outbounds: [
+      ...Array.from({ length: 256 }, (_, i) => ({ tag: `edge-${i}`, protocol: 'freedom' })),
+      { Tag: tag, protocol: 'freedom' },
+    ],
+    routing: { rules: [{ type: 'field', network: 'tcp', outboundTag: tag }] },
+  };
+  const input = JSON.stringify(source);
+  const local = importXrayConfig(input);
+  const server = importServer(input);
+  for (const graph of [local, server]) {
+    const filter = graph.nodes.find((node) => node.data.kind === 'routing-filter')!;
+    expect(readRuleTable(filter.data.settings).outputs[0].name).toBe('a'.repeat(63));
+  }
+  expect(compileXrayGraph(local).config).toEqual(source);
+  expect(compileServer(server).config).toEqual(source);
+});
+
+it('only the server editor can materialize an API destination', () => {
+  const input = JSON.stringify({
+    api: { tag: 'internal', services: ['StatsService'] },
+    outbounds: [{ tag: 'out', protocol: 'freedom' }],
+    routing: { rules: [{ type: 'field', network: 'tcp', outboundTag: 'internal' }] },
+  });
+  expect(() => importXrayConfig(input)).toThrow('API virtual outbound');
+  const server = importServer(input);
+  expect(server.nodes.some((node) => node.data.kind === 'xray-internal')).toBe(true);
+  expect(compileServer(server).config).toEqual(JSON.parse(input));
+});
 
 // Deliberately fictional; public fixtures and UI QA must never contain host credentials.
 export function nativeFixture(): Record<string, unknown> {

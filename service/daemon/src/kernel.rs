@@ -7,6 +7,7 @@ use crate::{
     capture::{self, Plan},
     events::Events,
     native::{validate_core, CoreIdentity, CoreProcess},
+    operation_gate::{Command, Execution, Foreground},
     proxy::ProxyManager,
     storage,
     traffic::{Bridge, EndpointPageInput, MetricsReading, MetricsRequest, Traffic},
@@ -21,6 +22,7 @@ use std::{
     sync::Arc,
     time::{Duration, Instant},
 };
+use wayrill_protocol::CommandKind;
 use wayrill_protocol::{
     companion::Policy as TimezonePolicy, listener_endpoints, normalize_config, params, ApiError,
     ListenerEndpoint, ListenerNetwork, Result,
@@ -111,20 +113,6 @@ struct ConfigInput {
 }
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct ApplyInput {
-    #[serde(default)]
-    source_graph_token: Option<String>,
-    #[serde(default)]
-    source_graph: Option<String>,
-    config: Value,
-    #[serde(default)]
-    display_names: DisplayNames,
-    #[serde(default)]
-    capture: Option<Plan>,
-    expected_revision: u64,
-}
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct ActivateInput {
     #[serde(default)]
     source_graph_token: Option<String>,
@@ -210,7 +198,7 @@ pub struct Kernel {
 }
 // Authenticate exactly what was stored before serde adds new defaults. Hashing
 // a deserialized Plan first rejects valid profiles after a new optional field.
-fn advance_revision(revision: u64) -> Result<u64> {
+pub(crate) fn advance_revision(revision: u64) -> Result<u64> {
     revision.checked_add(1).ok_or_else(|| {
         ApiError::new(
             "REVISION_EXHAUSTED",
@@ -544,7 +532,7 @@ impl Kernel {
     }
     pub(crate) fn subscription_source_graph(
         &self,
-    ) -> Result<Option<(String, u64, String, String)>> {
+    ) -> Result<Option<crate::subscriptions::Applied>> {
         let Some(profile) = &self.profile else {
             return Ok(None);
         };
@@ -552,16 +540,16 @@ impl Kernel {
             .source_graph
             .as_ref()
             .map(|source| {
-                Ok((
-                    source.open()?,
-                    profile.revision,
-                    profile.hash.clone(),
-                    source.hash.clone(),
-                ))
+                Ok(crate::subscriptions::Applied {
+                    graph: source.open()?,
+                    revision: profile.revision,
+                    hash: profile.hash.clone(),
+                    source_hash: source.hash.clone(),
+                })
             })
             .transpose()
     }
-    pub(crate) fn pool_source(&self) -> Result<Option<(String, u64, String, String)>> {
+    pub(crate) fn pool_source(&self) -> Result<Option<crate::subscriptions::Applied>> {
         require_recovered(&self.profile_path)?;
         if let Some(error) = &self.profile_recovery {
             return Err(error.clone());
@@ -600,9 +588,9 @@ impl Kernel {
     ) -> Result<()> {
         self.resources.install_pool_files(config, files, stop)
     }
-    pub(crate) fn subscription_candidate_hash(candidate: &Value) -> Result<String> {
-        let config = normalize_config(candidate["config"].clone())?;
-        let capture: Option<Plan> = serde_json::from_value(candidate["capture"].clone())
+    pub(crate) fn subscription_candidate_hash(config: &Value, capture: &Value) -> Result<String> {
+        let config = normalize_config(config.clone())?;
+        let capture: Option<Plan> = serde_json::from_value(capture.clone())
             .map_err(|_| ApiError::new("SUBSCRIPTION_GRAPH", "Invalid compiled capture plan."))?;
         Ok(profile_hash(&config, capture.as_ref()))
     }
@@ -612,7 +600,9 @@ impl Kernel {
             .as_ref()
             .filter(|p| p.revision == revision)
             .ok_or_else(|| ApiError::new("REVISION_CONFLICT", "The applied graph changed."))?;
-        if Self::subscription_candidate_hash(candidate)? != profile.hash {
+        if Self::subscription_candidate_hash(&candidate["config"], &candidate["capture"])?
+            != profile.hash
+        {
             return Err(ApiError::new(
                 "SUBSCRIPTION_GRAPH",
                 "The graph does not match the applied configuration.",
@@ -636,19 +626,6 @@ impl Kernel {
             "SUBSCRIPTION_PROXY",
             "Start a plain HTTP-compatible loopback proxy inbound to download through Wayrill.",
         ))
-    }
-    pub(crate) fn retain_test_reservation(
-        &mut self,
-        job: u64,
-        reservation: Option<crate::operation_gate::Foreground>,
-    ) {
-        self.outbound_tests.retain_reservation(job, reservation);
-    }
-    pub(crate) fn retain_diagnostic_reservation(
-        &mut self,
-        reservation: Option<crate::operation_gate::Foreground>,
-    ) {
-        self.routing_diagnostics.retain_reservation(reservation);
     }
     pub(crate) fn subscription_test(&mut self, method: &str, input: Value) -> Result<Value> {
         if method == "outbounds.testStart" {
@@ -840,7 +817,55 @@ impl Kernel {
             .unwrap_or(Value::Null)
     }
     pub fn snapshot(&self) -> Value {
-        json!({"appProtection":self.protection.summary(),"serviceVersion":env!("CARGO_PKG_VERSION"),"apiVersion":1,"instanceId":self.events.instance_id,"ownerSid":self.owner,"uptimeSeconds":self.started.elapsed().as_secs(),"config":{"present":self.profile.is_some(),"revision":self.revision(),"sha256":self.profile.as_ref().map(|p|&p.hash),"recoveryError":self.profile_recovery},"startup":self.startup.snapshot(self.recovery.boot_waiting()),"lifecycle":self.lifecycle,"recovery":self.recovery.snapshot(),"core":{"userSid":self.core.as_ref().map(|c|&c.user_sid),"state":self.core_state,"failureSource":self.health_fault,"pid":self.core.as_ref().map(|c|c.pid),"generation":self.generation,"version":crate::native::XRAY_VERSION,"lastError":self.last_error},"tun":self.tun.status(),"fakeDns":self.fake_dns_status(),"network":self.network.snapshot(),"tunAdapters":self.tun.adapter_preferences().ok(),"systemProxy":self.proxy.status(),"systemCapture":self.proxy.extras.summary(),"userSettings":{"waitingForUser":self.proxy.user_deferred(),"lastError":self.user_settings_error.as_ref().filter(|_|self.proxy.user_deferred())},"traffic":self.statistics.snapshot(),"observation":self.observation.as_ref().filter(|(generation, time, _)| *generation == self.generation && self.core_state == CoreState::Running && time.elapsed() < Duration::from_secs(10)).map(|(_, _, value)| value),"resources":self.resource_status(self.resources.snapshot())})
+        let waiting_for_user = self.proxy.user_deferred();
+        let observation = self
+            .observation
+            .as_ref()
+            .filter(|(generation, time, _)| {
+                *generation == self.generation
+                    && self.core_state == CoreState::Running
+                    && time.elapsed() < Duration::from_secs(10)
+            })
+            .map(|(_, _, value)| value);
+        json!({
+            "appProtection": self.protection.summary(),
+            "serviceVersion": env!("CARGO_PKG_VERSION"),
+            "apiVersion": 1,
+            "instanceId": self.events.instance_id,
+            "ownerSid": self.owner,
+            "uptimeSeconds": self.started.elapsed().as_secs(),
+            "config": {
+                "present": self.profile.is_some(),
+                "revision": self.revision(),
+                "sha256": self.profile.as_ref().map(|p| &p.hash),
+                "recoveryError": self.profile_recovery,
+            },
+            "startup": self.startup.snapshot(self.recovery.boot_waiting()),
+            "lifecycle": self.lifecycle,
+            "recovery": self.recovery.snapshot(),
+            "core": {
+                "userSid": self.core.as_ref().map(|c| &c.user_sid),
+                "state": self.core_state,
+                "failureSource": self.health_fault,
+                "pid": self.core.as_ref().map(|c| c.pid),
+                "generation": self.generation,
+                "version": crate::native::XRAY_VERSION,
+                "lastError": self.last_error,
+            },
+            "tun": self.tun.status(),
+            "fakeDns": self.fake_dns_status(),
+            "network": self.network.snapshot(),
+            "tunAdapters": self.tun.adapter_preferences().ok(),
+            "systemProxy": self.proxy.status(),
+            "systemCapture": self.proxy.extras.summary(),
+            "userSettings": {
+                "waitingForUser": waiting_for_user,
+                "lastError": self.user_settings_error.as_ref().filter(|_| waiting_for_user),
+            },
+            "traffic": self.statistics.snapshot(),
+            "observation": observation,
+            "resources": self.resource_status(self.resources.snapshot()),
+        })
     }
     pub(crate) fn hello(&self) -> Value {
         json!({"serviceVersion":env!("CARGO_PKG_VERSION"),"apiVersion":1,"instanceId":self.events.instance_id,"capabilities":["service.sync","subscriptions.service","subscriptions.replace","pool.managed","service.startup","resources.management","resources.browse","xray.lifecycle","routing.commandReceipts","xray.routingLive","routing.diagnostics","config.refreshOutbounds","windows.tun","windows.tun.adapters","windows.tun.applications","windows.tun.fakedns","windows.tun.nat","windows.tun.sharing","windows.ics.graph","xray.observatory","xray.statistics","xray.routingLog","routing.activity","companion.routes","xray.statistics.pages","xray.statistics.sorting","xray.statistics.reset","outbounds.testing","outbounds.interfaces","xray.nativeImport","xray.protocols","config.validate","config.apply","config.applyAndStart","config.rebuildRouting","config.displayNames","events.replay","windows.catalog","windows.loopback","system.capture","system.capture.diagnostics","system.capture.scope"],"notImplemented":["firewallRules","coreAutoUpdate","fullGraphCompilation"],"protocols":{"inbound":wayrill_protocol::INBOUND_PROTOCOLS,"outbound":wayrill_protocol::OUTBOUND_PROTOCOLS,"adapterRuntime":true},"maxFrameBytes":wayrill_protocol::MAX_FRAME,"maxConfigBytes":wayrill_protocol::MAX_CONFIG,"maxOutbounds":wayrill_protocol::MAX_OUTBOUNDS,"maxRoutingRules":wayrill_protocol::MAX_ROUTING_RULES})
@@ -903,59 +928,70 @@ impl Kernel {
         self.tun.outbound_egress()
     }
     pub fn handle(&mut self, method: &str, input: Value) -> Result<Value> {
+        // Subscription maintenance already holds the background reservation.
+        self.handle_command(method.into(), input, None)
+    }
+
+    pub(crate) fn handle_command(
+        &mut self,
+        command: Command<'_>,
+        input: Value,
+        reservation: Option<Foreground>,
+    ) -> Result<Value> {
         let events = self.events.clone();
-        crate::activity::with_events(events, || self.handle_observed(method, input))
-    }
-    fn handle_observed(&mut self, method: &str, input: Value) -> Result<Value> {
-        use crate::lifecycle::Operation;
-        let operation = match method {
-            "config.applyAndStart" | "config.refreshOutbounds" | "config.rebuildRouting" => {
-                Some(Operation::Apply)
+        crate::activity::with_events(events, || {
+            if let Execution::Routing(operation) = command.execution {
+                self.begin_progress(operation);
             }
-            "core.start" => Some(Operation::Start),
-            "core.restart" => Some(Operation::Restart),
-            "core.stop" | "core.stopForUpgrade" => Some(Operation::Stop),
-            _ => None,
-        };
-        if let Some(operation) = operation {
-            self.begin_progress(operation);
-        }
-        let result = self.handle_request(method, input);
-        if operation.is_some() {
-            self.end_progress();
-            // The reply must include the terminal state, not a snapshot taken
-            // inside the operation while its progress was still active.
-            return result.map(|_| {
-                let mut reply = self.snapshot();
-                if method == "core.stopForUpgrade" {
-                    // Older installers require this retirement acknowledgement.
-                    reply["capture"] = json!({"state":"stopped"});
+            let result = self.handle_request(command, input);
+            match command.execution {
+                Execution::Routing(_) => {
+                    self.end_progress();
+                    // Publish a terminal snapshot even when the handler captured progress.
+                    result?;
+                    let mut reply = self.snapshot();
+                    if command.kind == CommandKind::StopForUpgrade {
+                        // Older installers require this retirement acknowledgement.
+                        reply["capture"] = json!({"state":"stopped"});
+                    }
+                    Ok(reply)
                 }
-                reply
-            });
-        }
-        result
+                Execution::Probe => {
+                    let reply = result?;
+                    if let Some(job) = reply["job"].as_u64() {
+                        self.outbound_tests.retain_reservation(job, reservation);
+                    }
+                    Ok(reply)
+                }
+                Execution::Diagnostic => {
+                    let reply = result?;
+                    self.routing_diagnostics.retain_reservation(reservation);
+                    Ok(reply)
+                }
+                Execution::Foreground | Execution::Inline => result,
+            }
+        })
     }
-    fn handle_request(&mut self, method: &str, input: Value) -> Result<Value> {
-        if matches!(
-            method,
-            "config.apply"
-                | "config.applyAndStart"
-                | "config.refreshOutbounds"
-                | "tun.sharing.repair"
-                | "core.start"
-                | "core.restart"
-        ) && crate::upgrade::pending(&self.profile_path)
-        {
+
+    fn activation_input(&mut self, input: Value) -> Result<ActivateInput> {
+        let mut p: ActivateInput = params(input)?;
+        if let Some(token) = p.source_graph_token.take() {
+            if p.source_graph.is_some() {
+                return Err(ApiError::new(
+                    "INVALID_PARAMS",
+                    "Supply one source graph representation.",
+                ));
+            }
+            p.source_graph = Some(self.subscriptions.take_source(&token)?);
+        }
+        Ok(p)
+    }
+    fn handle_request(&mut self, command: Command<'_>, input: Value) -> Result<Value> {
+        let method = command.method;
+        if command.waits_for_recovery() && crate::upgrade::pending(&self.profile_path) {
             return Err(ApiError::new("UPGRADE_RECOVERY_PENDING", "The update is restoring previous routing and Windows settings automatically. Stop cancels that recovery before applying another configuration."));
         }
-        if self.protection.upgrading()
-            && crate::operation_gate::requires_foreground(method)
-            && !matches!(
-                method,
-                "core.stop" | "core.stopForUpgrade" | "config.rebuildRouting"
-            )
-        {
+        if self.protection.upgrading() && command.blocked_during_upgrade() {
             return Err(ApiError::new("UPGRADE_IN_PROGRESS", "Wayrill is being updated. Routing and app protection are held for the replacement service."));
         }
         if self.shutting_down {
@@ -972,7 +1008,7 @@ impl Kernel {
             }
             return Ok(result);
         }
-        if method == "routing.diagnosticStart" {
+        if command.kind == CommandKind::StartDiagnostic {
             let mut request: crate::routing_diagnostics::Input = params(input)?;
             let cancel = request
                 .ticket
@@ -1047,13 +1083,10 @@ impl Kernel {
             let proxy_port = self.subscription_proxy_port().ok();
             self.resources.set_proxy_port(proxy_port);
             if (self.outbound_tests.busy() || self.routing_diagnostics.busy())
-                && [
-                    "resources.update",
-                    "resources.ensure",
-                    "resources.uploadCommit",
-                    "resources.configure",
-                ]
-                .contains(&method)
+                && matches!(
+                    command.kind,
+                    CommandKind::UpdateResources | CommandKind::ConfigureResources
+                )
             {
                 return Err(ApiError::new(
                     "BUSY",
@@ -1066,18 +1099,7 @@ impl Kernel {
             }
             return Ok(result);
         }
-        if [
-            "config.validate",
-            "config.apply",
-            "config.applyAndStart",
-            "config.refreshOutbounds",
-            "config.rebuildRouting",
-            "core.start",
-            "core.restart",
-            "startup.set",
-        ]
-        .contains(&method)
-        {
+        if command.requires_idle_resources() {
             self.resources.require_idle()?;
         }
         if method.starts_with("privateForwarding.") {
@@ -1191,7 +1213,7 @@ impl Kernel {
             }
             "tun.adapters.set" => {
                 let value: crate::tun::adapters::Preferences = params(input)?;
-                if self.core.is_some() || self.tun.status()["state"] != "stopped" {
+                if self.core.is_some() || self.tun.has_capture() {
                     return Err(ApiError::new(
                         "TUN_RUNNING",
                         "Stop routing before changing adapter management.",
@@ -1427,16 +1449,7 @@ impl Kernel {
                 )
             }
             "config.apply" => {
-                let mut p: ApplyInput = params(input)?;
-                if let Some(token) = p.source_graph_token.take() {
-                    if p.source_graph.is_some() {
-                        return Err(ApiError::new(
-                            "INVALID_PARAMS",
-                            "Supply one source graph representation.",
-                        ));
-                    }
-                    p.source_graph = Some(self.subscriptions.take_source(&token)?);
-                }
+                let p = self.activation_input(input)?;
                 if p.expected_revision != self.revision() {
                     return Err(ApiError::new(
                         "REVISION_CONFLICT",
@@ -1483,16 +1496,7 @@ impl Kernel {
                 Ok(self.snapshot())
             }
             "config.applyAndStart" | "config.refreshOutbounds" | "config.rebuildRouting" => {
-                let mut p: ActivateInput = params(input)?;
-                if let Some(token) = p.source_graph_token.take() {
-                    if p.source_graph.is_some() {
-                        return Err(ApiError::new(
-                            "INVALID_PARAMS",
-                            "Supply one source graph representation.",
-                        ));
-                    }
-                    p.source_graph = Some(self.subscriptions.take_source(&token)?);
-                }
+                let p = self.activation_input(input)?;
                 if method == "config.refreshOutbounds" {
                     let next = normalize_config(p.config.clone())?;
                     let previous = self.profile.as_ref().ok_or_else(|| {
@@ -1996,7 +2000,7 @@ impl Kernel {
                 .capture
                 .as_ref()
                 .is_some_and(|p| p.tun_sharing.is_some())
-                && self.tun.status()["sharing"]["restoreNativeOnBoot"].as_bool() == Some(false)
+                && self.tun.sharing_intent() == crate::tun::sharing::NativeIntent::Disabled
             {
                 return Err(ApiError::new(
                     "ICS_DISABLED",
@@ -2043,9 +2047,7 @@ impl Kernel {
             .core
             .as_ref()
             .is_some_and(|core| matches!(core.exit_code(), Ok(None)));
-        Ok(!router_alive
-            && self.tun.status()["state"] == "running"
-            && crate::tun::needs_bootstrap(config)?)
+        Ok(!router_alive && self.tun.has_capture() && crate::tun::needs_bootstrap(config)?)
     }
     fn healthy_runtime(&mut self, config: &Value, capture: Option<&Plan>) -> Result<bool> {
         if self.core_state != CoreState::Running
@@ -2682,9 +2684,9 @@ impl Kernel {
         self.progress(crate::lifecycle::Stage::StopCore);
         let core_result = self.core.take().map_or(Ok(()), |core| core.stop());
         let tun_result = if !intent.retain_network() {
-            if self.tun.status()["sharedPid"].as_u64().is_some() {
+            if self.tun.shared_pid().is_some() {
                 self.progress(crate::lifecycle::Stage::RetireSharing);
-            } else if self.tun.status()["pid"].as_u64().is_some() {
+            } else if self.tun.host_pid().is_some() {
                 self.progress(crate::lifecycle::Stage::RetireTun);
             }
             if intent == Retirement::Rebuild {

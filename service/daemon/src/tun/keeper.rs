@@ -463,6 +463,15 @@ impl Client {
     pub(super) fn adapter_id(&self) -> Option<&str> {
         self.state.as_ref()?.adapter_id.as_deref()
     }
+    // A lost reply makes recovery pending, but does not invalidate the last
+    // completed observation or transfer authority back to the coordinator.
+    pub(super) fn sharing_intent(&self) -> sharing::NativeIntent {
+        self.state
+            .as_ref()
+            .map_or(sharing::NativeIntent::Unobserved, |state| {
+                state.sharing.native_intent()
+            })
+    }
     pub(super) fn sharing_status(&self) -> Value {
         let mut status = self
             .state
@@ -1260,12 +1269,20 @@ mod tests {
             next_id: 0,
             in_flight: None,
             draining: false,
-            state: Some(test_state(false)),
+            state: None,
             uncertain: None,
         };
+        assert_eq!(client.sharing_intent(), sharing::NativeIntent::Unobserved);
+        assert_eq!(
+            client.sharing_status(),
+            json!({"managed":false,"recoveryPending":true})
+        );
+        client.state = Some(test_state(false));
         replies.send(Err(failure("Malformed reply"))).unwrap();
         let invalid = client.stop(SharingExit::Native).unwrap_err();
         let uncertain = client.sharing_status();
+        assert_eq!(client.sharing_intent(), sharing::NativeIntent::Restore);
+        assert_eq!(uncertain["restoreNativeOnBoot"], true);
         let still_pending = client.stop(SharingExit::Native).unwrap_err();
         let requests_before_completion = client.next_id;
         replies

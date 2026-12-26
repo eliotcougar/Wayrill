@@ -12,7 +12,6 @@ import { geoSources } from '../geodata';
 import { errorText } from '../serviceClient';
 import { useGeodataPage } from '../useGeodataPage';
 import type { GraphState } from '../graph/types';
-import './CompanionRuleDialog.css';
 
 export default function CompanionRuleDialog({
   request,

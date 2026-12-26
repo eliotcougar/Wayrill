@@ -1,0 +1,14 @@
+diff --git a/proxy/tun/stack.go b/proxy/tun/stack.go
+index 949efbadf7df..b3782617eaf0 100644
+--- a/proxy/tun/stack.go
++++ b/proxy/tun/stack.go
+@@ -121,7 +121,8 @@
+ 		s.udp = newUdpConnectionHandler(s.handle, s.writeUDP)
+ 	}
+ 	if owner, ok := handler.(*Handler); ok {
+-		s.icmp = newWayrillICMP(ctx, owner)
++		s.icmp = newWayrillICMP(ctx, owner)
++		s.onReadFailure = wayrillEndCapture
+ 		s.udp.wayrill = newWayrillUDPFlows()
+ 	}
+ 	return s, nil
