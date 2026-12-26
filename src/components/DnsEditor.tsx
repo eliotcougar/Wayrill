@@ -251,8 +251,7 @@ export default function DnsEditor({
   const [filter, setFilter] = useState<DnsFilter>(() => {
     if (handler || group)
       return { outputs: [], rules: [], fallbackMode: 'always', parallel: false };
-    const filter = readDnsFilter(settings);
-    return filter;
+    return readDnsFilter(settings);
   });
   const [policies, setPolicies] = useState<DnsPolicy[]>(() =>
     handler ? readDnsPolicies(settings) : [],
@@ -273,7 +272,8 @@ export default function DnsEditor({
         : dnsFilterSettings(filter)),
   };
   const data: RuleNodeData = { ...node.data, settings: configured };
-  const unavailable = unavailableRuleIds({ ...node, data }, graph, resourceWarnings);
+  const draft = { ...node, data };
+  const unavailable = unavailableRuleIds(draft, graph, resourceWarnings);
   const namedOutputs = filter.outputs.filter((o) => !o.fallback);
   const fallbackOutput = filter.outputs.find((o) => o.fallback);
   const fallbackEdge = graph.edges.find(
@@ -306,25 +306,6 @@ export default function DnsEditor({
   const removed = errors.length
     ? []
     : graph.edges.filter((e) => e.source === node.id && !ports.includes(e.sourceHandle ?? ''));
-  const draftGraph = {
-    ...graph,
-    nodes: graph.nodes.map((n) => (n.id === node.id ? { ...n, data } : n)),
-    edges: graph.edges.filter((e) => !removed.includes(e)),
-  };
-  let preview = '',
-    previewError = '';
-  try {
-    preview = JSON.stringify(
-      dnsContextPreview({ ...compileDnsGraph(draftGraph) }, data, node.id),
-      null,
-      2,
-    );
-  } catch (error) {
-    previewError =
-      error instanceof Error
-        ? error.message
-        : 'Connect the DNS graph to preview its configuration.';
-  }
   const index = entries.findIndex((e) => e.id === selected);
   const server = servers.find((e) => e.id === selected),
     policy = policies.find((e) => e.id === selected),
@@ -395,14 +376,6 @@ export default function DnsEditor({
     else if (handler) setPolicies((rows) => rows.filter((r) => r.id !== selected));
     else setFilter((f) => ({ ...f, rules: f.rules.filter((r) => r.id !== selected) }));
     setSelected(entries.at(index + 1)?.id ?? (index > 0 ? entries[index - 1].id : null));
-  };
-  const [exportError, setExportError] = useState('');
-  const exportFragment = async () => {
-    try {
-      await exportFile('wayrill-dns.xray-fragment.json', preview);
-    } catch (e) {
-      setExportError(e instanceof Error ? e.message : String(e));
-    }
   };
   const focusIssue = useLocalDiagnosticFocus(dialog);
   const reviewLocal = (issue: import('../graph/types').Diagnostic) => {
@@ -1246,29 +1219,12 @@ export default function DnsEditor({
                   }}
                 />
               ) : (
-                <div className="rule-plan-preview">
-                  <div className="dns-preview-heading">
-                    <p>
-                      DNS fragment including draft changes. Listener and traffic routing are
-                      separate.
-                    </p>
-                    <button
-                      className="secondary-button"
-                      disabled={!preview || errors.length > 0}
-                      onClick={() => void exportFragment()}
-                    >
-                      <Download size={15} />
-                      Export DNS fragment
-                    </button>
-                  </div>
-                  {previewError ? (
-                    <p className="field-message error">{previewError}</p>
-                  ) : (
-                    <pre className="code-block" tabIndex={0}>
-                      {preview}
-                    </pre>
-                  )}
-                </div>
+                <DnsPreview
+                  graph={graph}
+                  node={draft}
+                  removed={removed}
+                  invalid={errors.length > 0}
+                />
               )}
             </>
           )}
@@ -1285,7 +1241,6 @@ export default function DnsEditor({
               restores them.
             </p>
           )}
-          {exportError && <p role="alert">{exportError}</p>}
           <DiagnosticList issues={issues} onIssue={reviewLocal} local />
         </div>
         {saveError && (
@@ -1318,5 +1273,72 @@ export default function DnsEditor({
         </div>
       </dialog>
     </GeoResourcesContext.Provider>
+  );
+}
+
+function DnsPreview({
+  graph,
+  node,
+  removed,
+  invalid,
+}: {
+  graph: GraphState;
+  node: RuleNode;
+  removed: GraphState['edges'];
+  invalid: boolean;
+}) {
+  const [exportError, setExportError] = useState('');
+  const { preview, previewError } = useMemo(() => {
+    try {
+      const fragment = compileDnsGraph({
+        ...graph,
+        nodes: graph.nodes.map((n) => (n.id === node.id ? node : n)),
+        edges: removed.length ? graph.edges.filter((e) => !removed.includes(e)) : graph.edges,
+      });
+      return {
+        preview: JSON.stringify(dnsContextPreview({ ...fragment }, node.data, node.id), null, 2),
+      };
+    } catch (error) {
+      return {
+        previewError:
+          error instanceof Error
+            ? error.message
+            : 'Connect the DNS graph to preview its configuration.',
+      };
+    }
+  }, [graph, node, removed]);
+
+  async function exportFragment() {
+    if (!preview) return;
+    setExportError('');
+    try {
+      await exportFile('wayrill-dns.xray-fragment.json', preview);
+    } catch (error) {
+      setExportError(error instanceof Error ? error.message : String(error));
+    }
+  }
+
+  return (
+    <div className="rule-plan-preview">
+      <div className="dns-preview-heading">
+        <p>DNS fragment including draft changes. Listener and traffic routing are separate.</p>
+        <button
+          className="secondary-button"
+          disabled={!preview || invalid}
+          onClick={() => void exportFragment()}
+        >
+          <Download size={15} />
+          Export DNS fragment
+        </button>
+      </div>
+      {exportError && <p role="alert">{exportError}</p>}
+      {previewError ? (
+        <p className="field-message error">{previewError}</p>
+      ) : (
+        <pre className="code-block" tabIndex={0}>
+          {preview}
+        </pre>
+      )}
+    </div>
   );
 }

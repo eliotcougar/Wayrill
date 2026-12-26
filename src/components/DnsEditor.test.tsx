@@ -2,6 +2,8 @@
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { beforeEach, afterEach, expect, it, vi } from 'vitest';
+import * as dnsCompilation from '../graph/dnsCompilation';
+import * as files from '../exportFile';
 import DnsEditor from './DnsEditor';
 import { makeNode } from '../graph/catalog';
 import { createDnsExample } from '../graph/example';
@@ -127,6 +129,7 @@ it('does not save temporary DNS geodata skips as disabled preferences', async ()
 });
 afterEach(async () => {
   await act(() => root.unmount());
+  vi.restoreAllMocks();
   host.remove();
 });
 const button = (name: string) =>
@@ -277,4 +280,37 @@ it('does not convert an invalid UDP resolver draft to TCP', async () => {
   expect(button('Use TCP DNS').disabled).toBe(true);
   expect(button('Apply changes').disabled).toBe(true);
   expect(apply).not.toHaveBeenCalled();
+});
+
+it('compiles the current DNS draft only on preview and exports the displayed fragment', async () => {
+  const graph = createFakeDnsExample();
+  const node = graph.nodes.find((n) => n.id === 'fake-real-dns')!;
+  const compile = vi.spyOn(dnsCompilation, 'compileDnsGraph');
+  const write = vi.spyOn(files, 'exportFile').mockResolvedValue(true);
+  const test = vi.fn();
+  await act(() =>
+    root.render(
+      <DnsEditor node={node} graph={graph} onApply={vi.fn()} onTest={test} onClose={vi.fn()} />,
+    ),
+  );
+
+  async function edit(value: string) {
+    const input = host.querySelector<HTMLInputElement>('[aria-label="Resolver address"]')!;
+    await act(() => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(input, value);
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+  }
+  await edit('');
+  expect(button('Apply changes').disabled).toBe(true);
+  await edit('9.9.9.9');
+  await act(() => button('Test this domain…').click());
+  expect(test.mock.calls[0][0].servers).toContain('9.9.9.9');
+  expect(compile).not.toHaveBeenCalled();
+  await act(() => button('Xray DNS preview').click());
+  const text = host.querySelector('pre')!.textContent;
+  expect(text).toContain('9.9.9.9');
+  await act(() => button('Export DNS fragment').click());
+  expect(write).toHaveBeenCalledWith('wayrill-dns.xray-fragment.json', text);
+  expect(compile).toHaveBeenCalledOnce();
 });
