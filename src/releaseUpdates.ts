@@ -25,11 +25,9 @@ export function cancelUpdateDownload(): Promise<void> {
   return invoke('cancel_update_download');
 }
 
-export async function checkForUpdates(
-  installed: string,
-  signal: AbortSignal,
-): Promise<ReleaseUpdates> {
-  const updates: ReleaseUpdates = { stable: null, prerelease: null };
+// Browser preview has no access to the desktop's routing service.
+async function previewReleases(signal: AbortSignal) {
+  const entries: unknown[] = [];
   for (let page = 1; ; page++) {
     const response = await fetch(`${releaseApi}?per_page=100&page=${page}`, {
       signal,
@@ -42,31 +40,44 @@ export async function checkForUpdates(
     if (!response.ok) throw new Error(`GitHub returned HTTP ${response.status}.`);
     const releases: unknown = await response.json();
     if (!jsonArray(releases)) throw new Error('GitHub returned an invalid release list.');
-    for (const release of releases) {
-      if (
-        !jsonRecord(release) ||
-        typeof release.tag_name !== 'string' ||
-        typeof release.prerelease !== 'boolean' ||
-        typeof release.draft !== 'boolean'
-      ) {
-        throw new Error('GitHub returned an invalid release entry.');
-      }
-      const tag = release.tag_name;
-      if (release.draft || !/^v?\d[0-9A-Za-z.+-]*$/.test(tag) || !valid(tag)) continue;
-      const channel = release.prerelease ? 'prerelease' : 'stable';
-      const previous = updates[channel];
-      if (!previous || compare(tag, previous.tag) > 0) {
-        updates[channel] = {
-          tag,
-          version: tag.replace(/^v/, ''),
-          comparison: compare(tag, installed),
-        };
-      }
-    }
-    // GitHub can use a different URL for the next link. Keep each request on
-    // the fixed releases endpoint allowed by the desktop's content policy.
-    if (!response.headers.get('link')?.includes('rel="next"')) return updates;
+    entries.push(...releases);
+    if (!response.headers.get('link')?.includes('rel="next"')) return entries;
   }
+}
+
+export async function checkForUpdates(
+  installed: string,
+  signal: AbortSignal,
+  direct: boolean,
+): Promise<ReleaseUpdates> {
+  const updates: ReleaseUpdates = { stable: null, prerelease: null };
+  const releases =
+    typeof window !== 'undefined' && isTauri()
+      ? await invoke<unknown[]>('list_update_releases', { direct })
+      : await previewReleases(signal);
+  signal.throwIfAborted();
+  for (const release of releases) {
+    if (
+      !jsonRecord(release) ||
+      typeof release.tag_name !== 'string' ||
+      typeof release.prerelease !== 'boolean' ||
+      typeof release.draft !== 'boolean'
+    ) {
+      throw new Error('GitHub returned an invalid release entry.');
+    }
+    const tag = release.tag_name;
+    if (release.draft || !/^v?\d[0-9A-Za-z.+-]*$/.test(tag) || !valid(tag)) continue;
+    const channel = release.prerelease ? 'prerelease' : 'stable';
+    const previous = updates[channel];
+    if (!previous || compare(tag, previous.tag) > 0) {
+      updates[channel] = {
+        tag,
+        version: tag.replace(/^v/, ''),
+        comparison: compare(tag, installed),
+      };
+    }
+  }
+  return updates;
 }
 
 export async function openReleasePage(tag?: string): Promise<void> {

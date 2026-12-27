@@ -238,6 +238,55 @@ fn release_installer(release: Release, tag: &str, version: &Version) -> Result<I
     })
 }
 
+#[derive(Deserialize, Serialize)]
+pub struct ReleaseSummary {
+    tag_name: String,
+    draft: bool,
+    prerelease: bool,
+}
+
+#[tauri::command]
+pub async fn list_update_releases(
+    window: WebviewWindow,
+    direct: bool,
+) -> Result<Vec<ReleaseSummary>, String> {
+    if window.label() != "main" {
+        return Err("Check for updates from the main Wayrill window.".into());
+    }
+    tokio::time::timeout(Duration::from_secs(15), async {
+        let client = download_client(direct).await?;
+        let mut releases = Vec::new();
+        for page in 1..=100 {
+            // Use the Link header only as a continuation flag. Never follow a supplied URL.
+            let response = get(&client, &format!("{RELEASE_API}?per_page=30&page={page}")).await?;
+            let more = response
+                .headers()
+                .get(reqwest::header::LINK)
+                .and_then(|link| link.to_str().ok())
+                .is_some_and(|link| link.contains("rel=\"next\""));
+            releases.extend(metadata::<Vec<ReleaseSummary>>(response).await?);
+            if !more {
+                return Ok(releases);
+            }
+        }
+        Err("GitHub returned too many release pages.".into())
+    })
+    .await
+    .map_err(|_| "The update check timed out.")?
+}
+
+async fn metadata<T: serde::de::DeserializeOwned>(mut response: Response) -> Result<T, String> {
+    let mut metadata = Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(network_error)? {
+        if metadata.len() + chunk.len() > MAX_METADATA {
+            return Err("GitHub release metadata exceeded the allowed size.".into());
+        }
+        metadata.extend_from_slice(&chunk);
+    }
+    serde_json::from_slice(&metadata)
+        .map_err(|_| "GitHub returned invalid release metadata.".into())
+}
+
 async fn stage_update(
     folder: &Path,
     tag: &str,
@@ -246,17 +295,8 @@ async fn stage_update(
     progress: &Channel<Progress>,
 ) -> Result<(TempPath, Installer), String> {
     let client = download_client(direct).await?;
-    let mut response = get(&client, &format!("{RELEASE_API}/tags/{tag}")).await?;
-    let mut metadata = Vec::new();
-    while let Some(chunk) = response.chunk().await.map_err(network_error)? {
-        if metadata.len() + chunk.len() > MAX_METADATA {
-            return Err("GitHub release metadata exceeded the allowed size.".into());
-        }
-        metadata.extend_from_slice(&chunk);
-    }
-    let release = serde_json::from_slice(&metadata)
-        .map_err(|_| "GitHub returned invalid release metadata.")?;
-    let installer = release_installer(release, tag, version)?;
+    let response = get(&client, &format!("{RELEASE_API}/tags/{tag}")).await?;
+    let installer = release_installer(metadata(response).await?, tag, version)?;
     let mut response = get(&client, &installer.url).await?;
     if response
         .content_length()

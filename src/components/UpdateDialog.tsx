@@ -37,16 +37,19 @@ export default function UpdateDialog({
     const controller = new AbortController();
     let active = true;
     const timeout = window.setTimeout(() => controller.abort(), 15000);
-    void checkForUpdates(appVersion, controller.signal)
+    setResult(null);
+    void checkForUpdates(appVersion, controller.signal, preference.direct)
       .then((updates) => {
         if (active) setResult({ updates });
       })
-      .catch(() => {
+      .catch((error: unknown) => {
         if (active)
           setResult({
             error: controller.signal.aborted
               ? 'The update check timed out.'
-              : 'Could not check GitHub for updates.',
+              : typeof error === 'string'
+                ? error
+                : 'Could not check GitHub for updates.',
           });
       })
       .finally(() => window.clearTimeout(timeout));
@@ -55,7 +58,7 @@ export default function UpdateDialog({
       window.clearTimeout(timeout);
       controller.abort();
     };
-  }, [request]);
+  }, [request, preference.direct]);
 
   function openPage(tag?: string) {
     setLinkError(false);
@@ -112,7 +115,6 @@ export default function UpdateDialog({
               onClick={() => {
                 setLinkError(false);
                 setInstallMessage(null);
-                setResult(null);
                 setRequest((value) => value + 1);
               }}
             >

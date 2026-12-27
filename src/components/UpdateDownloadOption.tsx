@@ -20,8 +20,8 @@ export default function UpdateDownloadOption({
       </label>
       <p className="dialog-note">
         {preference.direct
-          ? 'Use the Windows internet connection.'
-          : 'Use the running Wayrill connection.'}
+          ? 'Check for updates and download through the Windows internet connection.'
+          : 'Check for updates and download through the running Wayrill connection.'}
       </p>
       {preference.error && <p className="notice notice--error">{preference.error}</p>}
     </>

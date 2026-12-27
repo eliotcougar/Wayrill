@@ -9,7 +9,7 @@ Check the version you are running in **Help → About Wayrill**. [GitHub Release
 ## Update from the app
 
 1. Open **Help → Check for updates…**. Review the offered version. **View on GitHub** opens the release page.
-2. Leave **Download updates directly** off to use Wayrill. If that route is unavailable and you are comfortable downloading over the Windows connection, enable it. **Settings → General settings → Updates** remembers the same choice.
+2. Leave **Download updates directly** off to use Wayrill for both the release check and the installer download. If that route is unavailable, enable it to retry over the Windows connection. **Settings → General settings → Updates** remembers the same choice.
 3. Save work in the editor, Aquifer and Pool. Choose **Install update**. Wayrill downloads and verifies the installer, then starts setup. Approve the Windows elevation prompt. The progress window closes when setup finishes. If verification fails, stop and check the release and the download path.
 4. Setup attempts to restore the previous application state, including the tray. Verify routing separately. Check that the graph reports the expected status and try a new connection from an app you use.
 

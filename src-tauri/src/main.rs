@@ -341,6 +341,7 @@ fn main() {
             aquifer::aquifer_open,
             shell::open_release_page,
             release_update::install_update,
+            release_update::list_update_releases,
             release_update::cancel_update_download,
             pool_open::pool_open,
             pool_open::pool_send,
