@@ -1,4 +1,5 @@
-/** @typedef {{outbound:string, action?:'block'|'route', instanceId?:string, generation?:number, revision?:number, port:number, transport:string, timestampMs:number, source:string, path:{filterId?:string,ruleId?:string|null,rule:string,output:string}[], pathTruncated:boolean}} Match */
+/** @typedef {{outbound:string, evidence?:'browser'|'destination'|'earlier', action?:'block'|'route', instanceId?:string, generation?:number, revision?:number, port:number, transport:string, timestampMs:number, source:string, path:{filterId?:string,ruleId?:string|null,rule:string,output:string}[], pathTruncated:boolean}} Match */
+/** @typedef {{ports:number[],firstSeen:number,lastSeen:number}} ObservationWindow */
 /** @typedef {{state:string, instanceId:string, generation:number|null, revision:number|null, timestampMs:number, serviceStartedAtMs?:number, capacity:number, hosts:{host:string,matches:Match[],truncated:boolean}[], extensionVersion?:string}} Routes */
 
 import { extensionApi } from './api.js';
@@ -44,9 +45,9 @@ export class NativeClient {
     /** @type {{id:number, method:string, resolve:(value:Routes|{opened:boolean})=>void, reject:(error:Error)=>void, timer:ReturnType<typeof setTimeout>}|null} */
     this.pending = null;
   }
-  /** @param {string[]} hosts @returns {Promise<Routes>} */
-  routes(hosts) {
-    return this.request('routes', { hosts }).then((result) => {
+  /** @param {string[]} hosts @param {ObservationWindow[]} [windows] @returns {Promise<Routes>} */
+  routes(hosts, windows) {
+    return this.request('routes', windows ? { hosts, windows } : { hosts }).then((result) => {
       if (!('hosts' in result)) throw new Error('Invalid routes response.');
       return result;
     });
@@ -56,7 +57,7 @@ export class NativeClient {
     await this.request('editDomain', { host, filterIds });
   }
   /** @param {'routes'|'editDomain'} method
-   * @param {{hosts:string[]}|{host:string,filterIds:string[]}} params
+   * @param {{hosts:string[],windows?:ObservationWindow[]}|{host:string,filterIds:string[]}} params
    * @returns {Promise<Routes|{opened:boolean}>} */
   request(method, params) {
     if (this.pending)

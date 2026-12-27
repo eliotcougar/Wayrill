@@ -53,7 +53,15 @@ function indexRoutes(next) {
   for (const host of next.hosts) {
     for (const match of host.matches) match.instanceId = next.instanceId;
     const known = retain && !host.matches.length ? routes?.hosts.get(host.host) : undefined;
-    hosts.set(host.host, known ?? host);
+    if (known) {
+      // A cached route can explain an earlier connection, never the current
+      // protocols or the filter to edit after a missed observation.
+      const ports = page?.domains.find((domain) => domain.host === host.host)?.ports;
+      host.matches = known.matches
+        .filter((m) => !ports?.length || ports.includes(m.port))
+        .map((m) => ({ ...m, evidence: 'earlier' }));
+    }
+    hosts.set(host.host, host);
   }
   return { ...next, hosts };
 }
@@ -195,6 +203,18 @@ function samePaths(a, b) {
   );
 }
 
+/** @param {import('./native.js').Match} match */
+function historical(match) {
+  return (
+    !connected ||
+    routes?.state !== 'collecting' ||
+    match.evidence === 'earlier' ||
+    match.instanceId !== routes.instanceId ||
+    match.revision !== routes.revision ||
+    match.generation !== routes.generation
+  );
+}
+
 /** @param {Domain} domain @param {Evidence|undefined} evidence */
 function details(domain, evidence) {
   const matches = evidence?.matches ?? [];
@@ -211,14 +231,16 @@ function details(domain, evidence) {
     detail.append(
       node('p', `Observed ${new Date(match.timestampMs).toLocaleString()} · ${match.source}`),
     );
-    if (
-      !connected ||
-      routes?.state !== 'collecting' ||
-      match.instanceId !== routes.instanceId ||
-      match.revision !== routes.revision ||
-      match.generation !== routes.generation
-    )
+    if (historical(match))
       detail.append(node('p', 'Retained observation; the current route has not been observed.'));
+    else if (match.evidence === 'browser')
+      detail.append(
+        node('p', 'Observed for this browser. Another tab or profile may share the connection.'),
+      );
+    else
+      detail.append(
+        node('p', 'Destination match only. Another application may have used this route.'),
+      );
     for (const hop of match.path) detail.append(node('p', `${hop.rule} → ${hop.output}`));
     if (match.pathTruncated) detail.append(node('p', 'Further routing steps omitted.'));
     observations.append(detail);
@@ -242,7 +264,8 @@ function domainRow(domain) {
   const summary = document.createElement('summary');
   const title = node('div', '', 'domain-title');
   const protocols = node('span', '', 'protocols');
-  title.append(node('span', domain.host, 'domain-name'), protocols);
+  const quality = node('span', '', 'route-quality');
+  title.append(node('span', domain.host, 'domain-name'), protocols, quality);
   const heading = node('div', '', 'domain-heading');
   heading.append(title);
   const count = node('span', '', 'request-count');
@@ -292,24 +315,34 @@ function domainRow(domain) {
     domain = next;
     if (add && add.disabled !== (editClient !== null)) add.disabled = editClient !== null;
     const matches = routes?.hosts.get(domain.host)?.matches ?? [];
+    const earlier = matches.some(historical);
+    const label = earlier
+      ? 'Earlier'
+      : matches.some((m) => m.evidence !== 'browser')
+        ? 'Approximate'
+        : '';
+    if (quality.textContent !== label) {
+      quality.textContent = label;
+      row.classList.toggle('historical', earlier);
+    }
     if (!previous || !samePaths(previous, matches)) {
       const line = routeLine(matches);
       if (previous) heading.lastElementChild?.replaceWith(line);
       else heading.append(line);
     }
-    if (previous !== matches) {
-      const transports = ['tcp', 'udp'].filter((protocol) =>
-        matches.some((m) => m.transport.toLowerCase() === protocol),
-      );
-      const key = transports.join();
-      if (badges !== key) {
-        badges = key;
-        protocols.replaceChildren(
-          ...transports.map((protocol) =>
-            node('span', protocol.toUpperCase(), 'protocol-badge ' + protocol),
-          ),
+    const transports = earlier
+      ? []
+      : ['tcp', 'udp'].filter((protocol) =>
+          matches.some((m) => m.transport.toLowerCase() === protocol),
         );
-      }
+    const key = transports.join();
+    if (badges !== key) {
+      badges = key;
+      protocols.replaceChildren(
+        ...transports.map((protocol) =>
+          node('span', protocol.toUpperCase(), 'protocol-badge ' + protocol),
+        ),
+      );
     }
     previous = matches;
     showDetails();
@@ -408,7 +441,11 @@ async function refresh() {
     element('capture-warning').hidden = !warnings.length;
     element('capture-warning').textContent = warnings.join(' ');
     try {
-      const next = await client.routes(recentDomains().map((row) => row.host));
+      const rows = recentDomains();
+      const next = await client.routes(
+        rows.map((row) => row.host),
+        rows.map(({ ports, firstSeen, lastSeen }) => ({ ports: ports ?? [], firstSeen, lastSeen })),
+      );
       if (isClosed()) return;
       if ((await tryReloadBundle(next.extensionVersion)) || isClosed()) return;
       serviceStartedAtMs = serviceCutoff(next.serviceStartedAtMs ?? 0);
@@ -457,6 +494,7 @@ domains.addEventListener('click', (event) => {
   const filterIds = [
     ...new Set(
       (routes?.hosts.get(host)?.matches ?? [])
+        .filter((match) => !historical(match))
         .flatMap((match) =>
           match.path.filter((hop) => hop.ruleId === null).map((hop) => hop.filterId),
         )

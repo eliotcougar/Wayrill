@@ -43,6 +43,15 @@ fn native(args: &[&str]) -> Result<Value> {
             .map_err(|_| ApiError::new("TIMEZONE_UNAVAILABLE", "Invalid native browser identity."))
     }
 }
+pub fn caller() -> Option<wayrill_protocol::companion::Browser> {
+    use wayrill_protocol::companion::Browser;
+    let identity = native(&["--identify"]).ok()?;
+    let name = std::path::Path::new(identity["path"].as_str()?)
+        .file_name()?
+        .to_str()?;
+    let family = Browser::executable(name);
+    (family != Browser::Other).then_some(family)
+}
 pub async fn request(method: &str, params: Value) -> Result<Value> {
     if method == "timezoneNotify" {
         return native(&["--notify"]);

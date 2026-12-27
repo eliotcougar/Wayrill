@@ -18,6 +18,7 @@ test('per-page capture keeps frames, redirects and WebSockets, and discards priv
   capture.before(request(1, 'a', 'https://cdn.test/a.js?key=secret'));
   capture.before(request(1, 'b', 'https://frame.test/', 'sub_frame'));
   capture.before(request(1, 'c', 'wss://socket.test/ws', 'websocket'));
+  capture.before(request(1, 'e', 'https://cdn.test:8443/path?token=secret'));
   capture.before(request(2, 'd', 'https://unrelated.test/', 'main_frame'));
   capture.finish({ ...request(1, 'a', 'https://cdn.test/a.js'), fromCache: true }, false);
   const snapshot = capture.snapshot(1);
@@ -27,8 +28,22 @@ test('per-page capture keeps frames, redirects and WebSockets, and discards priv
     ['old.test', 'page.test', 'cdn.test', 'frame.test', 'socket.test'],
   );
   assert.equal(snapshot.domains[2].cached, 1);
+  assert.deepEqual(snapshot.domains[2].ports, [443, 8443]);
+  assert.deepEqual(snapshot.domains[4].ports, [443]);
   assert.equal(snapshot.pending, undefined);
   assert.ok(!JSON.stringify(capture.pages.get(1)).match(/secret|private|token|a\.js|unrelated/));
+});
+
+test('a busy endpoint stays in the bounded port history after other ports are visited', () => {
+  const capture = new Capture();
+  for (let i = 0; i < 12; i++) {
+    capture.before(request(1, String(i), 'https://example.org/'));
+    capture.before(request(1, 'alt' + i, 'https://example.org:' + (8000 + i)));
+  }
+  const ports = capture.snapshot(1).domains[0].ports;
+  assert.equal(ports.length, 8);
+  assert.ok(ports.includes(443));
+  assert.ok(!ports.includes(8000));
 });
 
 test('navigation resets the page, and late completion cannot count against a new page', () => {

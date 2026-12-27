@@ -21,6 +21,7 @@ test('current-tab popup retains last known Block, preserves focus, and recovers 
   let instanceId = 'instance-a';
   let serviceStartedAtMs;
   let lastHosts;
+  let windows;
   let snapshotCutoff;
   let captureUnavailable = false;
   let extensionVersion;
@@ -93,6 +94,7 @@ test('current-tab popup retains last known Block, preserves focus, and recovers 
               return;
             }
             lastHosts = message.params.hosts;
+            windows = message.params.windows;
             queueMicrotask(() =>
               receive(
                 failed
@@ -169,6 +171,9 @@ test('current-tab popup retains last known Block, preserves focus, and recovers 
     await settle();
     assert.equal(document.getElementById('connection').dataset.state, 'connected');
     assert.equal(text('status'), 'Wayrill connected');
+    assert.equal(windows.length, lastHosts.length);
+    assert.deepEqual(Object.keys(windows[0]).sort(), ['firstSeen', 'lastSeen', 'ports']);
+    assert.equal(document.querySelector('.route-quality').textContent, 'Approximate');
     assert.doesNotMatch(text('domains'), /Revision |generation /);
     assert.equal(
       document.querySelector('.route-line').textContent,
@@ -247,10 +252,12 @@ test('current-tab popup retains last known Block, preserves focus, and recovers 
     assert.equal(text('extension-id'), 'extension-id');
     blocked = true;
     transports = ['udp'];
+    routeVariants = [{ evidence: 'browser' }];
     const summary = document.querySelector('.domain summary');
     summary.focus();
     await poll();
     assert.equal(document.activeElement, summary);
+    assert.equal(row.querySelector('.route-quality').textContent, '');
     assert.equal(document.querySelector('.add-domain'), add);
     assert.match(
       document.querySelector('.route-line').textContent,
@@ -267,6 +274,11 @@ test('current-tab popup retains last known Block, preserves focus, and recovers 
     await poll();
     assert.match(text('domains'), /Blocked \(Renamed deny output\)/);
     assert.match(text('domains'), /Retained observation; the current route has not been observed/);
+    assert.equal(row.querySelector('.route-quality').textContent, 'Earlier');
+    assert.equal(row.querySelectorAll('.protocol-badge').length, 0);
+    add.click();
+    await settle();
+    assert.deepEqual(editRequest.params.filterIds, []);
     failed = true;
     await poll();
     assert.match(text('domains'), /Blocked \(Renamed deny output\)/);

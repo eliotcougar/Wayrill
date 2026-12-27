@@ -113,18 +113,11 @@ fn same_user(process: HANDLE) -> bool {
     }
 }
 fn supported(path: &str) -> bool {
-    Path::new(path).file_name().is_some_and(|name| {
-        [
-            "chrome.exe",
-            "msedge.exe",
-            "opera.exe",
-            "brave.exe",
-            "vivaldi.exe",
-            "firefox.exe",
-        ]
-        .iter()
-        .any(|candidate| name.eq_ignore_ascii_case(candidate))
-    })
+    use wayrill_protocol::companion::Browser;
+    Path::new(path)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| Browser::executable(name) != Browser::Other)
 }
 #[derive(Deserialize, Serialize)]
 struct Browser {

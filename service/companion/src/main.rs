@@ -39,6 +39,12 @@ fn decode(bytes: &[u8]) -> Result<Request> {
         ));
     }
     if request.method == "routes" {
+        if !request.params.is_object() || request.params.get("browser").is_some() {
+            return Err(ApiError::new(
+                "INVALID_REQUEST",
+                "Browser identity is native only.",
+            ));
+        }
         let lookup: Lookup = serde_json::from_value(request.params.clone())
             .map_err(|_| ApiError::new("INVALID_REQUEST", "Invalid routes request."))?;
         lookup.normalized()?;
@@ -187,6 +193,7 @@ async fn run() -> io::Result<()> {
         .is_some_and(|id| gecko["gecko"]["id"] == id);
     let mut input = io::stdin().lock();
     let mut output = io::stdout().lock();
+    let caller = std::cell::OnceCell::new();
     while let Some(bytes) = read_frame(&mut input)? {
         let (id, result) = match decode(&bytes) {
             Ok(request) => {
@@ -219,9 +226,13 @@ async fn run() -> io::Result<()> {
                     .await
                     .unwrap_or_else(|_| Err(ApiError::new("TIMEOUT", "Stash search timed out.")))
                 } else {
+                    let mut lookup = request.params;
+                    if let Some(browser) = caller.get_or_init(browser_timezone::caller) {
+                        lookup["browser"] = json!(browser);
+                    }
                     tokio::time::timeout(
                         std::time::Duration::from_secs(5),
-                        wayrill_ipc::windows::request("companion.routes", json!(request.params)),
+                        wayrill_ipc::windows::request("companion.routes", lookup),
                     )
                     .await
                     .unwrap_or_else(|_| {
@@ -443,6 +454,9 @@ mod tests {
             json!({"version":1,"id":1,"method":"core.stop","params":{"hosts":[]}}),
             json!({"version":2,"id":1,"method":"routes","params":{"hosts":[]}}),
             json!({"version":1,"id":1,"method":"routes","params":{"hosts":[],"config":{}}}),
+            json!({"version":1,"id":1,"method":"routes","params":{"hosts":[],"browser":"opera"}}),
+            json!({"version":1,"id":1,"method":"routes","params":[["example.org"],[],"opera"]}),
+            json!({"version":1,"id":1,"method":"routes","params":{"hosts":[],"windows":[{"ports":[443],"firstSeen":1,"lastSeen":2}]}}),
             json!({"version":1,"id":1,"method":"timezone","params":{"url":"https://example.org/"}}),
             json!({"version":1,"id":1,"method":"timezone","params":{"config":{}}}),
             json!({"version":1,"id":1,"method":"timezone","params":{"selection":{"groupId":"g","entryId":"e","version":1,"config":{}}}}),

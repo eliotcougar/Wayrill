@@ -107,22 +107,31 @@ simple graphs show the observed outbound.
 
 ## What route observations mean
 
-The browser associates requests with a tab. Wayrill's in-memory routing log
-records destinations and selected outbounds, without browser tab/request IDs.
-Companion correlates **exact destination hostnames** from this PC's traffic,
-including normalized IP literals. It shows up to three distinct routes from the
-last observed revision per domain, their port and TCP/UDP transport, and the
-matching rule/output trail. When a policy group uses several servers, the popup groups them under the same rule and output. The list describes recent choices. It cannot predict which member the group will choose next.
+Wayrill matches the page's destinations against routing decisions on this PC.
+When it knows which browser opened the connection, it excludes other apps and
+prefers that browser's routes. A process that started the browser can explain
+a child-process rule without owning the connection itself.
+
+Chromium Companion 0.7.7 also checks the destination port and the time of the
+page's requests. Expand a domain to see the evidence for each route.
+
+- **Approximate** means Wayrill matched the destination without confirming the browser.
+- **Earlier** marks retained observations from outside the request interval, a
+  previous configuration, or a stopped or disconnected service. They supply
+  neither current protocol badges nor filter suggestions for **Add to rule**.
+- An unmarked route matched the browser and destination. Tabs and profiles can
+  share connections, so even this match cannot identify an individual request.
+
+The popup shows up to three distinct paths. When a policy group uses several
+servers, the popup groups them under the same rule and output. The signed
+Firefox 0.7.3 popup still displays the original host-based view.
 
 Internet-sharing clients are excluded, including shared IPv6 handled by the host
 TUN. Their decisions remain in the filters' traffic logs and do not replace this
 PC's retained observations when a TV or another device accesses the same domain.
 
-These are observations across applications and tabs on this PC, not proof of
-which route carried an individual browser request. **Last known** observations
-do not expire with age. A route change or Stop may leave an earlier observation visible until a new one arrives. Block
-is identified from the observed outbound's protocol, including renamed outputs;
-a browser request failure alone is not evidence of Block.
+Wayrill identifies **Block** by the observed outbound's protocol, even when
+renamed. A failed browser request alone cannot establish that a rule blocked it.
 
 History comes from Wayrill's in-memory routing log and a separate last-decision
 cache (each bounded to 8,192 entries or 8 MiB). Repeated traffic to other domains
@@ -187,7 +196,7 @@ uploads, or remote scripts. The optional Main-timezone lookup is performed by
 Wayrill through the chosen outbound; the provider sees that outbound's exit IP,
 not the page's browsing history. The manual timezone mode makes no lookup.
 
-Capture retains hostnames, request types/counts/times, document identities and
+Capture retains hostnames, up to eight ports per host in Chromium, request types/counts/times, document identities and
 bounded in-flight request IDs in `chrome.storage.session`. It never retains URL
 paths, queries, headers, bodies or page content. Session data clears with the browser session, extension
 reload/disable, or tab closure; navigation starts a fresh page capture. Incognito

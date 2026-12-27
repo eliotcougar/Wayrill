@@ -176,6 +176,16 @@ summary::-webkit-details-marker {
 .route-line.observed {
   color: #83d9bd;
 }
+.route-quality {
+  font-size: 10px;
+  color: #9babc7;
+}
+.route-quality:empty {
+  display: none;
+}
+.historical .route-line.observed {
+  color: #9babc7;
+}
 .route-line::before {
   content: '↳';
   color: #65758e;
@@ -308,7 +318,9 @@ code {
   .quiet:hover {
     background: #e8eef7;
   }
-  .route-line {
+  .route-line,
+  .route-quality,
+  .historical .route-line.observed {
     color: #5d6f8a;
   }
   .route-line.observed {

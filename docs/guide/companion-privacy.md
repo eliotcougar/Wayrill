@@ -4,14 +4,18 @@ Wayrill Companion shows the domains requested by the current tab and the routes
 observed by the Wayrill application on the same Windows computer.
 
 The extension keeps domain names or IP addresses, request types and counts,
-timestamps, and cache/error counts in browser session storage. It does not keep
+timestamps, and cache/error counts in browser session storage. Chromium
+Companion 0.7.7 also remembers up to eight destination ports per host. It does not keep
 full URLs, paths, query strings, page content, headers, cookies or credentials.
 Private browsing is excluded. Captured data is bounded and clears when the
 browser session ends, the extension reloads, or the corresponding tab closes.
 
 When you open the popup, the extension sends the page's destination hostnames to
-Wayrill through Firefox or Chromium native messaging. Wayrill returns matching
-local routing observations: rule, output, outbound, port, protocol and observation
+Wayrill through Firefox or Chromium native messaging. Chromium 0.7.7 also sends
+the ports and first and last request times for each host. The native bridge
+identifies the browser locally to help exclude other apps. The extension receives
+no process names, executable paths or process IDs. Wayrill returns the matching
+rule, output, outbound, port, protocol and observation
 time. Choosing **Add to rule** sends the selected domain and relevant filter IDs
 to the local app so you can edit a rule. The extension cannot activate routing.
 

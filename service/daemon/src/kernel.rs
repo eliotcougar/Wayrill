@@ -1342,15 +1342,18 @@ impl Kernel {
             }
             "companion.routes" => {
                 let p: wayrill_protocol::companion::Lookup = params(input)?;
+                let browser = p.browser;
                 let hosts = p.normalized()?;
                 // Windows can correct its clock after networking starts. Project uptime
                 // onto the same clock as this reply so new requests survive a time sync.
                 let now = crate::traffic::timestamp_ms();
                 let uptime = wayrill_diagnostics::millis(self.started.elapsed());
-                let mut result =
-                    self.events
-                        .routing
-                        .companion(&hosts, &self.events.instance_id, now);
+                let mut result = self.events.routing.companion_routes(
+                    &hosts,
+                    browser,
+                    &self.events.instance_id,
+                    now,
+                );
                 result["serviceStartedAtMs"] = json!(now.saturating_sub(uptime));
                 Ok(result)
             }

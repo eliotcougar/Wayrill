@@ -1,7 +1,7 @@
 //! Browser Companion lookups and bounded, normal-user desktop edit requests.
 use crate::{ApiError, Result};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 pub const MAX_HOSTS: usize = 128;
 
@@ -79,20 +79,74 @@ impl RuleRequest {
     }
 }
 
+/// The native bridge supplies the executable family, never a PID or path.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Browser {
+    Chrome,
+    Edge,
+    Opera,
+    Brave,
+    Vivaldi,
+    Firefox,
+    #[serde(skip)]
+    Other,
+}
+
+impl Browser {
+    pub fn executable(name: &str) -> Self {
+        match name.to_ascii_lowercase().as_str() {
+            "chrome.exe" => Self::Chrome,
+            "msedge.exe" => Self::Edge,
+            "opera.exe" => Self::Opera,
+            "brave.exe" => Self::Brave,
+            "vivaldi.exe" => Self::Vivaldi,
+            "firefox.exe" => Self::Firefox,
+            _ => Self::Other,
+        }
+    }
+}
+
+#[derive(Debug, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Window {
+    pub ports: Vec<u16>,
+    pub first_seen: u64,
+    pub last_seen: u64,
+}
+
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Lookup {
     pub hosts: Vec<String>,
+    #[serde(default)]
+    pub windows: Vec<Window>,
+    pub browser: Option<Browser>,
 }
 impl Lookup {
-    pub fn normalized(&self) -> Result<BTreeSet<String>> {
+    pub fn normalized(self) -> Result<BTreeMap<String, Window>> {
         if self.hosts.len() > MAX_HOSTS {
             return Err(ApiError::new(
                 "INVALID_PARAMS",
                 "At most 128 hosts per lookup.",
             ));
         }
-        self.hosts.iter().map(|host| normalize_host(host)).collect()
+        if (!self.windows.is_empty() && self.windows.len() != self.hosts.len())
+            || self
+                .windows
+                .iter()
+                .any(|w| w.ports.len() > 8 || w.ports.contains(&0))
+        {
+            return Err(ApiError::new(
+                "INVALID_PARAMS",
+                "Invalid Companion observation windows.",
+            ));
+        }
+        let mut windows = self.windows.into_iter();
+        self.hosts
+            .iter()
+            .map(|host| Ok((normalize_host(host)?, windows.next().unwrap_or_default())))
+            .collect()
     }
 }
 
@@ -142,7 +196,9 @@ mod tests {
         assert_eq!(normalize_host("EXAMPLE.org.").unwrap(), "example.org");
         assert_eq!(normalize_host("[2001:0db8::1]").unwrap(), "2001:db8::1");
         assert!(Lookup {
-            hosts: vec!["a.test".into(); MAX_HOSTS + 1]
+            hosts: vec!["a.test".into(); MAX_HOSTS + 1],
+            windows: vec![],
+            browser: None,
         }
         .normalized()
         .is_err());

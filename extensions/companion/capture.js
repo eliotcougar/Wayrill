@@ -2,9 +2,10 @@ import { isRecord } from './api.js';
 export const MAX_HOSTS = 128;
 const MAX_TABS = 48;
 const MAX_PENDING = 256;
+const MAX_PORTS = 8;
 const DOMAIN_IDLE_MS = 60 * 60 * 1000;
 
-/** @typedef {{host:string, count:number, errors:number, cached:number, types:string[], firstSeen:number, lastSeen:number}} Domain */
+/** @typedef {{host:string, ports?:number[], count:number, errors:number, cached:number, types:string[], firstSeen:number, lastSeen:number}} Domain */
 /** @typedef {{tabId:number, host:string, navigationId:string, documentId?:string, startedAt:number, updatedAt:number, domains:Domain[], pending:{id:string,host:string}[], dropped:number}} Page */
 /** @typedef {{tabId:number, requestId:string, url:string, type:string, timeStamp:number, incognito?:boolean, fromCache?:boolean}} Request */
 /** @typedef {{tabId:number, frameId:number, documentId:string, url:string, timeStamp:number}} Navigation */
@@ -31,6 +32,13 @@ export function isSavedPage(value) {
       (domain) =>
         isRecord(domain) &&
         typeof domain.host === 'string' &&
+        (domain.ports === undefined ||
+          (Array.isArray(domain.ports) &&
+            domain.ports.length <= MAX_PORTS &&
+            domain.ports.every(
+              (/** @type {unknown} */ port) =>
+                typeof port === 'number' && Number.isInteger(port) && port > 0 && port <= 65535,
+            ))) &&
         Number.isSafeInteger(domain.count) &&
         Number.isSafeInteger(domain.errors) &&
         Number.isSafeInteger(domain.cached) &&
@@ -58,19 +66,30 @@ function expireDomains(page, cutoff) {
   page.dropped = 0;
 }
 
-/** Store only the hostname, never a URL, path, query, headers, or page content.
+/** Keep only the endpoint, never a URL, path, query, headers, or page content.
  * @param {string} url */
-export function hostname(url) {
+function endpoint(url) {
   try {
     const parsed = new URL(url);
     if (!['http:', 'https:', 'ws:', 'wss:'].includes(parsed.protocol)) return null;
-    return parsed.hostname
+    const host = parsed.hostname
       .toLowerCase()
       .replace(/^\[|\]$/g, '')
       .replace(/\.$/, '');
+    const port = parsed.port
+      ? Number(parsed.port)
+      : parsed.protocol === 'https:' || parsed.protocol === 'wss:'
+        ? 443
+        : 80;
+    return host && port ? { host, port } : null;
   } catch {
     return null;
   }
+}
+
+/** @param {string} url */
+export function hostname(url) {
+  return endpoint(url)?.host ?? null;
 }
 
 export class Capture {
@@ -121,8 +140,9 @@ export class Capture {
   /** @param {Request} request */
   before(request) {
     if (request.tabId < 0 || request.incognito) return null;
-    const host = hostname(request.url);
-    if (!host) return null;
+    const target = endpoint(request.url);
+    if (!target) return null;
+    const { host, port } = target;
     // Chromium's webRequest clock can differ from the extension's wall clock.
     // Record receipt on the clock we use for expiry and service comparisons.
     const now = Date.now();
@@ -149,6 +169,13 @@ export class Capture {
         lastSeen: now,
       };
       page.domains.push(domain);
+    }
+    const ports = (domain.ports ??= []);
+    if (ports.at(-1) !== port) {
+      const previous = ports.indexOf(port);
+      if (previous >= 0) ports.splice(previous, 1);
+      if (ports.length === MAX_PORTS) ports.shift();
+      ports.push(port);
     }
     domain.count++;
     domain.lastSeen = now;

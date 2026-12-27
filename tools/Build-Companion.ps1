@@ -64,9 +64,10 @@ declaration covers destination hostnames sent to the local Wayrill app.
    webpage, and click the Companion toolbar button.
 
 The popup applies to the current tab. Expand a domain for request types/counts
-and last known Wayrill routes, including Block. Observations are matched by exact
-destination across this PC's apps/tabs, excluding Internet-sharing clients;
-they do not prove an individual request's route.
+and last known Wayrill routes, including Block. Wayrill excludes shared clients
+and uses browser ownership when available. The current Chromium popup marks
+destination-only matches as Approximate and retained routes as Earlier.
+Tabs can share connections, so a route cannot prove which request used it.
 They remain available in bounded per-domain service memory until eviction or restart.
 The current source shows domains seen in the last hour and since the service started.
 Unknown does not mean Direct. Cache/coalescing or IP-only logs can prevent matches.
@@ -79,8 +80,9 @@ an exact/domain/contains/custom entry, or find matching installed GeoSite groups
 Additions are saved to the draft; Apply activates them. Synced rules retain the
 addition as a local override. The browser never edits or activates routing itself.
 
-Request metadata stays in browser session memory, without URL paths, queries,
-headers or bodies. No analytics or external uploads. Incognito is disabled.
+The popup sends hosts and, in Chromium, destination ports and request times to
+Wayrill locally. URL paths, queries, headers and bodies are excluded. No analytics
+or external uploads. Incognito is disabled.
 
 To disconnect all browsers, use the current script with -Unregister. No older
 script, binary, package path or extension ID is required. Remove the

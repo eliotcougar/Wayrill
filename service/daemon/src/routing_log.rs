@@ -7,6 +7,7 @@ use std::{
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
+use wayrill_protocol::companion::{Browser, Window};
 use wayrill_protocol::{ApiError, Result};
 
 const CAPACITY: usize = 8192;
@@ -290,12 +291,8 @@ struct ApplicationMatch {
     owner: ProcessLabel,
     ancestors: Vec<ProcessLabel>,
 }
-fn application_match(required: &[usize], proof: Option<&str>) -> Option<ApplicationMatch> {
+fn application_match(required: &[usize], proof: ApplicationProof) -> Option<ApplicationMatch> {
     if required.is_empty() {
-        return None;
-    }
-    let proof: ApplicationProof = serde_json::from_str(proof?.trim()).ok()?;
-    if !proof.owner.valid() {
         return None;
     }
     let mut witnesses = BTreeMap::new();
@@ -336,7 +333,7 @@ struct Row {
     connection_id: Option<String>,
     transport: &'static str,
     source: &'static str,
-    companion: Option<(Arc<str>, u16)>,
+    companion: Option<Destination>,
     application_match: Option<ApplicationMatch>,
     weight: usize,
 }
@@ -360,6 +357,53 @@ struct CompanionHop<'a> {
     output: &'a str,
 }
 
+struct Destination {
+    host: Arc<str>,
+    port: u16,
+    owner: Option<Browser>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[serde(rename_all = "camelCase")]
+enum Evidence {
+    Earlier,
+    Destination,
+    Browser,
+}
+
+impl Destination {
+    fn evidence(
+        &self,
+        browser: Option<Browser>,
+        window: &Window,
+        observed: u64,
+    ) -> Option<Evidence> {
+        if !window.ports.is_empty() && !window.ports.contains(&self.port) {
+            return None;
+        }
+        let attributed = browser.zip(self.owner);
+        if attributed.is_some_and(|(caller, owner)| caller != owner) {
+            return None;
+        }
+        // webRequest can precede a routing decision or reuse a connection.
+        // Treat time as a ranking hint, never as proof of an individual request.
+        if window.first_seen != 0
+            && window.first_seen <= window.last_seen
+            && !(window.first_seen.saturating_sub(5000)..=window.last_seen.saturating_add(15000))
+                .contains(&observed)
+        {
+            return Some(Evidence::Earlier);
+        }
+        Some(if attributed.is_some() {
+            Evidence::Browser
+        } else {
+            Evidence::Destination
+        })
+    }
+}
+
+type HostKey = (Arc<str>, Option<Browser>);
+
 #[derive(Default)]
 struct State {
     session: Option<Session>,
@@ -370,11 +414,11 @@ struct State {
     expired_through: u64,
     bytes: usize,
     rows: VecDeque<Arc<Row>>,
-    // Retain one last host decision per destination independently of log churn.
+    // Keep a browser's last decision across log churn and other apps' requests.
     // Shared clients must neither replace nor evict this Companion history.
     // Both stores have explicit row and byte bounds.
-    known: BTreeMap<Arc<str>, Arc<Row>>,
-    known_order: BTreeMap<u64, Arc<str>>,
+    known: BTreeMap<HostKey, Arc<Row>>,
+    known_order: BTreeMap<u64, HostKey>,
     known_bytes: usize,
 }
 #[derive(Default)]
@@ -498,11 +542,21 @@ impl Log {
         let balancer = route
             .balanced
             .then(|| session.outbound_name(&route.target).to_owned());
-        let application_match = if matches!(source, "TUN" | "Xray") && !route.shared {
-            application_match(&route.application_predicates, decision.application_proof)
+        let proof = if matches!(source, "TUN" | "Xray") && !route.shared {
+            decision
+                .application_proof
+                .and_then(|p| serde_json::from_str::<ApplicationProof>(p).ok())
+                .filter(|proof| proof.owner.valid())
         } else {
             None
         };
+        // The socket owner identifies the browser even if an earlier domain
+        // rule won. An ancestor that satisfied a child rule is not the owner.
+        let owner = proof
+            .as_ref()
+            .map(|proof| Browser::executable(&proof.owner.name));
+        let application_match =
+            proof.and_then(|proof| application_match(&route.application_predicates, proof));
         let application_bytes = if application_match.is_some() {
             decision.application_proof.map_or(0, str::len)
         } else {
@@ -517,11 +571,15 @@ impl Log {
                 .and_then(|(host, port)| {
                     let port = port.parse::<u16>().ok()?;
                     let host = wayrill_protocol::companion::normalize_host(host).ok()?;
-                    Some((Arc::<str>::from(host), port))
+                    Some(Destination {
+                        host: host.into(),
+                        port,
+                        owner,
+                    })
                 })
         };
         let weight = decision.destination.len()
-            + companion.as_ref().map_or(0, |(host, _)| host.len())
+            + companion.as_ref().map_or(0, |d| d.host.len())
             + outbound.len()
             + balancer.as_ref().map_or(0, String::len)
             + route.weight
@@ -552,13 +610,20 @@ impl Log {
         state.sequence = row.id;
         state.bytes += weight;
         let row = Arc::new(row);
-        if let Some((host, _)) = &row.companion {
-            if let Some(old) = state.known.insert(host.clone(), row.clone()) {
+        // A delayed record from a retired route still belongs in the log, but
+        // it must not displace the active route when the log rolls over.
+        let active = state
+            .session
+            .as_ref()
+            .is_some_and(|s| (s.generation, s.revision) == (row.generation, row.revision));
+        if let Some(d) = row.companion.as_ref().filter(|_| active) {
+            let key = (d.host.clone(), d.owner);
+            if let Some(old) = state.known.insert(key.clone(), row.clone()) {
                 state.known_bytes -= old.weight;
                 state.known_order.remove(&old.id);
             }
             state.known_bytes += row.weight;
-            state.known_order.insert(row.id, host.clone());
+            state.known_order.insert(row.id, key);
             while state.known.len() > CAPACITY || state.known_bytes > BYTES {
                 let Some((_, host)) = state.known_order.pop_first() else {
                     break;
@@ -661,46 +726,76 @@ impl Log {
     /// Host destination correlation, never proof about a browser tab or socket.
     /// Keep last known decisions in a bounded per-destination history, including Block.
     /// Each match carries its own revision/generation, even after Stop or activation.
-    pub fn companion(&self, hosts: &BTreeSet<String>, instance: &str, now: u64) -> Value {
+    #[cfg(test)]
+    fn companion(&self, hosts: &BTreeSet<String>, instance: &str, now: u64) -> Value {
+        let queries = hosts
+            .iter()
+            .map(|host| (host.clone(), Window::default()))
+            .collect();
+        self.companion_routes(&queries, None, instance, now)
+    }
+
+    pub fn companion_routes(
+        &self,
+        hosts: &BTreeMap<String, Window>,
+        browser: Option<Browser>,
+        instance: &str,
+        now: u64,
+    ) -> Value {
         let state = self.state.lock().unwrap();
         let session = state.session.as_ref().map(|s| (s.generation, s.revision));
         let collecting = state.collecting;
-        let rows: Vec<_> = state.rows.iter().rev().cloned().collect();
-        // Entries still in the ring are already present in newest-first order.
-        let mut older: Vec<_> = hosts
-            .iter()
-            .filter_map(|host| state.known.get(host.as_str()))
-            .filter(|row| row.id <= state.expired_through)
-            .cloned()
-            .collect();
+        let mut rows: Vec<_> = state.rows.iter().rev().cloned().collect();
+        for host in hosts.keys() {
+            let retained = state
+                .known
+                .range((Arc::from(host.as_str()), None)..)
+                .take_while(|((name, _), _)| name.as_ref() == host)
+                .map(|(_, row)| row)
+                .filter(|row| row.id <= state.expired_through);
+            rows.extend(retained.cloned());
+        }
         drop(state);
-        older.sort_unstable_by_key(|row| std::cmp::Reverse(row.id));
+
+        // Filter before the three-path limit. Late decisions from an old
+        // configuration cannot obscure observations of the current one.
+        let clock = Instant::now();
+        let mut ranked = Vec::new();
+        for row in &rows {
+            let Some(dest) = &row.companion else { continue };
+            let Some(window) = hosts.get(dest.host.as_ref()) else {
+                continue;
+            };
+            let observed = now.saturating_sub(wayrill_diagnostics::millis(
+                clock.saturating_duration_since(row.observed_at),
+            ));
+            if let Some(evidence) = dest.evidence(browser, window, observed) {
+                let epoch = (row.generation, row.revision);
+                ranked.push(((Some(epoch) == session, epoch, evidence), row, dest));
+            }
+        }
+        ranked.sort_unstable_by_key(|(rank, row, _)| std::cmp::Reverse((*rank, row.id)));
 
         #[derive(Default)]
         struct Matches<'a> {
-            epoch: Option<(u64, u64)>,
+            rank: Option<(bool, (u64, u64), Evidence)>,
             routes: Vec<(&'a Row, &'a str, bool, u16)>,
             values: Vec<Value>,
             truncated: bool,
         }
         let mut results: BTreeMap<_, _> = hosts
-            .iter()
+            .keys()
             .map(|s| (s.as_str(), Matches::default()))
             .collect();
         let mut bytes = 0;
-        for row in rows.iter().chain(&older) {
-            let Some((host, port)) = &row.companion else {
+        for (rank, row, dest) in ranked {
+            let Some(matches) = results.get_mut(dest.host.as_ref()) else {
                 continue;
             };
-            let Some(matches) = results.get_mut(host.as_ref()) else {
-                continue;
-            };
-            // A newer observed revision replaces the old route set for this
-            // host. Do not mix an old Block with a new Direct observation.
-            let epoch = matches.epoch.get_or_insert((row.generation, row.revision));
-            if *epoch != (row.generation, row.revision) {
+            if *matches.rank.get_or_insert(rank) != rank {
                 continue;
             }
+            let port = &dest.port;
             let (outbound, blocked) = (row.outbound.as_str(), row.blocked);
             if matches.routes.iter().any(|(other, name, block, p)| {
                 *name == outbound
@@ -719,7 +814,7 @@ impl Log {
             let action = if blocked { "block" } else { "route" };
             let value = json!({"outbound":outbound,"port":port,"transport":row.transport,
                     "timestampMs":row.timestamp,"generation":row.generation,"revision":row.revision,
-                    "action":action,
+                    "action":action, "evidence":rank.2,
                     "source":row.source,"path":row.companion_path().collect::<Vec<_>>(),"pathTruncated":row.trail.len()>8});
             let size = serde_json::to_vec(&value).map_or(usize::MAX, |v| v.len());
             if size > 768 * 1024 - bytes {
@@ -1046,6 +1141,59 @@ mod tests {
         assert_eq!(changed["hosts"][1]["matches"][0]["action"], "route");
         assert_eq!(changed["hosts"][1]["matches"][0]["revision"], 8);
     }
+    #[test]
+    fn companion_prefers_its_browser_and_page_window_before_limiting_routes() {
+        let log = Log::default();
+        log.begin(instrument(&mut config(), &names(), 1, 7));
+        let observe = |owner: &str, port: u16, outbound: &str| {
+            let mut event: Value =
+                serde_json::from_str(&line(1, &format!("tcp:example.org:{port}"), outbound))
+                    .unwrap();
+            event["proof"] = json!(json!({"owner":{"name":owner,"pid":45},
+                "matches":[{"process":{"name":"opera.exe","pid":34},"predicates":[1]}]})
+            .to_string());
+            assert!(log.ingest_from(1, 1, "TUN", &event.to_string()));
+        };
+        let query = |browser, port, first_seen| {
+            let windows = BTreeMap::from([(
+                "example.org".into(),
+                Window {
+                    ports: vec![port],
+                    first_seen,
+                    last_seen: first_seen,
+                },
+            )]);
+            log.companion_routes(&windows, Some(browser), "test", 100_000)["hosts"][0]["matches"]
+                .clone()
+        };
+        observe("OPERA.EXE", 443, "direct");
+        observe("ChatGPT.exe", 443, "ai");
+        observe("msedge.exe", 443, "edge");
+        observe("opera.exe", 8443, "different-port");
+        log.ingest(1, &line(1, "udp:example.org:443", "unknown"));
+        let opera = query(Browser::Opera, 443, 99_000);
+        assert_eq!(opera.as_array().unwrap().len(), 1);
+        assert_eq!(opera[0]["outbound"], "Direct");
+        assert_eq!(opera[0]["evidence"], "browser");
+        assert!(!opera.to_string().contains(".exe"));
+        assert_eq!(query(Browser::Edge, 443, 99_000)[0]["outbound"], "edge");
+        assert_eq!(
+            query(Browser::Firefox, 443, 99_000)[0]["evidence"],
+            "destination"
+        );
+        assert_eq!(query(Browser::Firefox, 8443, 99_000), json!([]));
+        assert_eq!(query(Browser::Opera, 8443, 1)[0]["evidence"], "earlier");
+        log.live(instrument(&mut config(), &names(), 2, 8));
+        log.ingest(2, &line(2, "udp:example.org:443", "new"));
+        observe("opera.exe", 443, "late");
+        assert_eq!(query(Browser::Opera, 443, 99_000)[0]["outbound"], "new");
+        log.ingest(1, &line(1, "tcp:example.org:443", "late-unattributed"));
+        for _ in 0..CAPACITY {
+            log.ingest(2, &line(2, "tcp:busy.test:443", "direct"));
+        }
+        assert_eq!(query(Browser::Opera, 443, 99_000)[0]["outbound"], "new");
+    }
+
     #[test]
     fn companion_keeps_renamed_block_after_connection_log_rollover() {
         let log = Log::default();
