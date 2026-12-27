@@ -33,7 +33,10 @@ New-Item -ItemType Directory -Path $tools,(Join-Path $service 'scripts') -Force 
 try {
     Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'Get-ResourceAssets.ps1') -Destination $tools
     Copy-Item -LiteralPath (Join-Path (Split-Path $PSScriptRoot -Parent) 'service/scripts/Resource-Downloads.ps1') -Destination (Join-Path $service 'scripts')
-    @{ resourceData = @{ files = $files } } | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath (Join-Path $service 'dependencies.json') -Encoding utf8NoBOM
+    $catalog = Get-Content -LiteralPath (Join-Path $PSScriptRoot '../service/dependencies.json') -Raw | ConvertFrom-Json
+    # Keep the real optional catalogue. The fixture transport rejects any request outside the bundled pair.
+    $catalog.resourceData.files = $files
+    $catalog | ConvertTo-Json -Depth 10 | Set-Content -LiteralPath (Join-Path $service 'dependencies.json') -Encoding utf8NoBOM
     'Join-Path $PSScriptRoot curl.ps1' | Set-Content -LiteralPath (Join-Path $tools 'Get-Curl.ps1')
     @'
 $root = Split-Path $PSScriptRoot -Parent

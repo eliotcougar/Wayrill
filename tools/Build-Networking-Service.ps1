@@ -87,20 +87,14 @@ New-Item -ItemType Directory -Path (Join-Path $OutputDirectory 'companion-extens
 if ($LASTEXITCODE) { throw 'Chromium extension packaging failed.' }
 & (Join-Path $PSScriptRoot 'Copy-FirefoxCompanion.ps1') -Destination (Join-Path $OutputDirectory 'companion-firefox.xpi')
 if ((Get-FileHash -LiteralPath (Join-Path $OutputDirectory 'xray\xray.exe')).Hash -ne $taskDependencies.xray.executableSha256) { throw 'Patched Xray executable SHA-256 mismatch.' }
-$taskRoutingAssets=Join-Path $taskService 'routing-assets'
+& (Join-Path $PSScriptRoot 'Get-ResourceAssets.ps1') -CurlPath $CurlPath
 foreach($taskResource in $taskDependencies.resourceData.files) {
     $taskResourceFile=Join-Path (Join-Path $taskService 'resource-assets') $taskResource.path
     Copy-Item -LiteralPath $taskResourceFile -Destination (Join-Path $OutputDirectory 'xray') -Force
 }
 $taskRoutingNotices=Join-Path $OutputDirectory 'routing-assets'
 New-Item -ItemType Directory -Path $taskRoutingNotices -Force | Out-Null
-# DAT files are already beside Xray. Retain one payload copy plus reproducibility metadata.
-foreach($taskAsset in $taskDependencies.routingData.files) {
-    $taskOldCopy=Join-Path $taskRoutingNotices $taskAsset.path
-    if((Split-Path ([IO.Path]::GetFullPath($taskOldCopy)) -Parent) -ne [IO.Path]::GetFullPath($taskRoutingNotices)) { throw 'Invalid regional asset path.' }
-    if(Test-Path -LiteralPath $taskOldCopy) { Remove-Item -LiteralPath $taskOldCopy -Force }
-}
-Get-ChildItem -LiteralPath $taskRoutingAssets -File | Where-Object Extension -ne '.dat' | Copy-Item -Destination $taskRoutingNotices -Force
+Get-ChildItem -LiteralPath (Join-Path $taskService 'routing-assets') -File -Filter '*LICENSE' | Copy-Item -Destination $taskRoutingNotices
 Copy-Item -LiteralPath (Join-Path $taskService 'scripts'),(Join-Path $taskService 'THIRD-PARTY-NOTICES.md'),(Join-Path $taskService 'dependencies.json') -Destination $OutputDirectory -Recurse -Force
 $taskNoticePath=Join-Path $OutputDirectory 'THIRD-PARTY-NOTICES.md'
 $taskNotice=[IO.File]::ReadAllText($taskNoticePath).Replace('](../docs/','](docs/')

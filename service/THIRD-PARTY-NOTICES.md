@@ -17,9 +17,8 @@ instructions are in attribution-source.zip.
 Original XTLS DATs are bundled. Optional Russian, Iranian and Chinese DATs are
 downloaded from the latest upstream release when selected during fresh/clean
 installation. Their GPL notices are in routing-assets. Builds fetch the latest
-XTLS files and record the shipped file hashes in the package manifest. Service
-checks also fetch the current regional files. Source repositories and licenses
-are recorded in dependencies.json.
+XTLS files and record the shipped file hashes in the package manifest.
+Source repositories and licenses are recorded in dependencies.json.
 
 The adapted Tauri NSIS template retains its MIT license in
 [installer notices](../docs/licenses/tauri-installer.md). gRPC dependency licenses

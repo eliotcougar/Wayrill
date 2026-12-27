@@ -1,17 +1,13 @@
-param([string]$CurlPath,[switch]$IncludeRegional)
+param([string]$CurlPath)
 $ErrorActionPreference = 'Stop'
 $root = Split-Path $PSScriptRoot -Parent
 $dependencies = Get-Content -LiteralPath (Join-Path $root 'service/dependencies.json') -Raw | ConvertFrom-Json
 . (Join-Path $root 'service/scripts/Resource-Downloads.ps1')
 
-$plan = @($dependencies.resourceData.files | ForEach-Object {
-    [pscustomobject]@{ path = $_.path; asset = $_.asset; repository = $_.sourceRepository; folder = 'resource-assets' }
-})
-if ($IncludeRegional) {
-    $plan += @(Get-WayrillInstallerResourcePlan $dependencies 14 | ForEach-Object {
-        [pscustomobject]@{ path = $_.path; asset = $_.asset; repository = $_.repository; folder = 'routing-assets' }
-    })
-}
+$files = $dependencies.resourceData.files
+if ((($files.path | Sort-Object) -join ',') -cne 'geoip.dat,geosite.dat') { throw 'Expected the bundled GeoIP and GeoSite pair.' }
+$folder = Join-Path $root 'service/resource-assets'
+New-Item -ItemType Directory -Path $folder -Force | Out-Null
 $curl = & (Join-Path $PSScriptRoot 'Get-Curl.ps1') -Path $CurlPath
 $curlOptions = @('--fail', '--silent', '--show-error', '--location', '--proto', '=https', '--proto-redir', '=https', '--connect-timeout', '15', '--retry', '2')
 $apiToken = $env:WAYRILL_GEODATA_API_TOKEN
@@ -36,7 +32,7 @@ function Get-ResourceMetadata([string]$Repository, [switch]$Recent) {
 }
 
 # Resolve one release per provider so the DAT pair always comes from the same release.
-foreach ($group in $plan | Group-Object repository) {
+foreach ($group in $files | Group-Object sourceRepository) {
     $release = Find-WayrillResourceRelease (Get-ResourceMetadata $group.Name) $group.Group.asset
     if (-not $release) {
         $release = Find-WayrillResourceRelease (Get-ResourceMetadata $group.Name -Recent) $group.Group.asset
@@ -54,8 +50,6 @@ foreach ($group in $plan | Group-Object repository) {
             }
             $expectedHash = $Matches[1]
             $expectedSize = $asset[0].size
-            $folder = Join-Path $root ('service/' + $file.folder)
-            New-Item -ItemType Directory -Path $folder -Force | Out-Null
             $target = Join-Path $folder $file.path
             if ((Test-Path -LiteralPath $target -PathType Leaf) -and
                 (Get-Item -LiteralPath $target).Length -eq $expectedSize -and

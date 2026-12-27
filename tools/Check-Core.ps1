@@ -16,12 +16,7 @@ if (-not (Test-Path -LiteralPath $taskGo)) {
 }
 $taskVitest = Join-Path $taskProject 'node_modules/.bin/vitest.cmd'
 if (-not (Test-Path -LiteralPath $taskVitest)) { throw 'Run npm ci before core integration tests.' }
-& (Join-Path $PSScriptRoot 'Get-ResourceAssets.ps1')
-$taskFixture = Join-Path $taskProject ('.tools/core-tests/' + [Guid]::NewGuid().ToString('N'))
-New-Item -ItemType Directory -Path $taskFixture -Force | Out-Null
-foreach ($taskFile in $taskPins.resourceData.files) {
-    Copy-Item -LiteralPath (Join-Path $taskProject ('service/resource-assets/' + $taskFile.path)) -Destination $taskFixture
-}
+$taskFixture = & (Join-Path $PSScriptRoot 'New-CoreTestFixture.ps1') -CorePath $CorePath -Suite core-tests
 $taskEnvironment = @{}
 foreach ($taskName in @('WAYRILL_XRAY_TEST_EXE', 'WAYRILL_XRAY_FIXTURE_DIR', 'WAYRILL_XRAY_SOURCE', 'WAYRILL_ROUTING_TEST_EXE', 'XRAY_LOCATION_ASSET', 'RUSTFLAGS', 'GOCACHE', 'GOMODCACHE', 'CGO_ENABLED', 'GOTOOLCHAIN')) {
     $taskEnvironment[$taskName] = [Environment]::GetEnvironmentVariable($taskName, 'Process')

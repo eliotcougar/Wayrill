@@ -1,4 +1,4 @@
-# The installer and build tools use this catalogue of regional resources.
+# Only the installer resolves the optional regional downloads selected during setup.
 function Get-WayrillInstallerResourcePlan($Dependencies,[int]$Mask) {
     if ($Mask -lt 0 -or $Mask -gt 15) { throw 'Invalid resource selection.' }
     $seen=@{}

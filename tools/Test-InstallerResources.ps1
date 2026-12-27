@@ -23,10 +23,11 @@ try {
         [IO.File]::WriteAllBytes($sample,$script:payloads[$version])
         $script:hashes[$version]=(Get-FileHash -LiteralPath $sample).Hash
     }
-    $entries=@(foreach ($prefix in @('ru','ir','cn')) { foreach ($kind in @('geoip','geosite')) {
+    $catalog=Get-Content -LiteralPath (Join-Path $PSScriptRoot '../service/dependencies.json') -Raw | ConvertFrom-Json
+    $entries=@(foreach ($file in (Get-WayrillInstallerResourcePlan $catalog 15)) {
         # Deliberately obsolete build pins must never govern installation.
-        [pscustomobject]@{path=$prefix+'-'+$kind+'.dat';bytes=1;sha256=('0'*64);sourceUrl='https://obsolete.invalid/removed.dat';sourceRepository='https://github.com/fixture/'+$prefix}
-    } })
+        [pscustomobject]@{path=$file.path;bytes=1;sha256=('0'*64);sourceUrl='https://obsolete.invalid/removed.dat';sourceRepository='https://github.com/fixture/'+$file.path.Split('-')[0]}
+    })
     $pins=[pscustomobject]@{routingData=[pscustomobject]@{files=$entries}}
     $script:received=[Collections.Generic.List[string]]::new()
     $script:resolved=[Collections.Generic.List[string]]::new()

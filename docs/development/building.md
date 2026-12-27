@@ -30,7 +30,11 @@ a disposable guest.
 ## Complete installer
 
 For HTTPS use curl-mingw with OpenSSL or LibreSSL. If discovery fails, set
-`WAYRILL_CURL` to the executable. Service tests also download public geodata.
+`WAYRILL_CURL` to the executable. Service tests use small local GeoIP and
+GeoSite samples. Packaging fetches the XTLS pair once and verifies both files
+against the same release. Wayrill and Aquifer integration tests use that
+packaged pair. Regional files are downloaded only when selected at setup
+or in the app.
 
 ```powershell
 $env:WAYRILL_CURL = 'C:\path\to\curl-mingw\curl.exe'

@@ -1779,21 +1779,23 @@ impl Drop for Manager {
     }
 }
 #[cfg(test)]
+fn sample_dat(kind: &str) -> Vec<u8> {
+    match kind {
+        "geoip" => vec![10, 14, 10, 2, b'U', b'S', 18, 8, 10, 4, 1, 2, 3, 4, 16, 24],
+        "geosite" => vec![
+            10, 13, 10, 2, b'C', b'N', 18, 7, 8, 2, 18, 3, b'a', b'.', b'b',
+        ],
+        _ => panic!("Unknown resource type {kind}"),
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
-    fn dat(kind: &str) -> Vec<u8> {
-        if kind == "geoip" {
-            vec![10, 14, 10, 2, b'U', b'S', 18, 8, 10, 4, 1, 2, 3, 4, 16, 24]
-        } else {
-            vec![
-                10, 13, 10, 2, b'C', b'N', 18, 7, 8, 2, 18, 3, b'a', b'.', b'b',
-            ]
-        }
-    }
     #[test]
     fn checks_binary_types_and_truncation() {
         for kind in ["geoip", "geosite"] {
-            let good = dat(kind);
+            let good = sample_dat(kind);
             assert_eq!(validate_dat(&good, kind).unwrap(), 1);
             assert!(
                 validate_dat(&good, if kind == "geoip" { "geosite" } else { "geoip" }).is_err()
@@ -1852,7 +1854,7 @@ mod tests {
             } else {
                 "geosite"
             };
-            let mut bytes = dat(kind);
+            let mut bytes = sample_dat(kind);
             for _ in 0..(random() % 8 + 1) {
                 let index = random() as usize % bytes.len();
                 bytes[index] = random().to_le_bytes()[0];
@@ -2150,23 +2152,13 @@ mod transactional_tests {
     fn every_preset_resource_is_catalogued_and_browsable_without_configuration() {
         let dependencies: Value =
             serde_json::from_str(include_str!("../../dependencies.json")).unwrap();
-        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .parent()
-            .unwrap()
-            .to_path_buf();
         for row in dependencies["routingData"]["files"].as_array().unwrap() {
             let file = row["path"].as_str().unwrap();
-            let kind = if file.ends_with("geoip.dat") {
-                "geoip"
-            } else {
-                "geosite"
-            };
+            let (_, name) = file.split_once('-').unwrap();
+            let kind = name.strip_suffix(".dat").unwrap();
+            let data = sample_dat(kind);
             let lab = Lab::new();
-            fs::copy(
-                root.join("routing-assets").join(file),
-                lab.root.join("assets").join(file),
-            )
-            .unwrap();
+            fs::write(lab.root.join("assets").join(file), &data).unwrap();
             let mut manager = lab.manager();
             let snapshot = manager.snapshot();
             let entry = snapshot["files"]
@@ -2176,19 +2168,11 @@ mod transactional_tests {
                 .find(|entry| entry["file"] == file)
                 .unwrap();
             assert_eq!(entry["present"], true, "{file}");
-            assert_eq!(
-                entry["bytes"].as_u64(),
-                Some(
-                    fs::metadata(lab.root.join("assets").join(file))
-                        .unwrap()
-                        .len()
-                ),
-                "{file}"
-            );
+            assert_eq!(entry["bytes"], data.len(), "{file}");
             manager
                 .handle("resources.browse", json!({"file":file,"kind":kind}))
                 .unwrap();
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
             loop {
                 let page = manager
                     .handle("resources.browse", json!({"file":file,"kind":kind}))
@@ -2330,7 +2314,7 @@ mod transactional_tests {
         assert!(!lab.root.join("assets/qa.dat").exists());
     }
     fn dat() -> Vec<u8> {
-        vec![10, 14, 10, 2, b'U', b'S', 18, 8, 10, 4, 1, 2, 3, 4, 16, 24]
+        sample_dat("geoip")
     }
 
     #[test]
@@ -3395,22 +3379,13 @@ mod transactional_tests {
             assert_eq!(changed.unwrap()["ready"], false);
         }
     }
+    #[cfg(feature = "core-integration")]
     #[test]
-    fn accepts_all_downloaded_resource_files() {
-        let r = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .parent()
-            .unwrap()
-            .to_path_buf();
-        for (path, kind) in [
-            (r.join("resource-assets/geoip.dat"), "geoip"),
-            (r.join("resource-assets/geosite.dat"), "geosite"),
-            (r.join("routing-assets/ru-geoip.dat"), "geoip"),
-            (r.join("routing-assets/ru-geosite.dat"), "geosite"),
-            (r.join("routing-assets/ir-geoip.dat"), "geoip"),
-            (r.join("routing-assets/ir-geosite.dat"), "geosite"),
-            (r.join("routing-assets/cn-geoip.dat"), "geoip"),
-            (r.join("routing-assets/cn-geosite.dat"), "geosite"),
-        ] {
+    fn core_integration_accepts_bundled_resource_files() {
+        let assets = std::env::var_os("WAYRILL_XRAY_FIXTURE_DIR")
+            .expect("Run tools/Check-Core.ps1 to prepare fixtures");
+        for kind in ["geoip", "geosite"] {
+            let path = Path::new(&assets).join(format!("{kind}.dat"));
             assert!(validate_dat(&fs::read(path).unwrap(), kind).unwrap() > 0);
         }
     }

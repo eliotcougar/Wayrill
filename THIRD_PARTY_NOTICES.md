@@ -15,7 +15,7 @@ included code/data is covered by the root MIT license.
 | RE2JS, used to match user accounts in chained routing filters | [MIT](public/licenses/re2js-MIT.txt) |
 | NSIS template from Tauri | [Original MIT notice](docs/licenses/tauri-installer.md); [template provenance](src-tauri/installer/README.md) |
 | gRPC/protobuf dependencies | [Notices/full licenses](docs/licenses/grpc.md) and language lockfiles |
-| GeoSite/GeoIP resources | Retained GPL notices in `service/routing-assets`; exact upstream releases, hashes and sources in `service/dependencies.json` |
+| GeoSite/GeoIP resources | Bundled XTLS hashes in the service package manifest. Sources and licenses in `service/dependencies.json` and GPL notices in `service/routing-assets`. |
 
 React, React Flow, Tauri, Lucide and other dependencies retain their package
 licenses. npm/Cargo/Go lockfiles identify resolved versions. The service's
