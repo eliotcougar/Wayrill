@@ -2664,6 +2664,16 @@
           "type": "integer",
           "minimum": 0
         },
+        "connectionPressure": {
+          "type": "object",
+          "propertyNames": { "enum": ["host", "sharing"] },
+          "additionalProperties": {
+            "type": "object",
+            "maxProperties": 78,
+            "propertyNames": { "pattern": "^[A-Za-z0-9]{1,32}$" },
+            "additionalProperties": { "type": "integer", "minimum": 0 }
+          }
+        },
         "sampleIntervalMs": {
           "const": 2000
         },
@@ -2868,9 +2878,41 @@
       ],
       "additionalProperties": false
     },
+    "priorityRate": {
+      "type": "integer",
+      "minimum": 12500,
+      "maximum": 12500000000
+    },
+    "priorityClass": {
+      "type": "object",
+      "properties": {
+        "predicate": { "type": "integer", "minimum": 0, "maximum": 767 },
+        "ports": {
+          "type": "array", "maxItems": 64,
+          "items": {
+            "type": "array", "minItems": 2, "maxItems": 2,
+            "items": { "type": "integer", "minimum": 1, "maximum": 65535 }
+          }
+        }
+      },
+      "required": ["ports"],
+      "additionalProperties": false
+    },
     "capturePlan": {
       "type": "object",
       "properties": {
+        "priority": {
+          "type": "object",
+          "minProperties": 1,
+          "properties": {
+            "high": { "$ref": "#/$defs/priorityClass" },
+            "background": { "$ref": "#/$defs/priorityClass" },
+            "sharing": { "enum": ["high", "background"] },
+            "uploadBytesPerSecond": { "$ref": "#/$defs/priorityRate" },
+            "downloadBytesPerSecond": { "$ref": "#/$defs/priorityRate" }
+          },
+          "additionalProperties": false
+        },
         "version": {
           "const": 2
         },

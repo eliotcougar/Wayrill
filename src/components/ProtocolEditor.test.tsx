@@ -1,9 +1,12 @@
 // @vitest-environment jsdom
+import { makeNode } from '../graph/catalog';
+import { factoryDefaults } from '../graph/defaults';
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { importXrayConfig } from '../graph/xrayImport';
 import { compileXrayGraph } from '../graph/xrayCompiler';
+import { priorityApps } from '../graph/trafficPriority';
 import ProtocolEditor from './ProtocolEditor';
 
 let root: Root, host: HTMLDivElement;
@@ -264,4 +267,101 @@ it('edits TCP buffer sizes as Windows socket options and preserves the rest of a
       },
     },
   });
+});
+
+it('isolates priority picker drafts and rejects invalid paths without losing existing entries', async () => {
+  const node = makeNode('tun-inbound', { x: 0, y: 0 }, 'tun');
+  const service = {
+    kind: 'service',
+    mode: 'name',
+    value: 'Dnscache',
+    enabled: true,
+    children: false,
+  };
+  node.data.settings.highPriorityApps = JSON.stringify([service]);
+  const apply = vi.fn((_: string, data: Partial<typeof node.data>) => {
+      node.data = { ...node.data, ...data };
+    }),
+    close = vi.fn();
+  await act(() =>
+    root.render(
+      <ProtocolEditor node={node} defaults={factoryDefaults()} onApply={apply} onClose={close} />,
+    ),
+  );
+  await act(() => button('Traffic priority').click());
+  const open = async (level: string) => {
+    await act(() =>
+      host
+        .querySelector<HTMLButtonElement>(`[aria-label="Add ${level} priority applications"]`)!
+        .click(),
+    );
+    return host.querySelector<HTMLDialogElement>('dialog dialog')!;
+  };
+  const first = await open('high');
+  await act(() =>
+    first.querySelector<HTMLButtonElement>('[aria-label="Remove Dnscache"]')!.click(),
+  );
+  await act(() => {
+    first.dispatchEvent(new Event('close'));
+  });
+  expect(close).not.toHaveBeenCalled();
+  const picker = await open('background');
+  const mode = picker.querySelector<HTMLSelectElement>('[aria-label="Process match"]')!;
+  await act(() => {
+    mode.value = 'path';
+    mode.dispatchEvent(new Event('change', { bubbles: true }));
+  });
+  const field = picker.querySelector<HTMLInputElement>('[aria-label="Application selector"]')!;
+  await enter(field, 'invalid.exe');
+  const add = () =>
+    act(() =>
+      [...picker.querySelectorAll('button')].find((b) => b.textContent.trim() === 'Add')!.click(),
+    );
+  await add();
+  expect(picker.querySelector('[role="alert"]')?.textContent).toContain('absolute');
+  await enter(field, 'C:/Apps/peer.exe');
+  await add();
+  await act(() => button('Done').click());
+  await act(() => button('Apply protocol settings').click());
+  expect(priorityApps(node.data.settings, 'high')).toEqual([service]);
+  expect(priorityApps(node.data.settings, 'background')).toMatchObject([
+    { kind: 'process', value: 'C:/Apps/peer.exe', mode: 'path', enabled: true },
+  ]);
+});
+
+it('retains priority edits across tabs and refuses overlapping ranges before Apply', async () => {
+  const node = makeNode('tun-inbound', { x: 0, y: 0 }, 'tun'),
+    apply = vi.fn();
+  await act(() =>
+    root.render(
+      <ProtocolEditor node={node} defaults={factoryDefaults()} onApply={apply} onClose={vi.fn()} />,
+    ),
+  );
+  await act(() => button('Traffic priority').click());
+  const ports = (level: string) =>
+    host.querySelector<HTMLInputElement>(`[aria-label="${level} priority ports"]`)!;
+  const limits = host.querySelector<HTMLDetailsElement>('.priority-limits')!;
+  expect(limits.open).toBe(false);
+  await act(() => limits.querySelector('summary')!.click());
+  const limit = limits.querySelector<HTMLInputElement>('input')!;
+  await enter(limit, '-1');
+  expect(button('Apply protocol settings').disabled).toBe(true);
+  await enter(limit, '8.5');
+  await act(() => limits.querySelector('summary')!.click());
+  await enter(ports('High'), '443');
+  await enter(ports('Background'), '400-450');
+  expect(button('Apply protocol settings').disabled).toBe(true);
+  await enter(ports('Background'), '3000-4000');
+  await act(() => button('Adapter').click());
+  await act(() => button('Apply protocol settings').click());
+  expect(apply).toHaveBeenCalledWith(
+    'tun',
+    expect.objectContaining({
+      settings: expect.objectContaining({
+        uploadLimitMbps: '8.5',
+        highPriorityPorts: '443',
+        backgroundPriorityPorts: '3000-4000',
+      }),
+    }),
+  );
 });

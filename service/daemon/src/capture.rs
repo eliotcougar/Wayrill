@@ -41,16 +41,107 @@ pub struct Input {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ambiguous_mask: Option<String>,
 }
+
+// The wire format pads every profile to the reserved identity's width.
+// For example, when 0..f are all used, ambiguity needs 10 and zero becomes 00.
+pub(crate) fn identity_width(predicate_count: usize, ambiguous_mask: Option<&str>) -> usize {
+    ambiguous_mask.map_or_else(|| predicate_count.div_ceil(4).max(1), str::len)
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Plan {
     pub version: u32,
     pub inputs: Vec<Input>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub priority: Option<TrafficPriority>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tun_sharing: Option<crate::tun::sharing::Options>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub sharing_disabled: bool,
 }
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct TrafficPriority {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    high: Option<PriorityClass>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    background: Option<PriorityClass>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    sharing: Option<SharingPriority>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    upload_bytes_per_second: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    download_bytes_per_second: Option<u64>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+enum SharingPriority {
+    High,
+    Background,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct PriorityClass {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    predicate: Option<usize>,
+    ports: Vec<[u16; 2]>,
+}
+
+impl TrafficPriority {
+    fn validate(&self, plan: &Plan) -> Result<()> {
+        if self.sharing.is_some() && plan.tun_sharing.is_none() {
+            return Err(invalid("Shared priority requires ICS TUN."));
+        }
+        let limits = [self.upload_bytes_per_second, self.download_bytes_per_second];
+        if limits
+            .into_iter()
+            .flatten()
+            .any(|rate| !(12_500..=12_500_000_000).contains(&rate))
+        {
+            return Err(invalid(
+                "TUN bandwidth limits must be between 0.1 and 100000 Mbit/s.",
+            ));
+        }
+        match (&self.high, &self.background) {
+            (None, None) if self.sharing.is_none() && limits == [None, None] => {
+                return Err(invalid("Empty traffic priority."))
+            }
+            (Some(high), Some(background))
+                if high
+                    .ports
+                    .iter()
+                    .any(|[a, b]| background.ports.iter().any(|[c, d]| a <= d && b >= c)) =>
+            {
+                return Err(invalid(
+                    "A destination port cannot have both high and background priority.",
+                ));
+            }
+            _ => {}
+        }
+        for class in [&self.high, &self.background].into_iter().flatten() {
+            let host = plan
+                .inputs
+                .first()
+                .ok_or_else(|| invalid("Host priority requires TUN."))?;
+            if class
+                .predicate
+                .is_some_and(|index| index >= host.predicates.len())
+                || class.ports.len() > 64
+                || class.ports.iter().any(|[lo, hi]| *lo == 0 || lo > hi)
+                || class.ports.is_empty() && class.predicate.is_none()
+            {
+                return Err(invalid(
+                    "Invalid TUN priority ports or application condition.",
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct LoopbackChanges {
@@ -221,6 +312,9 @@ pub fn validate(plan: Option<&Plan>, config: &Value) -> Result<()> {
     {
         return Err(invalid("Invalid capture plan capacity/version."));
     }
+    if let Some(priority) = &plan.priority {
+        priority.validate(plan)?;
+    }
     if serde_json::to_vec(plan)
         .map_err(|_| invalid("Invalid capture plan."))?
         .len()
@@ -311,7 +405,7 @@ pub fn validate(plan: Option<&Plan>, config: &Value) -> Result<()> {
         {
             return Err(invalid("Windows application predicates exceed capacity."));
         }
-        let digits = input.predicates.len().div_ceil(4).max(1);
+        let digits = identity_width(input.predicates.len(), None);
         if let Some(mask) = &input.ambiguous_mask {
             if mask.len() < digits
                 || mask.len() > 192
@@ -814,6 +908,28 @@ mod tests {
     fn config() -> Value {
         json!({"inbounds":[{"tag":"local-tun","protocol":"tun","settings":{}}],"outbounds":[{"tag":"direct","protocol":"freedom"}]})
     }
+    #[test]
+    fn priority_cannot_refer_to_an_unavailable_owner_or_adapter() {
+        let mut p = plan();
+        for rules in [
+            json!({}),
+            json!({"high":{"ports":[[443,443]]},"background":{"ports":[[400,443]]}}),
+            json!({"sharing":"high"}),
+            json!({"uploadBytesPerSecond":0}),
+            json!({"downloadBytesPerSecond":12_500_000_001_u64}),
+            json!({"high":{"predicate":0,"ports":[]}}),
+            json!({"background":{"ports":[[4100,4000]]}}),
+            json!({"high":{"ports":[[0,53]]}}),
+        ] {
+            p.priority = Some(serde_json::from_value(rules).unwrap());
+            assert!(validate(Some(&p), &config()).is_err());
+        }
+        p.priority = Some(serde_json::from_value(json!({"uploadBytesPerSecond":12500})).unwrap());
+        validate(Some(&p), &config()).unwrap();
+        p.priority = Some(serde_json::from_value(json!({"high":{"ports":[[443,443]]}})).unwrap());
+        validate(Some(&p), &config()).unwrap();
+    }
+
     #[test]
     fn validates_tun_applications_and_rejects_other_sources() {
         let mut p = plan();

@@ -1,6 +1,11 @@
 // SPDX-License-Identifier: GPL-3.0-only
 use super::{adapters::NativeBuffer, from_win32};
-use crate::{address::Address, attribution::OwnerRow, services::ServiceSnapshot, Error, Result};
+use crate::{
+    address::Address,
+    attribution::{OwnerRow, SocketPorts},
+    services::ServiceSnapshot,
+    Error, Result,
+};
 use std::{
     ffi::c_void,
     net::{IpAddr, Ipv4Addr, Ipv6Addr},
@@ -35,6 +40,16 @@ fn ip_at(bytes: &[u8], offset: usize, six: bool, scope: usize) -> Address {
         }
     }
 }
+fn local_port(bytes: &[u8], tcp: bool, six: bool) -> u16 {
+    let offset = if six {
+        20
+    } else if tcp {
+        8
+    } else {
+        4
+    };
+    u16::from_be_bytes([bytes[offset], bytes[offset + 1]])
+}
 fn decode(bytes: &[u8], tcp: bool, six: bool) -> Result<OwnerRow> {
     let minimum = match (tcp, six) {
         (true, true) => 56,
@@ -46,13 +61,6 @@ fn decode(bytes: &[u8], tcp: bool, six: bool) -> Result<OwnerRow> {
         return Err(Error::invalid("Truncated IP owner row."));
     }
     let local_offset = if tcp && !six { 4 } else { 0 };
-    let local_port = if six {
-        20
-    } else if tcp {
-        8
-    } else {
-        4
-    };
     let remote_offset = if six { 24 } else { 12 };
     let remote_port = if six { 44 } else { 16 };
     let pid_offset = if six {
@@ -72,7 +80,7 @@ fn decode(bytes: &[u8], tcp: bool, six: bool) -> Result<OwnerRow> {
     }
     Ok(OwnerRow {
         local: ip_at(bytes, local_offset, six, 16),
-        port: u16::from_be_bytes(bytes[local_port..local_port + 2].try_into().unwrap()),
+        port: local_port(bytes, tcp, six),
         remote: tcp.then(|| ip_at(bytes, remote_offset, six, 40)),
         remote_port: if tcp {
             u16::from_be_bytes(bytes[remote_port..remote_port + 2].try_into().unwrap())
@@ -89,7 +97,13 @@ fn decode(bytes: &[u8], tcp: bool, six: bool) -> Result<OwnerRow> {
         },
     })
 }
-pub fn read(protocol: u8, six: bool, services: Option<&ServiceSnapshot>) -> Result<Vec<OwnerRow>> {
+pub(super) fn read(
+    scratch: &mut Option<NativeBuffer>,
+    protocol: u8,
+    six: bool,
+    services: Option<&ServiceSnapshot>,
+    ports: Option<&SocketPorts>,
+) -> Result<Vec<OwnerRow>> {
     if !matches!(protocol, 6 | 17) {
         return Err(Error::invalid("Invalid owner table protocol."));
     }
@@ -114,9 +128,8 @@ pub fn read(protocol: u8, six: bool, services: Option<&ServiceSnapshot>) -> Resu
             }
         }
     };
-    let (mut buffer, capacity) = read_table(query)?;
-    let pointer = buffer.as_mut_ptr();
-    let data = buffer.bytes(pointer, capacity)?;
+    let data = read_table(scratch, query)?;
+    let capacity = data.len();
     let first = if module { 8 } else { 4 };
     let row_size = match (tcp, six, module) {
         (true, true, true) => std::mem::size_of::<MIB_TCP6ROW_OWNER_MODULE>(),
@@ -130,10 +143,18 @@ pub fn read(protocol: u8, six: bool, services: Option<&ServiceSnapshot>) -> Resu
     if capacity < first || count > (capacity - first) / row_size {
         return Err(Error::invalid("Invalid IP owner table."));
     }
-    let mut rows = Vec::with_capacity(count);
+    let mut rows = if ports.is_some() {
+        Vec::new()
+    } else {
+        Vec::with_capacity(count)
+    };
     for i in 0..count {
         let offset = first + i * row_size;
-        let mut row = decode(&data[offset..offset + row_size], tcp, six)?;
+        let record = &data[offset..offset + row_size];
+        if ports.is_some_and(|set| !set.contains(local_port(record, tcp, six))) {
+            continue;
+        }
+        let mut row = decode(record, tcp, six)?;
         if !tcp {
             let timestamp = offset
                 + if six {
@@ -144,42 +165,33 @@ pub fn read(protocol: u8, six: bool, services: Option<&ServiceSnapshot>) -> Resu
             row.udp_bound = u64::from_ne_bytes(data[timestamp..timestamp + 8].try_into().unwrap());
         }
         if module && services.is_some_and(|s| s.needs_module(row.pid)) {
-            row.module = module_name(&data[offset..offset + row_size], tcp, six);
+            row.module = module_name(record, tcp, six);
         }
         rows.push(row);
     }
     Ok(rows)
 }
 
-// Windows' endpoint table grows between sizing and reading, especially when
-// many short-lived connections open together. Reserve bounded headroom rather
-// than repeatedly allocating exactly the last (already stale) required size.
+// Reuse only the allocation, never ownership data. A steady-state scan needs
+// one Windows call. On growth, leave headroom for concurrent socket creation.
 fn read_table(
+    scratch: &mut Option<NativeBuffer>,
     mut query: impl FnMut(*mut c_void, &mut u32) -> u32,
-) -> Result<(NativeBuffer, usize)> {
+) -> Result<&[u8]> {
     const MAX: u32 = 32 * 1024 * 1024;
-    let mut required = 0;
-    let error = query(std::ptr::null_mut(), &mut required);
-    if error != 0 && error != ERROR_INSUFFICIENT_BUFFER {
-        return Err(from_win32(error));
-    }
-    let mut previous = 0;
+    let buffer = scratch.get_or_insert_with(|| NativeBuffer::new(64 * 1024));
     for _ in 0..4 {
-        if !(4..=MAX).contains(&required) || previous == MAX {
-            return Err(Error::invalid("IP owner table exceeds its capacity."));
-        }
-        let capacity = (required + required / 2)
-            .max(64 * 1024)
-            .max(previous * 2)
-            .min(MAX);
-        let mut buffer = NativeBuffer::new(capacity as usize);
+        let capacity = u32::try_from(buffer.byte_capacity())
+            .map_err(|_| Error::invalid("Invalid IP owner table capacity."))?;
+        let pointer = buffer.as_mut_ptr();
         let mut written = capacity;
-        let error = query(buffer.as_mut_ptr().cast(), &mut written);
+        let error = query(pointer.cast(), &mut written);
         if error == ERROR_INSUFFICIENT_BUFFER {
-            previous = capacity;
-            // Keep Windows' new requirement, not the old allocation size.
-            // A successful retry must still advertise the full real capacity.
-            required = written;
+            if !(4..=MAX).contains(&written) || capacity >= MAX {
+                return Err(Error::invalid("IP owner table exceeds its capacity."));
+            }
+            let next = (written + written / 2).max(capacity * 2).min(MAX);
+            *buffer = NativeBuffer::new(next as usize);
             continue;
         }
         if error != 0 {
@@ -188,7 +200,7 @@ fn read_table(
         if !(4..=capacity).contains(&written) {
             return Err(Error::invalid("Invalid IP owner table length."));
         }
-        return Ok((buffer, written as usize));
+        return buffer.bytes(pointer, written as usize);
     }
     Err(Error(
         "IP owner table changed repeatedly.".into(),
@@ -242,13 +254,11 @@ mod tests {
     #[test]
     fn growing_owner_table_has_headroom_and_retries_with_actual_capacity() {
         let mut calls = 0;
-        let (_, written) = read_table(|pointer, size| {
+        let mut scratch = None;
+        let table = read_table(&mut scratch, |pointer, size| {
             calls += 1;
-            if pointer.is_null() {
-                *size = 28;
-                return ERROR_INSUFFICIENT_BUFFER;
-            }
-            if calls == 2 {
+            assert!(!pointer.is_null());
+            if calls == 1 {
                 assert!(*size >= 64 * 1024);
                 *size = 70000;
                 return ERROR_INSUFFICIENT_BUFFER;
@@ -258,20 +268,27 @@ mod tests {
             0
         })
         .unwrap();
-        assert_eq!(written, 70024);
+        assert_eq!(table.len(), 70024);
+        let old = table.as_ptr();
+        let smaller = read_table(&mut scratch, |pointer, size| {
+            calls += 1;
+            assert_eq!(pointer.cast_const().cast::<u8>(), old);
+            *size = 4;
+            0
+        })
+        .unwrap();
+        assert_eq!(smaller.len(), 4);
         assert_eq!(calls, 3);
     }
     #[test]
     fn owner_table_rejects_oversized_and_malformed_lengths() {
-        assert!(read_table(|_, size| {
+        assert!(read_table(&mut None, |_, size| {
             *size = 32 * 1024 * 1024 + 1;
             ERROR_INSUFFICIENT_BUFFER
         })
         .is_err());
-        let mut calls = 0;
-        assert!(read_table(|_, size| {
-            calls += 1;
-            *size = if calls == 1 { 4 } else { 100000 };
+        assert!(read_table(&mut None, |_, size| {
+            *size = 100000;
             0
         })
         .is_err());

@@ -252,34 +252,37 @@ fn check_cancelled(cancelled: bool) -> Result<()> {
 fn process_context(input: &mut Input, root: &std::path::Path) -> Result<Vec<String>> {
     let mut warnings = vec![];
     let tag = input.route["inbound"].as_str().unwrap_or("").to_owned();
-    let capture = input.capture["inputs"]
+    let Some(capture) = input.capture["inputs"]
         .as_array()
         .into_iter()
         .flatten()
-        .find(|v| v["tag"] == tag);
-    let predicates = capture
-        .and_then(|v| v["predicates"].as_array())
-        .cloned()
-        .unwrap_or_default();
-    let capture_count = predicates.len();
-    if capture.is_none() {
+        .find(|v| v["tag"] == tag)
+    else {
         return Ok(warnings);
-    }
+    };
+    let predicates = capture["predicates"]
+        .as_array()
+        .map_or(&[][..], Vec::as_slice);
+    let capture_count = predicates.len();
     if input.application.is_null() {
         warnings.push("Application identity was not supplied. Process, child-process, app and service rules may change this result.".into());
     }
     let mut worker = crate::capture::Worker::spawn_attribution(&root.join("attribution"))?;
-    let width = capture
-        .and_then(|c| c["ambiguousMask"].as_str())
-        .map(str::len)
-        .unwrap_or(capture_count.div_ceil(4).max(1));
-    let evaluated=worker.call("policy.evaluate",json!({"predicates":predicates,"lineage":input.application["lineage"].as_array().cloned().unwrap_or_default(),"service":input.application["service"],"maskCount":capture_count,"maskWidth":width}))?;
-    if capture.is_some() {
-        let mask = evaluated["mask"]
-            .as_str()
-            .ok_or_else(|| invalid("Invalid application mask."))?;
-        input.route["user"] = json!(format!("wr-{mask}-{}", "0".repeat(48)));
-    }
+    let width = crate::capture::identity_width(capture_count, capture["ambiguousMask"].as_str());
+    let evaluated = worker.call(
+        "policy.evaluate",
+        json!({
+            "predicates": predicates,
+            "lineage": input.application["lineage"].as_array().cloned().unwrap_or_default(),
+            "service": input.application["service"],
+            "maskCount": capture_count,
+            "maskWidth": width,
+        }),
+    )?;
+    let mask = evaluated["mask"]
+        .as_str()
+        .ok_or_else(|| invalid("Invalid application mask."))?;
+    input.route["user"] = json!(format!("wr-{mask}-{}", "0".repeat(48)));
     Ok(warnings)
 }
 

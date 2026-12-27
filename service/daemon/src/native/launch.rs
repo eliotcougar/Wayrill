@@ -57,6 +57,7 @@ pub(super) struct Launch<'a> {
     pub packets: Option<&'a PacketEnds>,
     pub sharing: Option<&'a (String, PacketEnds)>,
     pub metadata: Option<&'a str>,
+    pub priority: Option<&'a str>,
     pub dns: DnsIpc<'a>,
     pub reuse_settings: bool,
 }
@@ -77,6 +78,7 @@ impl<'a> Role<'a> {
             packets: None,
             sharing: None,
             metadata: None,
+            priority: None,
             dns: DnsIpc::default(),
             reuse_settings: false,
         };
@@ -129,6 +131,7 @@ impl<'a> Role<'a> {
                 packets: router.and_then(|r| r.host.as_ref()),
                 sharing: router.and_then(|r| r.sharing.as_ref()),
                 metadata: router.and_then(|r| r.metadata.as_deref()),
+                priority: router.and_then(|r| r.priority.as_deref()),
                 events: Some((events, generation)),
                 memory: crate::diagnostics::core::performance().map_or(DEFAULT_JOB_BYTES, |p| {
                     routing_budget(

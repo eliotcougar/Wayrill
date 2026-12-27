@@ -32,7 +32,7 @@ export function applicationChoices(
             .filter(
               (p) =>
                 !rows.some((r) => {
-                  if (r.kind !== 'process') return false;
+                  if (!r.enabled || r.kind !== 'process') return false;
                   if (r.mode === 'name') return executableName(r.value) === executableName(p.name);
                   if (!p.path) return false;
                   return r.mode === 'path'
@@ -56,7 +56,9 @@ export function applicationChoices(
         .filter(
           (p) =>
             kind === 'process' ||
-            !rows.some((r) => r.kind === kind && normalized(r.value) === normalized(p.value)),
+            !rows.some(
+              (r) => r.enabled && r.kind === kind && normalized(r.value) === normalized(p.value),
+            ),
         )
         .map((p) => [normalized(p.name + '|' + p.detail), p]),
     ).values(),

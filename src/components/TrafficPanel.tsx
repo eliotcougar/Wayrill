@@ -27,6 +27,7 @@ import {
   type TrafficSortColumn,
 } from '../traffic';
 import { sampleTime, trafficStatus } from '../trafficPresentation';
+import TrafficPriorityPanel from './TrafficPriorityPanel';
 import TrafficChart from './TrafficChart';
 import {
   loadTrafficSortPreferences,
@@ -84,7 +85,7 @@ function TrafficPanel({
   const bytes = (value: string | undefined) => formatBytes(value, display.amount);
   const rate = (value: number | null | undefined) => formatRate(value, display.rate);
   const dialog = useRef<HTMLDialogElement>(null);
-  const [tab, setTab] = useState<'overview' | 'inbound' | 'outbound'>('overview');
+  const [tab, setTab] = useState<'overview' | 'inbound' | 'outbound' | 'priority'>('overview');
   const [minutes, setMinutes] = useState(5),
     [now, setNow] = useState(Date.now());
   const [paused, setPaused] = useState<PausedView | null>(null);
@@ -98,6 +99,7 @@ function TrafficPanel({
       { key: 'overview', label: 'Overview' },
       { key: 'inbound', label: 'Traffic sources' },
       { key: 'outbound', label: 'Outbounds' },
+      { key: 'priority', label: 'Priority' },
     ],
     tab,
     setTab,
@@ -108,7 +110,12 @@ function TrafficPanel({
   }, []);
   const currentTraffic = runtime.snapshot?.traffic,
     supported = runtime.capabilities.includes('xray.statistics');
-  const currentEndpoints = useTrafficEndpoints(runtime, tab, !!paused, sort);
+  const currentEndpoints = useTrafficEndpoints(
+    runtime,
+    tab === 'priority' ? 'overview' : tab,
+    !!paused,
+    sort,
+  );
   const monitor = trafficStatus(currentTraffic, now);
   const live = runtime.desktop && runtime.connected && supported && monitor.live;
   const status = !runtime.desktop
@@ -238,11 +245,16 @@ function TrafficPanel({
         <button
           className="secondary-button"
           disabled={
+            tab === 'priority' ||
             !runtime.connected ||
             runtime.busy ||
             !runtime.capabilities.includes('xray.statistics.reset')
           }
-          title="Reset session, accumulated and endpoint counters, and clear chart history."
+          title={
+            tab === 'priority'
+              ? 'Priority counters cover the current TUN session and reset when routing restarts.'
+              : 'Reset session, accumulated and endpoint counters, and clear chart history.'
+          }
           onClick={() => {
             setResetError('');
             void runtime
@@ -303,7 +315,7 @@ function TrafficPanel({
       <EditorTabPanels
         tabs={tabs}
         className={(key) =>
-          `runtime-body traffic-body ${key === 'overview' ? 'traffic-overview-body' : 'traffic-endpoints-body'}`
+          `runtime-body traffic-body ${key === 'overview' || key === 'priority' ? 'traffic-overview-body' : 'traffic-endpoints-body'}`
         }
       >
         {contextChanged && (
@@ -326,7 +338,7 @@ function TrafficPanel({
             {currentTraffic.persistenceError}
           </p>
         )}
-        {history.error && (
+        {tab === 'overview' && history.error && (
           <p className="notice">
             Chart history could not be loaded. Current samples still appear.{' '}
             <button className="secondary-button" onClick={history.refresh}>
@@ -334,7 +346,14 @@ function TrafficPanel({
             </button>
           </p>
         )}
-        {tab === 'overview' ? (
+        {tab === 'priority' ? (
+          <TrafficPriorityPanel
+            pressure={traffic?.connectionPressure}
+            bytes={bytes}
+            rate={rate}
+            live={ratesAvailable}
+          />
+        ) : tab === 'overview' ? (
           <>
             <div className="traffic-cards">
               {(['upload', 'download'] as const).map((direction) => (

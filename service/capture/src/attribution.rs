@@ -8,6 +8,7 @@ use crate::{
 use std::{
     collections::HashMap,
     net::{IpAddr, Ipv4Addr, Ipv6Addr},
+    time::Instant,
 };
 
 /// Windows reports each transport and address family separately. Query flows
@@ -69,10 +70,28 @@ pub struct OwnerRow {
     pub module: Option<String>,
     pub state: u32,
 }
+// A single bit set covers the union of ports requested across protocols and
+// families. Keep every listener, wildcard, remote tuple and conflicting PID
+// on those ports. The full tuple still determines ownership.
+pub(crate) struct SocketPorts([u64; 1024]);
+impl SocketPorts {
+    pub fn empty() -> Box<Self> {
+        Box::new(Self([0; 1024]))
+    }
+    pub fn add(&mut self, port: u16) {
+        self.0[usize::from(port / 64)] |= 1 << (port % 64);
+    }
+    pub fn contains(&self, port: u16) -> bool {
+        self.0[usize::from(port / 64)] & (1 << (port % 64)) != 0
+    }
+}
+
 pub struct AttributionSnapshot {
     tcp: HashMap<Flow, Decision>,
     udp: HashMap<(Address, u16), Decision>,
     pub read_at: u64,
+    pub(crate) started: Instant,
+    pub(crate) ports: Option<Box<SocketPorts>>,
 }
 impl AttributionSnapshot {
     pub fn new(
@@ -119,14 +138,24 @@ impl AttributionSnapshot {
             tcp: tcp_index,
             udp: udp_index,
             read_at,
+            started: Instant::now(),
+            ports: None,
         })
     }
-    pub fn is_fresh(&self, now: u64, arrived: u64) -> bool {
-        self.read_at >= arrived && now.saturating_sub(self.read_at) <= 500
+    pub fn is_fresh(&self, now: u64, requested: Option<Instant>) -> bool {
+        requested.is_none_or(|at| self.started > at) && now.saturating_sub(self.read_at) <= 500
     }
     /// Presence is separate from identity. An unresolved local socket cannot be
     /// assigned to a translated client.
     pub fn find(&self, flow: Flow) -> Option<Decision> {
+        // An omitted port cannot prove local absence for NAT attribution.
+        if self
+            .ports
+            .as_ref()
+            .is_some_and(|ports| !ports.contains(flow.local_port))
+        {
+            return Some(Decision::new(Kind::Unresolved));
+        }
         if flow.protocol == 6 {
             return self.tcp.get(&flow).cloned();
         }

@@ -52,6 +52,22 @@ adapter is not silently replaced by an unrelated interface when it disappears.
 Use **Service → Status** and **Help → Application logs** to inspect waiting or recovery states after
 a Wi-Fi or adapter change.
 
+### Traffic priority
+
+Open **TUN adapter → Traffic priority**. Under **Background**, choose **Add apps…**, select your torrent client and click **Done**. Use **High** for an interactive app. You can also enter destination ports such as `443, 5000-5010`. Ports apply to both TCP and UDP. Prefer an application rule when several apps use the same port.
+
+An application match takes precedence over a port. High wins if the same process matches both application lists. All other host connections use normal priority. For devices using Internet sharing, choose **Traffic priority for shared devices** in **ICS TUN**. Apply the graph to activate the changes.
+
+Background starts initially share a budget of about 240 new TCP connections and 500 new UDP destinations per second across both adapters. Wayrill can admit more when lookups are fast and slow down when applications wait. This works even with both bandwidth limits blank. Priority never changes a routing rule or outbound.
+
+**If browsing slows down during large transfers**, expand **Bandwidth limits** on either adapter. For example, try 18 Mbit/s for a connection that reliably uploads at 20 Mbit/s. Leave the other direction blank if it rarely fills up. Limits apply to TUN and ICS TUN payloads together. If both adapters specify a limit, the lower value wins for that direction. Allow headroom for tunnel overhead and other devices. Download pacing cannot remove a queue that has already built up at your provider.
+
+Under a limit, High, Normal and Background share capacity in a 4∶2∶1 ratio when all three have waiting traffic. Idle capacity goes to active transfers. Within each priority, local and shared traffic get equal turns by byte count, even if a torrent has many more connections. Sustained queues shorten TCP turns and can cause late UDP packets in a backlogged stream to be discarded.
+
+In **Traffic statistics → Priority**, compare **Queued starts** and **Avg. wait** across priorities. If Background has queued starts while High has none, the scheduler has delayed some background work and let high-priority traffic start immediately. The smaller **waiting** count appears only while requests are queued. The average covers completed waits, including cancellations. A dash means no average is available.
+
+Expand **Queue diagnostics** for application lookups, long waits and UDP drops. For example, **p95 / p99** of **≤16 / ≤50 ms** means at least 95% of the recorded waits finished within 16 ms and at least 99% within 50 ms. Setup waits exclude application lookup time. Bandwidth waits appear only when a limit is set. Priority counters cover the current TUN session and reset when routing restarts. To turn scheduling off, clear both limits and the host lists and ports, then return sharing to **Normal** and apply.
+
 ### Retain or remove adapters
 
 Open **Settings → TUN adapters…**. **Keep and reuse** disables retained adapters

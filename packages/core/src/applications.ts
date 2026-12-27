@@ -52,37 +52,43 @@ export function nativeProcessSelectors(values: string[]): ApplicationSelector[] 
     enabled: true,
   }));
 }
-const normalized = (s: ApplicationSelector) =>
-  s.value
-    .toLowerCase()
-    .replaceAll('\\', '/')
-    .replace(/\.exe$/, '');
+const normalized = (value: string) => value.trim().replaceAll('\\', '/').toLowerCase();
+
+// Mirror capture::policy::Row and text::stem before comparing candidates.
+// Name selectors accept a pasted path, and a folder may be picked via an executable.
+function matcher({ kind, mode, value, children }: ApplicationSelector) {
+  let path = normalized(value).replace(/^"+|"+$/g, '');
+  const file = path.slice(path.lastIndexOf('/') + 1);
+  const dot = file.lastIndexOf('.');
+  const name = dot < 0 ? file : file.slice(0, dot);
+  if (mode === 'folder' && !path.endsWith('/')) {
+    path = path.endsWith('.exe') ? path.slice(0, path.length - file.length) : path + '/';
+  }
+  return { kind, mode, path, name, children };
+}
+
 /** False only when two scalar identities provably cannot match the same process.
  * Children/different identity kinds remain compatible; this safely over-approximates real masks. */
-export function compatible(a: ApplicationSelector, b: ApplicationSelector): boolean {
+function compatible(a: ReturnType<typeof matcher>, b: ReturnType<typeof matcher>): boolean {
   if (a.children || b.children || a.kind !== b.kind) return true;
-  const x = normalized(a),
-    y = normalized(b);
-  if (a.kind !== 'process' || (a.mode === 'name' && b.mode === 'name')) return x === y;
+  if (a.kind !== 'process') return a.path === b.path;
   if (a.mode === 'folder' || b.mode === 'folder') {
     if (a.mode === 'name' || b.mode === 'name') return true;
-    const folder = (v: string) => v.replace(/\/$/, '') + '/';
     return (
-      (a.mode === 'folder' && folder(y).startsWith(folder(x))) ||
-      (b.mode === 'folder' && folder(x).startsWith(folder(y)))
+      (a.mode === 'folder' && b.path.startsWith(a.path)) ||
+      (b.mode === 'folder' && a.path.startsWith(b.path))
     );
   }
-  if (a.mode === 'name') return x === y.split('/').at(-1);
-  if (b.mode === 'name') return y === x.split('/').at(-1);
-  return x === y;
+  return a.mode === 'name' || b.mode === 'name' ? a.name === b.name : a.path === b.path;
 }
 export function selectorKey(rows: ApplicationSelector[]): string {
-  return JSON.stringify(
-    rows
-      .filter((r) => r.enabled)
-      .map((r) => ({ ...r, value: r.value.trim().replaceAll('\\', '/').toLowerCase() }))
-      .sort((a, b) => JSON.stringify(a).localeCompare(JSON.stringify(b))),
-  );
+  return rows
+    .filter((r) => r.enabled)
+    .map(({ kind, mode, children, value }) =>
+      JSON.stringify([kind, mode, children, normalized(value)]),
+    )
+    .sort()
+    .join('\n');
 }
 export const MAX_PROCESS_PREDICATES = 768;
 export const MAX_PROCESS_PROFILES = 4096;
@@ -91,9 +97,8 @@ export function processProfiles(predicates: ApplicationSelector[][]): string[] {
     throw new Error('Use at most 768 distinct Windows application conditions.');
   const digits = Math.max(1, Math.ceil(predicates.length / 4));
   const results: string[] = [];
-  const pair = predicates.map((a) =>
-    predicates.map((b) => a.some((x) => b.some((y) => compatible(x, y)))),
-  );
+  const groups = predicates.map((rows) => rows.filter((r) => r.enabled).map(matcher));
+  const pair = groups.map((a) => groups.map((b) => a.some((x) => b.some((y) => compatible(x, y)))));
   const walk = (next: number, selected: number[], mask: bigint) => {
     results.push(mask.toString(16).padStart(digits, '0'));
     if (results.length > MAX_PROCESS_PROFILES)

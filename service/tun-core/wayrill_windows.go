@@ -82,6 +82,9 @@ const wayrillRoutingIdentityDomain = "wayrill-tun-routing-identity-v1\x00"
 // Each inbound owns one immutable launch configuration. The packet stack
 // shares it with UDP revalidation, never the observations of a live socket.
 type wayrillAttribution struct {
+	priority *trafficPriority
+	batches  *wayrillBatcher
+	pressure flowPressure
 	shared   bool
 	prefix   netip.Prefix
 	endpoint string
@@ -93,6 +96,11 @@ type wayrillAttribution struct {
 
 func loadWayrillAttribution(tag string) (wayrillAttribution, error) {
 	var m wayrillAttribution
+	priority, err := workerPriority()
+	if err != nil {
+		return m, err
+	}
+	m.priority = priority
 	// The dedicated sharing channel is authoritative even if a translated
 	// source looks local or the host observer is unavailable.
 	if sharedInbound(tag) {
@@ -193,14 +201,29 @@ func (m *wayrillAttribution) identity(ctx context.Context, source, destination n
 		DestinationPort:         uint16(destination.Port),
 		IncludeApplicationProof: inbound != nil,
 	}
+
+	started := time.Now()
+	count(m.pressure.waiting, 1)
 	var response wayrillIdentity
 	var err error
-	if batcher, ok := ctx.Value(wayrillUDPBatchKey{}).(*wayrillUDPBatcher); ok && network == "udp" {
-		response, err = batcher.lookup(ctx, m.endpoint, m.secret, request)
+	if batcher, ok := ctx.Value(wayrillUDPBatchKey{}).(*wayrillBatcher); ok && network == "udp" {
+		response, err = batcher.lookup(ctx, m.endpoint, m.secret, request, batcher.udp)
+	} else if network == "tcp" && m.batches != nil && inbound != nil {
+		level := m.priority.level(false, "", request.DestinationPort)
+		response, err = m.batches.lookup(ctx, m.endpoint, m.secret, request, m.batches.tcp[level])
 	} else {
 		err = wayrillAttributionExchange(ctx, m.endpoint, m.secret, request, func(reader *bufio.Reader, auth wayrillResponseAuthenticator) error {
 			return readWayrillIdentity(reader, auth, &response)
 		})
+	}
+	elapsed := time.Since(started)
+	m.pressure.observed(elapsed, err)
+	if m.priority != nil {
+		gate := &m.priority.streams
+		if network == "udp" {
+			gate = &m.priority.datagrams
+		}
+		gate.lookup(elapsed, err != nil)
 	}
 	if err != nil {
 		return "", fmt.Errorf("TUN flow attribution unresolved: %w", err)

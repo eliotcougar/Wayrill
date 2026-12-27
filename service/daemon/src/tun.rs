@@ -1210,6 +1210,7 @@ pub struct Plan {
     dns_reservation: Option<TcpListener>,
     resolver_auth: Option<String>,
     applications: Option<Value>,
+    priority: Option<String>,
     sharing_options: Option<sharing::Options>,
     network_key: Value,
 }
@@ -1402,6 +1403,9 @@ fn prepare_sources(
         resolver_auth,
         applications,
         sharing_options: options.cloned(),
+        priority: capture.and_then(|p| p.priority.as_ref().map(|priority| {
+            json!({"rules":priority, "ambiguous":p.inputs.first().and_then(|input| input.ambiguous_mask.as_deref())}).to_string()
+        })),
         network_key: update::network_key(config, capture),
     }))
 }
@@ -2779,6 +2783,7 @@ mod shared_ipv6_tests {
             inputs: vec![],
             tun_sharing: Some(options),
             sharing_disabled: false,
+            priority: None,
         };
         let mut authored = config.clone();
         let projected = take_routes(&mut authored, Some(&capture), None).unwrap();

@@ -933,6 +933,7 @@ pub(crate) fn spawn_with_token(
         packets,
         sharing,
         metadata,
+        priority,
         dns: DnsIpc {
             fakedns,
             resolver_auth,
@@ -966,6 +967,9 @@ pub(crate) fn spawn_with_token(
     }
     let mut inherited = vec![stdin_read.0, stdout_write.0, stderr_write.0];
     let mut packet_environment = String::new();
+    if let Some(priority) = priority {
+        packet_environment.push_str(&format!("WAYRILL_TUN_PRIORITY={priority}\0"));
+    }
     if let Some((_, write)) = &decisions {
         inherited.push(write.0);
         packet_environment.push_str(&format!("WAYRILL_DECISIONS={}\0", write.0 as usize));
@@ -1210,6 +1214,7 @@ impl<'a> CoreLauncher<'a> {
 }
 
 pub(crate) struct PacketRouter {
+    pub priority: Option<String>,
     pub host: Option<PacketEnds>,
     pub sharing: Option<(String, PacketEnds)>,
     pub metadata: Option<String>,

@@ -44,10 +44,7 @@
 .application-selectors details > :not(summary) + :not(summary) {
   margin-top: var(--space-2);
 }
-.application-selectors details > input {
-  width: 100%;
-}
-.application-selectors .capture-selector-list:empty {
+.capture-selector-list:empty {
   display: none;
 }
 .application-selector-row {

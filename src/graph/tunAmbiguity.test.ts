@@ -163,6 +163,26 @@ describe('ambiguous TUN ownership policy', () => {
       new RegExp(String((r.user as string[])[0]).slice(7)).test(`wr-${mask}-${'a'.repeat(48)}`);
     expect(match(tun, '01')).toBe(true);
     expect(match(tun, '1')).toBe(false);
+    // Two routing predicates plus the two priority lists can also fill a digit.
+    table.rules = table.rules.slice(0, 2);
+    Object.assign(n.data.settings, tableSettings(table));
+    const adapter = g.nodes[0].data.settings;
+    const priority = (service: string) =>
+      JSON.stringify([
+        { kind: 'service', value: service, mode: 'name', children: false, enabled: true },
+        { kind: 'process', value: service + '.exe', mode: 'name', children: false, enabled: true },
+      ]);
+    adapter.highPriorityApps = priority('Dnscache');
+    adapter.backgroundPriorityApps = priority('BITS');
+    const updated = compileRuntimeGraph(g);
+    expect(updated.capture).toMatchObject({
+      inputs: [{ ambiguousMask: '10' }],
+      priority: { high: { predicate: 2 }, background: { predicate: 3 } },
+    });
+    const route = rulesOf(g).find((r, i) => i > 0 && r.user)!;
+    expect(match(route, '0d')).toBe(true);
+    expect(match(route, '0c')).toBe(false);
+    expect(match(route, '10')).toBe(false);
   });
   it('keeps downstream Block and requires an explicit downstream Allow', () => {
     const g = fixture();

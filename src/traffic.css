@@ -280,3 +280,105 @@
 .traffic-table th[aria-sort='descending'] {
   color: var(--text);
 }
+
+.priority-stats {
+  display: grid;
+  gap: var(--space-1);
+  grid-template-columns: minmax(0, 1fr);
+}
+.priority-status {
+  margin: 0;
+  font-size: var(--control-text-size);
+  color: var(--text-secondary);
+}
+.priority-stats h3 {
+  margin: 0;
+}
+.traffic-body:has(.priority-stats) {
+  scrollbar-gutter: stable;
+}
+.priority-stats .traffic-table {
+  table-layout: fixed;
+  min-width: 580px;
+}
+.priority-stats .priority-traffic {
+  min-width: 672px;
+}
+.priority-stats .priority-paced {
+  min-width: 768px;
+}
+.priority-paced tbody td {
+  height: 42px;
+}
+.priority-traffic thead th:nth-child(-n + 3) {
+  width: 16%;
+}
+.priority-traffic tbody :is(th, td) {
+  vertical-align: top;
+}
+.priority-stats .traffic-table :is(td, th) {
+  padding: var(--space-1) var(--space-2);
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.priority-label {
+  display: flex;
+  align-items: center;
+  gap: var(--space-1);
+  color: var(--text);
+}
+.priority-label.high svg {
+  color: var(--chart-upload);
+}
+.priority-label.background svg {
+  color: var(--chart-download);
+}
+.priority-stats td small {
+  display: block;
+  font-size: 11px;
+  color: var(--text-secondary);
+}
+.priority-stats :is(.priority-loss, .priority-waiting) {
+  color: var(--warning);
+}
+.priority-stats .priority-muted {
+  color: var(--text-muted);
+}
+.priority-diagnostics {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 280px), 1fr));
+  gap: var(--space-3);
+}
+.priority-stats .traffic-table-scroll + .priority-diagnostics {
+  margin-top: var(--space-3);
+}
+.priority-diagnostics > div {
+  background: var(--surface-raised);
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  padding: var(--space-3);
+}
+.priority-diagnostics h4 {
+  font-size: 12px;
+  margin: 0 0 var(--space-2);
+}
+.priority-diagnostics dl {
+  margin: 0;
+  display: grid;
+  grid-template-columns: 1fr auto;
+  gap: var(--space-1) var(--space-2);
+  font-size: 12px;
+  line-height: 1.5;
+}
+.priority-diagnostics dt {
+  color: var(--text-secondary);
+}
+.priority-diagnostics dd {
+  margin: 0;
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+.priority-stats + .priority-stats {
+  padding-top: var(--space-2);
+  border-top: 1px solid var(--border);
+}

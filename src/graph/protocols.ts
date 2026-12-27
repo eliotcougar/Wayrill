@@ -1,3 +1,4 @@
+import { bandwidthFields, priorityClasses, trafficPriority } from './trafficPriority';
 import { commonKeys as protocolKeys, commonValue } from '@wayrill/core/protocolSettings';
 export {
   hydrateProtocolCommon,
@@ -323,6 +324,13 @@ export function protocolDefinitions(
         ...(spec.kind === 'ics-tun'
           ? [
               {
+                key: 'trafficPriority',
+                label: 'Traffic priority',
+                type: 'select' as const,
+                options: ['normal', 'high', 'background'],
+                optional: true,
+              },
+              {
                 key: 'shareIpv6',
                 label: 'Share IPv6 with clients',
                 type: 'boolean' as const,
@@ -332,6 +340,31 @@ export function protocolDefinitions(
             ]
           : []),
         ...shared,
+        ...(localCapture ? bandwidthFields : []).map(({ key, label }) => ({
+          key,
+          label: label + ' limit (Mbit/s)',
+          type: 'text' as const,
+          optional: true,
+          maxLength: 12,
+        })),
+        ...(spec.kind === 'tun-inbound'
+          ? priorityClasses.flatMap((level) => [
+              {
+                key: level + 'PriorityApps',
+                label: 'Priority applications',
+                type: 'json' as const,
+                jsonShape: 'array' as const,
+                optional: true,
+              },
+              {
+                key: level + 'PriorityPorts',
+                label: 'Priority destination ports',
+                type: 'text' as const,
+                optional: true,
+                maxLength: 1024,
+              },
+            ])
+          : []),
         ...(spec.kind === 'tun-inbound'
           ? [
               {
@@ -418,6 +451,20 @@ export function protocolSummary(data: RuleNodeData): [string, string][] {
 }
 export function protocolProblems(data: RuleNodeData): Diagnostic[] {
   if (!isProtocolKind(data.kind)) return [];
+  if (data.kind === 'tun-inbound' || data.kind === 'ics-tun') {
+    try {
+      const host = data.kind === 'tun-inbound';
+      trafficPriority(host ? data.settings : undefined, host ? undefined : data.settings, () => 0);
+    } catch (error) {
+      return [
+        {
+          severity: 'error',
+          fieldKey: 'trafficPriority',
+          message: error instanceof Error ? error.message : 'Invalid traffic priority.',
+        },
+      ];
+    }
+  }
   const add = (message: string, severity: Diagnostic['severity'] = 'error'): Diagnostic => ({
     message,
     severity,

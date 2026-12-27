@@ -48,6 +48,17 @@ fn replaceable(key: &Value) -> bool {
     })
 }
 
+fn metadata_width(input: &Value, binding: &Value) -> Result<usize> {
+    let predicates = input["predicates"]
+        .as_array()
+        .ok_or_else(|| invalid("TUN application predicates are missing."))?;
+    let width = crate::capture::identity_width(predicates.len(), input["ambiguousMask"].as_str());
+    if binding["width"].as_u64() != Some(width as u64) {
+        return Err(invalid("TUN metadata width mismatch."));
+    }
+    Ok(width)
+}
+
 pub(super) fn application_provider(
     host: &crate::attribution::Host,
     input: Option<Value>,
@@ -57,12 +68,6 @@ pub(super) fn application_provider(
     let mut endpoint = None;
     if let Some(input) = input {
         let nat_tag = input["natTag"].as_str().map(str::to_owned);
-        let width = input["predicates"]
-            .as_array()
-            .ok_or_else(|| invalid("TUN application predicates are missing."))?
-            .len()
-            .div_ceil(4)
-            .max(1);
         let provider = host.acquire()?;
         let result = (|| {
             let result = provider.route(
@@ -78,9 +83,7 @@ pub(super) fn application_provider(
                 .as_str()
                 .filter(|s| s.len() == 64 && s.bytes().all(|c| c.is_ascii_hexdigit()))
                 .ok_or_else(|| invalid("Invalid TUN metadata identity."))?;
-            if result["width"].as_u64() != Some(width as u64) {
-                return Err(invalid("TUN metadata width mismatch."));
-            }
+            let width = metadata_width(&input, &result)?;
             let mut address = format!("127.0.0.1:{port}:{secret}:{width}");
             if let Some(tag) = nat_tag {
                 if !matches!(tag.as_str(), "wr-n" | "wayrill-runtime-nat")
@@ -283,6 +286,7 @@ impl Manager {
             return Ok(None);
         };
         let mut router = native::PacketRouter {
+            priority: plan.priority.take(),
             host: None,
             sharing: None,
             metadata: None,
@@ -418,6 +422,21 @@ impl Manager {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn observer_must_use_the_width_of_the_reserved_identity() {
+        // A priority condition can occupy the last bit of a full routing profile.
+        for count in [4, 8, 12] {
+            let mut input = json!({"predicates":vec![json!([]);count]});
+            let normal = json!({"width":count / 4});
+            let padded = json!({"width":count / 4 + 1});
+            assert_eq!(metadata_width(&input, &normal).unwrap(), count / 4);
+            assert!(metadata_width(&input, &padded).is_err());
+            input["ambiguousMask"] = json!(format!("{:x}", 1usize << count));
+            assert_eq!(metadata_width(&input, &padded).unwrap(), count / 4 + 1);
+            assert!(metadata_width(&input, &normal).is_err());
+        }
+    }
+
     fn config() -> Value {
         json!({"inbounds":[{"protocol":"tun","tag":"host","settings":{"name":"Wayrill-TUN","gateway":["10.90.0.1/24"],"dns":["1.1.1.1"],"mtu":1500,"autoSystemRoutingTable":["0.0.0.0/1","128.0.0.0/1"],"autoOutboundsInterface":"auto"}}],"outbounds":[{"tag":"direct","protocol":"freedom"}],"routing":{"rules":[{"domain":["domain:example.org"],"outboundTag":"direct"}]}})
     }

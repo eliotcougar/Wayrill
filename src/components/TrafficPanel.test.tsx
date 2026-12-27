@@ -352,3 +352,113 @@ it('rejects a delayed history response from before Reset counters in the same co
   });
   expect(host.textContent).toBe('');
 });
+
+it('keeps both TUN priority rows stable while paused without fetching endpoint pages', async () => {
+  const render = (started: number) =>
+    act(async () =>
+      root.render(
+        <TrafficMonitor
+          runtime={{
+            ...runtime({
+              ...traffic,
+              endpointsTruncated: true,
+              sampleId: started,
+              lastSample: sample(started),
+              connectionPressure: {
+                host: {
+                  priorityEnabled: 1,
+                  highStarted: started,
+                  uploadLimit: 1500000,
+                  identifying: 13,
+                  observerWaiting: 2,
+                },
+                sharing: { priorityEnabled: 1, normalStarted: 71 },
+              },
+            }),
+            capabilities: ['xray.statistics', 'xray.statistics.pages'],
+          }}
+          open
+          onClose={vi.fn()}
+        />,
+      ),
+    );
+  await render(58);
+  await click('Priority');
+  const text = (label: string) =>
+    host.querySelector('section[aria-label="' + label + '"]')?.textContent;
+  expect(text('ICS TUN')).toContain('71');
+  const inProgress = [...host.querySelectorAll('dt')].find(
+    (entry) => entry.textContent === 'In progress',
+  );
+  expect(inProgress?.nextElementSibling?.textContent).toBe('13');
+  expect(host.textContent).toContain('12 Mbit/s');
+  await click('Pause display');
+  await render(59);
+  expect(text('TUN adapter')).toContain('58');
+  await click('Resume display');
+  expect(text('TUN adapter')).toContain('59');
+  expect(serviceCall).not.toHaveBeenCalledWith('traffic.endpoints', expect.anything());
+});
+
+it('separates completed waits from live gauges and only shows pacing for configured directions', async () => {
+  const render = (uploadLimit = 0, downloadLimit = 0, connected = true) =>
+    act(async () =>
+      root.render(
+        <TrafficMonitor
+          runtime={{
+            ...runtime(
+              {
+                ...traffic,
+                lastSample: { ...sample(2), timestampMs: Date.now() },
+                connectionPressure: {
+                  host: {
+                    priorityEnabled: 1,
+                    uploadLimit,
+                    downloadLimit,
+                    highQueued: 0,
+                    highWaitMicros: 0,
+                    highWaiting: 0,
+                    backgroundStarted: 50,
+                    backgroundWaiting: 3,
+                    backgroundQueued: 10,
+                    backgroundWaitMicros: 615100,
+                    backgroundWaitP95Ms: 100,
+                    backgroundWaitP99Over: 2000,
+                    backgroundPaced: downloadLimit ? 8 : 0,
+                    backgroundPaceMicros: downloadLimit ? 10000 : 0,
+                  },
+                },
+              },
+              connected,
+            ),
+            capabilities: ['xray.statistics', 'xray.statistics.reset'],
+          }}
+          open
+          onClose={vi.fn()}
+        />,
+      ),
+    );
+  await render();
+  const reset = [...host.querySelectorAll('button')].find(
+    (b) => b.textContent === 'Reset counters',
+  )!;
+  expect(reset.disabled).toBe(false);
+  await click('Priority');
+  expect(reset.disabled).toBe(true);
+  const panel = host.querySelector('section[aria-label="TUN adapter"]')!;
+  expect(panel.textContent).toContain('3 waiting');
+  expect(panel.textContent).toContain('61.51 ms');
+  expect(
+    panel.querySelector('tbody tr:first-child td[title="No queued starts"]')?.textContent,
+  ).toBe('—');
+  expect(panel.querySelector('details table')?.textContent).toContain('≤100 / >2000 ms');
+  expect(panel.textContent).not.toContain('Bandwidth waits');
+  await render(0, 125000);
+  expect(panel.querySelector('details table')?.textContent).toContain('1.25 ms');
+  expect(panel.textContent).not.toContain('Late UDP drops');
+  await render(250000, 125000);
+  expect(panel.textContent).toContain('Late UDP drops');
+  await render(250000, 125000, false);
+  expect(panel.textContent).not.toContain('3 waiting');
+  expect(panel.textContent).toContain('61.51 ms');
+});

@@ -126,7 +126,14 @@ it('compiles shared host/ICS filters with separate application scope and retaine
     ...readRuleTable(filter.data.settings),
     rules: [row(true)],
   });
-  const compiled = compileRuntimeGraph(graph);
+  const ics = graph.nodes.find((n) => n.data.kind === 'ics-tun')!;
+  Object.assign(ics.data.settings, { uploadLimitMbps: '18', downloadLimitMbps: '90' });
+  Object.assign(tun.data.settings, { uploadLimitMbps: '20', downloadLimitMbps: '85' });
+  const compiled = compileRuntimeGraph(parseGraph(serializeGraph(graph)));
+  expect(compiled.capture?.priority).toEqual({
+    uploadBytesPerSecond: 2250000,
+    downloadBytesPerSecond: 10625000,
+  });
   const rules = (compiled.config.routing as { rules: Record<string, unknown>[] }).rules;
   const shared = rules.filter((r) => (r.inboundTag as string[]).includes('ics-traffic'));
   expect(shared).toEqual([
@@ -150,4 +157,15 @@ it('cannot silently configure an unknown, unsupported or recovering sharing pair
     { ...sharing, recoveryPending: true },
   ])
     expect(() => configureIcsGraph(empty(), value, { x: 0, y: 0 }, false)).toThrow();
+});
+
+it('round trips shared priority without inventing a host attribution input', () => {
+  const graph = configureIcsGraph(empty(), sharing, { x: 0, y: 0 }, true);
+  graph.nodes[0].data.settings.trafficPriority = 'high';
+  graph.nodes[0].data.settings.downloadLimitMbps = '12,5';
+  const compiled = compileRuntimeGraph(parseGraph(serializeGraph(graph)));
+  expect(compiled.capture).toMatchObject({
+    inputs: [],
+    priority: { sharing: 'high', downloadBytesPerSecond: 1562500 },
+  });
 });

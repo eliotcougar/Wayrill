@@ -35,6 +35,7 @@ that a fix has landed in the bundled base.
 | X19 | Recovery after a Windows TUN read failure | Worker | Connects unexpected reader termination to Wayrill's existing worker supervision |
 | X20 | Host and ICS packet transport and adapter helpers | Worker | One restricted routing instance, with Wintun ownership isolated in a separate job |
 | X21 | TCP dial lifetime | Worker | Stop abandoned dispatches and avoid redialing the same literal Direct peer |
+| X22 | TUN traffic priority | Worker | [Bounded admission](../../service/tun-core/wayrill_priority_windows.go) for host and shared connections, with [queue counters](../../service/xray-patches/tun-priority.patch) |
 
 Each pipe belongs to one core generation. Version 1 carries the selected outbound,
 destination and rule tag. An empty rule denotes the implicit default. A decision
@@ -81,6 +82,56 @@ The OS already retries a SYN. Repeating a literal Direct dial can retain
 thousands of abandoned peers. A reset can release a pending dispatch, but
 a FIN still permits a reply. Domain resolution and dialer proxies can offer
 meaningful alternative attempts.
+
+### X22 — TUN traffic priority
+
+With priority enabled, the TUN worker batches TCP ownership checks by
+destination-port priority. Each authenticated result is tied to one full
+socket tuple. The helper coalesces requests and indexes the requested local
+ports, keeping TCP listeners and wildcard UDP binds. Each scan reuses the
+native buffer and reads fresh Windows tables. Skipped ports cannot prove
+absence for NAT or socket cleanup.
+
+First observations and retries have separate capacity. After verification,
+both adapters share bounded setup queues. TCP and UDP use separate queues so
+TCP bursts cannot age UDP ownership proofs. Application matches override port
+hints. Shared devices use the ICS setting.
+
+Under contention, reserved slots let higher classes start promptly. Common
+slots rotate between High, Normal and Background with weights of 4, 2 and 1.
+For Normal and High traffic a TCP reply, UDP route decision, cancellation or
+200 ms timeout releases capacity. Background starts consume one of 12 common
+slots for an initial 50 ms on TCP or 24 ms on UDP. Each protocol adjusts
+subsequent holds based on lookup delays, failures and interactive waits.
+Even instant failures cannot release a full burst at once.
+For each direction with a configured ceiling, [the pacer](../../service/tun-core/wayrill_bandwidth_windows.go)
+grants payload bytes across both adapters. Its [fair queue](../../service/tun-core/wayrill_bandwidth_queue_windows.go)
+tracks service by class, local or shared source, and flow. Waiting callers retain
+their buffers and cancel through their dispatch contexts. TCP backpressure
+stays in the existing stream. On slow links, turns can be smaller than a
+pool buffer. Without a ceiling there is no pacing timer or payload wait.
+
+UDP classifies the actual peer port and rechecks ownership after waiting.
+A verified local socket can renew an expired proof before sending a queued
+datagram. A mixed-priority socket schedules separate FIFOs under one packet
+and memory budget. At capacity a higher class can displace a lower class's
+last arrival while leaving at least one packet in each occupied queue.
+Under sustained delay, early drops apply only to trains of datagrams bound
+for the same peer.
+
+During bursts, [socket cleanup](../../service/tun-core/wayrill_udp_cleanup_windows.go)
+asks the attribution helper which idle local endpoints have disappeared.
+It can only retire the same association that was checked. Shared cones,
+ICS, NAT, unresolved owners and failed observations keep their normal expiry.
+Cleanup limits how many dispatches can be closing at once because each
+slow Windows socket close can block a worker thread.
+
+Compare the service's `traffic.connectionPressure` samples within one core
+generation. The host and sharing rows report queued bytes, pending work,
+attribution times, queue waits and drops. Wait times are cumulative microseconds.
+The service converts disjoint session histogram buckets into p95 and p99
+millisecond bounds before sending the snapshot to the desktop.
+Shared IPv6 uses the host adapter's counters and the shared priority setting.
 
 ## Merged, removed and unshipped work
 

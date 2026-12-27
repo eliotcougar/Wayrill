@@ -8,6 +8,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/xtls/xray-core/app/dispatcher"
@@ -221,30 +222,49 @@ func TestWayrillUDPDirectKeepsSocketWhenAliasesAreEvicted(t *testing.T) {
 type udpTestErrors chan error
 
 func TestWayrillUDPDequeueRequiresCurrentDestinationOwnership(t *testing.T) {
-	flows := newWayrillUDPFlows(&wayrillAttribution{})
-	defer flows.close()
-	src := net.UDPDestination(net.ParseAddress("192.0.2.1"), 5000)
-	primary := net.UDPDestination(net.ParseAddress("192.0.2.2"), 5001)
-	alias := net.UDPDestination(net.ParseAddress("192.0.2.3"), 5002)
-	conn := &udpConn{
-		handler: &udpConnectionHandler{wayrill: flows},
-		src:     src, dst: primary, queue: newPacketQueue(2),
-		wayrill: &wayrillUDPFlow{key: udpFlowKey{src, primary}},
-	}
-	flows.flows[conn.wayrill.key] = conn
-	flows.addAliasLocked(udpFlowKey{src, alias}, conn, wayrillUDPBinding{until: time.Now().Add(-time.Second)})
-	for _, destination := range []net.Destination{alias, primary} {
-		b := buf.FromBytes([]byte("packet"))
-		b.UDP = &destination
-		if !conn.queue.push(b) {
-			b.Release()
-			t.Fatal("queue setup failed")
-		}
-	}
-	packets, err := conn.ReadMultiBuffer()
-	defer buf.ReleaseMulti(packets)
-	if err != nil || len(packets) != 1 || *packets[0].UDP != primary {
-		t.Fatalf("shared socket dequeued a packet after its destination proof expired: %v", err)
+	for _, paced := range []bool{false, true} {
+		synctest.Test(t, func(t *testing.T) {
+			m := new(wayrillAttribution)
+			flows := newWayrillUDPFlows(m)
+			defer flows.close()
+			src := net.UDPDestination(net.ParseAddress("192.0.2.1"), 5000)
+			primary := net.UDPDestination(net.ParseAddress("192.0.2.2"), 5001)
+			alias := net.UDPDestination(net.ParseAddress("192.0.2.3"), 5002)
+			conn := &udpConn{
+				handler: &udpConnectionHandler{wayrill: flows},
+				src:     src, dst: primary, queue: newPacketQueue(4),
+				wayrill: &wayrillUDPFlow{key: udpFlowKey{src, primary}},
+			}
+			flows.flows[conn.wayrill.key] = conn
+			until := time.Now().Add(-time.Second)
+			if paced {
+				// The first alias is valid on dequeue but expires during its
+				// bandwidth wait. Its remaining backlog must not consume turns.
+				m.priority = new(trafficPriority)
+				m.pressure.band[normal].bytes[up] = new(stats.Counter)
+				m.priority.pacing[up].rate = 12500
+				m.priority.pacing[up].due = time.Now().Add(50 * time.Millisecond)
+				conn.wayrill.bandwidth = &bandwidthFlow{meta: m, ctx: t.Context(), level: normal}
+				until = time.Now().Add(20 * time.Millisecond)
+			}
+			flows.addAliasLocked(udpFlowKey{src, alias}, conn, wayrillUDPBinding{until: until})
+			for _, destination := range []net.Destination{alias, alias, alias, primary} {
+				b := buf.FromBytes([]byte("packet"))
+				b.UDP = &destination
+				if !conn.queue.push(b) {
+					b.Release()
+					t.Fatal("queue setup failed")
+				}
+			}
+			packets, err := conn.ReadMultiBuffer()
+			defer buf.ReleaseMulti(packets)
+			if err != nil || len(packets) != 1 || *packets[0].UDP != primary {
+				t.Fatalf("shared socket dequeued a packet after its destination proof expired: %v", err)
+			}
+			if paced && m.pressure.band[normal].bytes[up].Value() != int64(len("packet")) {
+				t.Fatal("charged expired UDP backlog")
+			}
+		})
 	}
 }
 
@@ -312,7 +332,7 @@ func TestWayrillUDPFirstObservationWhileRetriesWait(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	batcher := newWayrillUDPBatcher()
+	batcher := newWayrillBatcher(nil)
 	t.Cleanup(batcher.close)
 	go func() {
 		for {
@@ -349,7 +369,7 @@ func TestWayrillUDPFirstObservationWhileRetriesWait(t *testing.T) {
 		}
 	}()
 	lookup := func(port uint16) (wayrillIdentity, error) {
-		return batcher.lookup(context.Background(), listener.Addr().String(), secret, wayrillQuery{DestinationPort: port})
+		return batcher.lookup(context.Background(), listener.Addr().String(), secret, wayrillQuery{DestinationPort: port}, batcher.udp)
 	}
 	for range 4 {
 		go func() { _, _ = lookup(53) }()
@@ -549,11 +569,17 @@ func TestWayrillUDPDispatchUsesAttributedRoute(t *testing.T) {
 			}
 			_ = conn.SetDeadline(time.Now().Add(time.Second))
 			var batch struct {
-				UDP       [][4]json.RawMessage `json:"udp"`
-				FirstPass bool                 `json:"firstPass,omitempty"`
+				UDP         [][4]json.RawMessage `json:"udp"`
+				FirstPass   bool                 `json:"firstPass,omitempty"`
+				CheckClosed bool                 `json:"checkClosed,omitempty"`
 			}
 			_, responseAuth, err := readWayrillTestRequest(conn, secret, &batch)
 			if err != nil {
+				_ = conn.Close()
+				continue
+			}
+			if batch.CheckClosed {
+				_ = writeWayrillTestResponse(conn, responseAuth, []int{0, 1, 2})
 				_ = conn.Close()
 				continue
 			}
@@ -707,6 +733,25 @@ func TestWayrillUDPDispatchUsesAttributedRoute(t *testing.T) {
 		t.Fatalf("FakeDNS rewrite did not preserve each destination: %+v, %+v", a, b)
 	}
 	flows := worker.wayrill
+	// Exercise a late cleanup response. The second route has since
+	// acquired an alias, and the third has renewed its binding.
+	flows.mu.Lock()
+	idle := flows.flows[udpFlowKey{src, a.destination}]
+	cone := flows.flows[udpFlowKey{src, direct.destination}]
+	renewed := flows.flows[udpFlowKey{src, child.destination}]
+	idle.wayrill.binding.until = time.Now().Add(-time.Second)
+	cone.wayrill.binding.until = idle.wayrill.binding.until
+	renewed.wayrill.binding.until = time.Now().Add(time.Second)
+	flows.mu.Unlock()
+	if !flows.retireClosed([]*udpConn{idle, cone, renewed}) {
+		t.Fatal("missing closure check")
+	}
+	flows.mu.RLock()
+	correct := !flows.activeLocked(idle) && flows.activeLocked(cone) && flows.activeLocked(renewed)
+	flows.mu.RUnlock()
+	if !correct {
+		t.Fatal("cleanup did not isolate the abandoned socket")
+	}
 	replaceNATAlias.Store(true)
 	flows.mu.Lock()
 	alias := flows.aliases[udpFlowKey{src, natAlias.destination}].Value.(*wayrillUDPAlias)
@@ -732,6 +777,20 @@ func TestWayrillUDPDispatchUsesAttributedRoute(t *testing.T) {
 		return conn
 	}
 	conn := expireDNSOwner()
+	held := buf.FromBytes([]byte("held through admission"))
+	held.UDP = &child.destination
+	if !conn.queue.push(held) {
+		t.Fatal("queue closed")
+	}
+	select {
+	case got := <-deliveries:
+		if got.association != child.association || got.payload != "held through admission" {
+			t.Fatal("held packet changed owner or route")
+		}
+	case <-time.After(time.Second):
+		t.Fatal("valid local socket lost its packet during a long queue wait")
+	}
+	expireDNSOwner()
 	if _, err := conn.Write([]byte("late response")); err != nil || replies != 1 {
 		t.Fatalf("valid reply did not survive ownership renewal: writes=%d err=%v", replies, err)
 	}
@@ -777,6 +836,15 @@ func TestWayrillUDPDispatchUsesAttributedRoute(t *testing.T) {
 		case <-closed:
 		case <-deadline:
 			t.Fatalf("still waiting for %d UDP associations to close", remaining)
+		}
+	}
+	// A dispatch can close both ends of the link. A missed release
+	// permanently reduces the next cleanup batch's capacity.
+	for range cap(flows.retiring) {
+		select {
+		case flows.retiring <- struct{}{}:
+		case <-deadline:
+			t.Fatal("completed UDP teardown retained a cleanup slot")
 		}
 	}
 }

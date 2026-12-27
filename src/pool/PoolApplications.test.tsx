@@ -89,6 +89,29 @@ it('lets Pool users choose a running process, package, or service and browse for
   );
 });
 
+it('adds only filtered matches without enabling unrelated disabled apps or losing manual input', async () => {
+  const disabled = {
+    kind: 'process',
+    mode: 'name',
+    value: 'offline.exe',
+    enabled: false,
+    children: false,
+  } as const;
+  const onChange = vi.fn();
+  await act(async () =>
+    root.render(<ApplicationSelectors rows={[disabled]} onChange={onChange} />),
+  );
+  const field = host.querySelector<HTMLInputElement>('[aria-label="Application selector"]')!;
+  await type(field, 'pending.exe');
+  await type(host.querySelector('[aria-label="Search applications"]')!, 'editor');
+  await act(async () => button('Add all results').click());
+  expect(onChange).toHaveBeenCalledWith([
+    disabled,
+    { ...disabled, value: 'editor.exe', enabled: true },
+  ]);
+  expect(field.value).toBe('pending.exe');
+});
+
 it('saves a subscriber choice or identities selected and entered on the publisher PC', async () => {
   const onChange = vi.fn();
   await act(async () =>

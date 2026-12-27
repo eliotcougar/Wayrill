@@ -94,8 +94,8 @@ fn udp_shared_bind_ambiguity_is_independent_of_destination() {
             .kind,
         Kind::Ambiguous
     );
-    assert!(!snapshot.is_fresh(601, 0));
-    assert!(!snapshot.is_fresh(100, 101));
+    assert!(!snapshot.is_fresh(601, None));
+    assert!(!snapshot.is_fresh(100, Some(std::time::Instant::now())));
 }
 #[test]
 fn selector_deserialization_rejects_unknown_unicode_properties() {

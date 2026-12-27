@@ -1,4 +1,7 @@
+import { settingText } from '@wayrill/core/settings';
 import { useState } from 'react';
+import BandwidthLimits from './BandwidthLimits';
+import { bandwidthLimits } from '../graph/trafficPriority';
 import Dialog from './Dialog';
 import { getDefinition } from '../graph/catalog';
 import { DEFAULT_ICS_ADAPTER_NAME, DEFAULT_ICS_GATEWAY, tunAdapterNameProblem } from '../graph/tun';
@@ -140,6 +143,7 @@ export default function IcsEditor({
   function apply(confirm: boolean, hostIpv6 = false) {
     try {
       if (!draft.label.trim()) throw new Error('Enter a name.');
+      bandwidthLimits(draft.settings);
       const nameProblem = tunAdapterNameProblem(adapterName);
       if (nameProblem) throw new Error(nameProblem);
       if (
@@ -279,6 +283,23 @@ export default function IcsEditor({
           original setting.
         </p>
       )}
+      <label className="editor-field">
+        <span>Traffic priority for shared devices</span>
+        <select
+          value={settingText(draft.settings, 'trafficPriority', 'normal')}
+          onChange={(e) =>
+            setDraft({ ...draft, settings: { ...draft.settings, trafficPriority: e.target.value } })
+          }
+        >
+          <option value="high">High</option>
+          <option value="normal">Normal</option>
+          <option value="background">Background</option>
+        </select>
+      </label>
+      <BandwidthLimits
+        settings={draft.settings}
+        onChange={(settings) => setDraft({ ...draft, settings })}
+      />
       <label className="check-control">
         <input
           type="checkbox"

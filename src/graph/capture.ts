@@ -20,7 +20,9 @@ import {
   processMaskPattern,
   type ApplicationSelector as CaptureSelector,
 } from './applications';
+import { trafficPriority, type TrafficPriority } from './trafficPriority';
 export interface CapturePlan {
+  priority?: TrafficPriority;
   version: 2;
   sharingDisabled?: boolean;
   tunSharing?: {
@@ -221,6 +223,11 @@ function compileCaptureRouting(
     // Only native-compatible alternatives remain for a Pool using Proxy capture.
     return { rules: output, capture: undefined };
   }
+  // Append scheduling conditions only after all routing indices are stable.
+  const settings = (kind: 'tun-inbound' | 'ics-tun') =>
+    graph.nodes.find((n) => n.data.kind === kind && !isDisabledInbound(n.data))?.data.settings;
+  const priority = trafficPriority(settings('tun-inbound'), settings('ics-tun'), index);
+  if (priority) plan.priority = priority;
   const masks = processProfiles(predicates);
   const allowAmbiguity = graph.nodes.some(
     (n) =>

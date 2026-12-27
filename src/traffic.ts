@@ -17,6 +17,7 @@ export type TrafficEndpoint = {
   uploadPerSecond: number | null;
   downloadPerSecond: number | null;
 };
+export type PressureCounters = Partial<Record<string, number>>;
 export type TrafficSnapshot = {
   state: 'collecting' | 'unavailable' | 'stopped';
   generation: number;
@@ -35,6 +36,7 @@ export type TrafficSnapshot = {
   endpoints: TrafficEndpoint[];
   endpointCounts?: { inbound: number; outbound: number };
   endpointsTruncated?: boolean;
+  connectionPressure?: Partial<Record<'host' | 'sharing', PressureCounters>>;
   error: string | null;
   persistenceError?: string | null;
 };

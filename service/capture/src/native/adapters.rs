@@ -31,6 +31,9 @@ impl NativeBuffer {
     pub fn as_mut_ptr(&mut self) -> *mut u8 {
         self.storage.as_mut_ptr().cast()
     }
+    pub(super) fn byte_capacity(&self) -> usize {
+        self.length
+    }
     pub fn validate<T>(&self, pointer: *const T) -> Result<()> {
         let at = pointer as usize;
         let begin = self.storage.as_ptr() as usize;

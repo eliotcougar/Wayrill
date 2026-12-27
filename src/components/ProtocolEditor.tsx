@@ -1,3 +1,4 @@
+import TrafficPriorityEditor from './TrafficPriorityEditor';
 import InvalidSettings from './InvalidSettings';
 import TunCaptureSetup from './TunCaptureSetup';
 import AdvancedSettings from './AdvancedSettings';
@@ -411,7 +412,13 @@ export default function ProtocolEditor({
     [draft, setDraft] = useState(() => initial.value),
     [raw, setRaw] = useState(String(node.data.settings.json)),
     [rawError, setRawError] = useState(initial.error),
-    [tab, setTab] = useState(requested?.fieldKey === 'json' ? 'json' : 'protocol'),
+    [tab, setTab] = useState(
+      requested?.fieldKey === 'trafficPriority'
+        ? 'priority'
+        : requested?.fieldKey === 'json'
+          ? 'json'
+          : 'protocol',
+    ),
     [formRevision, setFormRevision] = useState(0);
   const { invalid, report: validity } = useFieldValidity();
   const { save, saveError } = useEditorSave(onClose);
@@ -503,6 +510,7 @@ export default function ProtocolEditor({
             ? 'Listener & accounts'
             : 'Server & account',
       ],
+      ...(data.kind === 'tun-inbound' ? [['priority', 'Traffic priority']] : []),
       ...(spec?.protocol === 'tun' ? [] : [['transport', 'Transport & security']]),
       ['advanced', direction === 'inbound' ? 'Name detection' : 'Connections & mux'],
       ...(typed ? [['defaults', 'Global defaults']] : []),
@@ -540,8 +548,9 @@ export default function ProtocolEditor({
       ref={dialog}
       className="rule-editor-window protocol-editor-window"
       aria-labelledby="protocol-editor-title"
-      onCancel={onClose}
-      onClose={onClose}
+      onClose={(event) => {
+        if (event.target === event.currentTarget) onClose();
+      }}
     >
       <div className="rule-editor-titlebar">
         <h2 id="protocol-editor-title">
@@ -639,6 +648,15 @@ export default function ProtocolEditor({
           <p>Use Native JSON for this protocol.</p>
         )}
       </EditorTabPanel>
+      {data.kind === 'tun-inbound' && (
+        <EditorTabPanel tabs={tabs} tab="priority" className="runtime-body">
+          <TrafficPriorityEditor
+            active={tabs.selected === 'priority'}
+            settings={data.settings}
+            onChange={(settings) => setData({ ...data, settings })}
+          />
+        </EditorTabPanel>
+      )}
       <EditorTabPanel
         key={`transport-${formRevision}`}
         tabs={tabs}

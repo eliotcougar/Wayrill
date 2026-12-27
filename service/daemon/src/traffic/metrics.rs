@@ -63,6 +63,127 @@ pub(crate) struct Counters {
     pub(super) outbound: BTreeMap<String, Directions>,
     #[serde(default, deserialize_with = "resolver_counts")]
     pub(super) resolver: Option<ResolverCounts>,
+    #[serde(default, deserialize_with = "pressure_counts")]
+    pub(super) pressure: Pressure,
+}
+
+pub(super) type Pressure = BTreeMap<String, BTreeMap<String, u64>>;
+
+// Use the same monotonic observation interval as the endpoint counters.
+// An absent baseline, a counter reset or a gap has no measurable rate.
+pub(super) fn pressure_sample(
+    current: &Pressure,
+    previous: &Pressure,
+    interval: Option<std::time::Duration>,
+) -> Pressure {
+    const PAYLOADS: [&str; 6] = [
+        "highUpload",
+        "normalUpload",
+        "backgroundUpload",
+        "highDownload",
+        "normalDownload",
+        "backgroundDownload",
+    ];
+    let mut sample = current.clone();
+    for (scope, row) in &mut sample {
+        let Some((elapsed, baseline)) = interval.zip(previous.get(scope)) else {
+            continue;
+        };
+        for key in PAYLOADS {
+            let Some((now, then)) = row.get(key).zip(baseline.get(key)) else {
+                continue;
+            };
+            if let Some(delta) = now.checked_sub(*then) {
+                let Some(rate) =
+                    (u128::from(delta) * 1_000_000_000).checked_div(elapsed.as_nanos())
+                else {
+                    continue;
+                };
+                if let Ok(value) = u64::try_from(rate) {
+                    row.insert(format!("{key}Rate"), value);
+                }
+            }
+        }
+    }
+    sample
+}
+
+// Each wait increments a single bucket. Rank against those buckets alone:
+// the separate session total can be sampled one event earlier or later.
+fn summarize_delays(counters: &mut BTreeMap<String, u64>) {
+    for name in [
+        "lookup",
+        "highWait",
+        "normalWait",
+        "backgroundWait",
+        "highPace",
+        "normalPace",
+        "backgroundPace",
+    ] {
+        let prefix = format!("{name}Ms");
+        let mut buckets = Vec::new();
+        counters.retain(|key, count| {
+            let Some(suffix) = key.strip_prefix(&prefix) else {
+                return true;
+            };
+            if let Ok(bound) = suffix.parse::<u32>() {
+                buckets.push((bound, *count));
+            } else if suffix == "Overflow" {
+                buckets.push((u32::MAX, *count));
+            }
+            false
+        });
+        let total: u128 = buckets.iter().map(|(_, n)| u128::from(*n)).sum();
+        if total == 0 {
+            continue;
+        }
+        buckets.sort_unstable();
+        for percentile in [95u8, 99] {
+            let mut rank = (total * u128::from(percentile)).div_ceil(100);
+            let mut previous = 0;
+            for &(bound, count) in &buckets {
+                if rank <= u128::from(count) {
+                    let (kind, limit) = if bound == u32::MAX {
+                        ("Over", previous)
+                    } else {
+                        ("Ms", bound)
+                    };
+                    counters.insert(format!("{name}P{percentile}{kind}"), u64::from(limit));
+                    break;
+                }
+                rank -= u128::from(count);
+                previous = bound;
+            }
+        }
+    }
+}
+
+fn pressure_counts<'de, D: Deserializer<'de>>(input: D) -> Result<Pressure, D::Error> {
+    let raw = Value::deserialize(input)?;
+    let mut result = Pressure::new();
+    for scope in ["host", "sharing"] {
+        // Up to seven 12-bin distributions. Only their two percentiles
+        // accompany the ordinary counters in desktop status snapshots.
+        if let Some(row) = raw[scope]
+            .as_object()
+            .filter(|row| row.len() <= 58 + 7 * 12)
+        {
+            let mut counters = row
+                .iter()
+                .filter_map(|(key, value)| {
+                    (!key.ends_with("Rate")
+                        && key.len() <= 32
+                        && key.bytes().all(|b| b.is_ascii_alphanumeric()))
+                    .then_some((key.clone(), value.as_u64()?))
+                })
+                .collect();
+            summarize_delays(&mut counters);
+            if counters.len() <= 58 + 7 * 2 {
+                result.insert(scope.into(), counters);
+            }
+        }
+    }
+    Ok(result)
 }
 
 // Optional diagnostics cannot invalidate an otherwise usable traffic sample.
@@ -243,7 +364,41 @@ mod tests {
     use serde_json::json;
     use std::io::Read;
 
+    #[test]
+    fn priority_rates_require_two_consistent_measurements() {
+        let old: Pressure =
+            serde_json::from_value(json!({"host":{"highUpload":100,"normalDownload":92}})).unwrap();
+        let new: Pressure = serde_json::from_value(
+            json!({"host":{"highUpload":160,"normalDownload":5},"sharing":{"highUpload":90}}),
+        )
+        .unwrap();
+        let sample = pressure_sample(&new, &old, Some(std::time::Duration::from_millis(1500)));
+        assert_eq!(sample["host"]["highUploadRate"], 40);
+        assert!(!sample["host"].contains_key("normalDownloadRate"));
+        assert!(!sample["sharing"].contains_key("highUploadRate"));
+        assert_eq!(pressure_sample(&new, &old, None), new);
+    }
+
     const BODY: &str = r#"{"stats":{"inbound":{},"outbound":{}}}"#;
+
+    #[test]
+    fn delay_ranks_follow_numeric_buckets_and_preserve_the_open_tail() {
+        let sample: Counters = serde_json::from_value(json!({
+            "inbound":{}, "outbound":{}, "pressure":{"host":{
+                "lookupMs4":94, "lookupMs100":3, "lookupMs16":1, "lookupMs2000":0,
+                "lookupMsOverflow":2, "lookups":101, "normalWaitMs4":0,
+                "backgroundPaceMs32":4
+            }}
+        }))
+        .unwrap();
+        assert_eq!(
+            json!(sample.pressure["host"]),
+            json!({
+                "lookups":101, "lookupP95Ms":16, "lookupP99Over":2000,
+                "backgroundPaceP95Ms":32, "backgroundPaceP99Ms":32
+            })
+        );
+    }
 
     fn decode(mut bytes: &[u8], chunk: usize) -> io::Result<Sample> {
         read(|buf| {
@@ -261,7 +416,8 @@ mod tests {
                 "user": {"private": {}},
                 "inbound": {"client": {"uplink": u64::MAX, "downlink": null}},
                 "outbound": {"name [ } \" \\ \u{1F917}": {"downlink": 456}},
-                "resolver": {id: {"attempts": 17}, "private": {"attempts": 42}}
+                "resolver": {id: {"attempts": 17}, "private": {"attempts": 42}},
+                "pressure": {"host":{"udpPending":8,"malformed":"x"},"private":{"secret":1}}
             },
             "observatory": {"proxy":{"alive":true,"delay":150,"reason":"private"}},
             "fakeDns": [{"ipPool":"198.18.0.0/15","capacity":128,"used":7}]
@@ -286,6 +442,7 @@ mod tests {
                     Some(456)
                 );
                 assert_eq!(stats.resolver.unwrap(), BTreeMap::from([(id.into(), 17)]));
+                assert_eq!(json!(stats.pressure), json!({"host":{"udpPending":8}}));
                 assert_eq!(
                     sample.observatory,
                     json!({"proxy":{"alive":true,"delay":150}})

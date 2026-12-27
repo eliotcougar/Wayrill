@@ -607,6 +607,7 @@ pub struct Traffic {
     session: Counts,
     counters: [BTreeMap<String, Endpoint>; 2],
     resolver_activity: ResolverActivity,
+    pressure: metrics::Pressure,
     last: Option<Instant>,
     started: Instant,
     history: VecDeque<Point>,
@@ -636,6 +637,7 @@ impl Traffic {
             session: Counts::default(),
             counters: Default::default(),
             resolver_activity: ResolverActivity::default(),
+            pressure: metrics::Pressure::default(),
             last: None,
             started: now,
             history: VecDeque::new(),
@@ -665,6 +667,7 @@ impl Traffic {
         }
         self.generation = generation;
         self.resolver_activity = ResolverActivity::default();
+        self.pressure.clear();
         self.skip_next_point = false;
         self.revision = revision;
         self.session = Counts::default();
@@ -699,6 +702,7 @@ impl Traffic {
     pub fn revision(&mut self, revision: u64) {
         if self.revision != revision {
             self.resolver_activity = ResolverActivity::default();
+            self.pressure.clear();
         }
         self.revision = revision;
     }
@@ -734,6 +738,7 @@ impl Traffic {
             .last
             .map(|last| now.duration_since(last))
             .filter(|d| *d >= MIN_RATE_INTERVAL && *d < Duration::from_secs(30));
+        self.pressure = metrics::pressure_sample(&value.pressure, &self.pressure, interval);
         let seconds = interval.map(|duration| duration.as_secs_f64());
         let mut delta = Counts::default();
         let (mut upload_valid, mut download_valid) = (seconds.is_some(), seconds.is_some());
@@ -833,6 +838,7 @@ impl Traffic {
     pub fn stopped(&mut self) {
         self.state = "stopped";
         self.resolver_activity = ResolverActivity::default();
+        self.pressure.clear();
         self.error = None;
         self.last = None;
         let _ = self.persist();
@@ -882,6 +888,9 @@ impl Traffic {
             "endpointsTruncated":inbound + outbound > wayrill_protocol::MAX_SNAPSHOT_ENDPOINTS,
             "error":self.error,"persistenceError":self.persistence_error,
         });
+        if !self.pressure.is_empty() {
+            snapshot["connectionPressure"] = json!(self.pressure);
+        }
         snapshot["endpoints"] = Value::Array(rows.collect());
         snapshot
     }

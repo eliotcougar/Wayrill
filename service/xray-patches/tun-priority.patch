@@ -1,0 +1,153 @@
+diff --git a/proxy/tun/handler.go b/proxy/tun/handler.go
+index 9c85b43..f8d9f6a 100644
+--- a/proxy/tun/handler.go
++++ b/proxy/tun/handler.go
+@@ -61,12 +61,14 @@ func (w *tunUDPStatsWriter) WriteMultiBuffer(mb buf.MultiBuffer) error {
+ // TCPWriter is the writing side of a TCP connection of the stack for the dispatcher. It has no Close: the outbound
+ // closes its writer when the other side has no more to send, and the system may still be sending
+ type TCPWriter struct {
++	setup *setupLease
+ 	Writer buf.Writer
+ 	// Counter counts what is written, if there is one
+ 	Counter stats.Counter
+ }
+ 
+ func (w *TCPWriter) WriteMultiBuffer(mb buf.MultiBuffer) error {
++	w.setup.finish()
+ 	size := mb.Len()
+ 	if err := w.Writer.WriteMultiBuffer(mb); err != nil {
+ 		return err
+@@ -121,6 +123,7 @@ func (t *Handler) Init(ctx context.Context, pm policy.Manager, dispatcher routin
+ 		c, _ := statsManager.GetOrRegisterCounter(name)
+ 		if c != nil {
+ 			t.downlinkCounter = c
++			t.metadata.pressure.register(statsManager, metadata.shared, metadata.priority)
+ 			t.udpReplies.downlink = c
+ 			prefix := "inbound>>>" + t.tag + ">>>udp-drop>>>"
+ 			t.udpReplies.ownership, _ = statsManager.GetOrRegisterCounter(prefix + "ownership")
+@@ -237,6 +240,7 @@ func (t *Handler) HandleConnection(conn net.Conn, destination net.Destination) {
+ 		tcp.cancelDispatch = cancel
+ 		tcp.mu.Unlock()
+ 	}
++	var setup *setupLease
+ 	if udp, ok := conn.(*udpConn); ok && udp.wayrill != nil {
+ 		flows := udp.handler.wayrill
+ 		if !flows.track(udp, cancel) {
+@@ -246,6 +250,7 @@ func (t *Handler) HandleConnection(conn net.Conn, destination net.Destination) {
+ 		ctx = session.WithWayrillUDPDispatch(ctx, &session.WayrillUDPDispatch{
+ 			Peek: udp.queue.peekWayrillPackets,
+ 			Settle: func(ctx context.Context, rule string, shareable bool) bool {
++				setup.finish()
+ 				return flows.settle(udp, ctx, rule, shareable)
+ 			},
+ 		})
+@@ -270,6 +275,11 @@ func (t *Handler) HandleConnection(conn net.Conn, destination net.Destination) {
+ 		return
+ 	}
+ 	inbound.User.Email = email
++	setup, err = t.metadata.admit(ctx, &inbound, destination)
++	if err != nil {
++		return
++	}
++	defer setup.finish()
+ 
+ 	ctx = session.ContextWithInbound(ctx, &inbound)
+ 	ctx = session.ContextWithContent(ctx, &session.Content{
+@@ -288,9 +298,18 @@ func (t *Handler) HandleConnection(conn net.Conn, destination net.Destination) {
+ 	// both kinds of connection are buf.Reader and buf.Writer, what they carry is counted on the way
+ 	reader := &buf.TimeoutWrapperReader{Reader: buf.NewReader(conn), Counter: t.uplinkCounter}
+ 	writer := buf.NewWriter(conn)
++	flow := t.metadata.bandwidth(ctx, &inbound, uint16(destination.Port))
+ 	if destination.Network != net.Network_UDP {
+-		writer = &TCPWriter{Writer: writer, Counter: t.downlinkCounter}
++		if flow != nil {
++			if tcp, ok := conn.(*tcpConn); ok {
++				tcp.bandwidth = flow
++			}
++			reader.Reader = &pacedReader{Reader: reader.Reader, flow: flow}
++			writer = &pacedWriter{Writer: writer, flow: flow}
++		}
++		writer = &TCPWriter{Writer: writer, Counter: t.downlinkCounter, setup: setup}
+ 	} else if udp, ok := conn.(*udpConn); ok && udp.wayrill != nil {
++		udp.wayrill.bandwidth = flow
+ 		udp.wayrill.replies = &t.udpReplies
+ 	} else if t.downlinkCounter != nil {
+ 		writer = &tunUDPStatsWriter{writer: writer, counter: t.downlinkCounter}
+diff --git a/proxy/tun/tcp_lightweight.go b/proxy/tun/tcp_lightweight.go
+index c80f07a..200363f 100644
+--- a/proxy/tun/tcp_lightweight.go
++++ b/proxy/tun/tcp_lightweight.go
+@@ -119,6 +119,7 @@ type held struct {
+ // tells the system what it has (SACK), sends again what the system misses, and sends no more at once
+ // than what has arrived before (slow start and congestion avoidance as in RFC 5681)
+ type tcpConn struct {
++	bandwidth *bandwidthFlow
+ 	stack    *stack
+ 	flow     flow
+ 	src, dst net.Destination
+@@ -1099,6 +1100,12 @@ func (c *tcpConn) ReadMultiBuffer() (buf.MultiBuffer, error) {
+ 	if err := c.wait(); err != nil {
+ 		return nil, err
+ 	}
++	if quantum := c.bandwidth.quantum(up); quantum > 0 && c.rcvLen > quantum {
++		var mb buf.MultiBuffer
++		c.rcvQueue, mb = buf.SplitSize(c.rcvQueue, quantum)
++		c.taken(mb.Len())
++		return mb, nil
++	}
+ 	mb := c.rcvQueue
+ 	c.rcvQueue = nil
+ 	c.taken(c.rcvLen)
+diff --git a/proxy/tun/udp_fullcone.go b/proxy/tun/udp_fullcone.go
+index 5b3a74a..44d48e4 100644
+--- a/proxy/tun/udp_fullcone.go
++++ b/proxy/tun/udp_fullcone.go
+@@ -195,6 +195,8 @@ type packetQueue struct {
+ 	notify chan struct{}
+ 	closed bool
+ 	budget *atomic.Int64
++	pressure *flowPressure
++	lanes *udpLanes
+ }
+ 
+ func newPacketQueue(limit int) *packetQueue {
+@@ -205,17 +207,9 @@ func newPacketQueue(limit int) *packetQueue {
+ func (q *packetQueue) push(b *buf.Buffer) bool {
+ 	q.mu.Lock()
+ 	defer q.mu.Unlock()
+-	if q.closed || len(q.items) >= q.limit {
+-		return false
+-	}
+-	if q.budget != nil {
+-		size := queuedUDPBytes(b)
+-		if q.budget.Add(size) > wayrillUDPQueuedByteLimit {
+-			q.budget.Add(-size)
+-			return false
+-		}
+-	}
+-	q.items = append(q.items, b)
++	if q.closed || !q.enqueue(b) {
++		return false
++	}
+ 	select {
+ 	case q.notify <- struct{}{}:
+ 	default:
+@@ -227,16 +221,8 @@ func (q *packetQueue) push(b *buf.Buffer) bool {
+ func (q *packetQueue) pop() (*buf.Buffer, bool) {
+ 	for {
+ 		q.mu.Lock()
+-		if len(q.items) > 0 {
+-			b := q.items[0]
+-			q.items[0] = nil
+-			q.items = q.items[1:]
+-			if len(q.items) == 0 {
+-				q.items = nil
+-			}
+-			if q.budget != nil {
+-				q.budget.Add(-queuedUDPBytes(b))
+-			}
++		if q.queued() > 0 {
++			b := q.dequeue()
+ 			q.mu.Unlock()
+ 			return b, true
+ 		}

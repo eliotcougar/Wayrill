@@ -6,7 +6,7 @@ use super::{
     service_catalog,
 };
 use crate::{
-    attribution::{AttributionSnapshot, SocketTables},
+    attribution::{AttributionSnapshot, SocketPorts, SocketTables},
     policy::SharedPolicy,
     process::{Decision, Kind, ProcessKey, ProcessTree},
     process_decisions::ProcessDecisions,
@@ -35,6 +35,7 @@ pub(crate) fn inventory_retry(error: &Error, attempt: usize) -> Option<std::time
 }
 
 pub struct AttributionSource {
+    socket_buffer: Option<super::adapters::NativeBuffer>,
     processes: ProcessSnapshot,
     tree: ProcessTree,
     inventory: Option<Arc<SharedInventory>>,
@@ -50,6 +51,7 @@ pub struct AttributionSource {
 impl Default for AttributionSource {
     fn default() -> Self {
         Self {
+            socket_buffer: None,
             processes: ProcessSnapshot::default(),
             tree: ProcessTree::new(None, []),
             inventory: None,
@@ -86,21 +88,28 @@ impl AttributionSource {
         rules: Option<Arc<SharedPolicy>>,
         excluded: &[ProcessKey],
         tables: SocketTables,
+        ports: Option<Box<SocketPorts>>,
         flush: bool,
     ) -> Result<AttributionSnapshot> {
+        let started = std::time::Instant::now();
         let read_at = clock::milliseconds();
         self.tree.set_rules(rules.clone(), excluded.iter().copied());
         self.refresh_processes(rules.as_deref(), read_at, flush, ACTIVE_PROCESS_READ_MS)?;
-        let sockets = self.read_sockets(rules.as_deref(), tables, read_at, flush);
+        let sockets = self.read_sockets(rules.as_deref(), tables, read_at, flush, ports.as_deref());
         if sockets.is_err() {
             self.last_service_read = 0;
         }
-        sockets
+        let mut snapshot = sockets?;
+        snapshot.started = started;
+        snapshot.ports = ports;
+        Ok(snapshot)
     }
 
     /// Drain process events and reconcile native identities without enumerating
     /// socket owners. TUN requests require ownership read after their arrival.
     pub fn maintain_tun(&mut self, rules: &SharedPolicy) -> Result<()> {
+        // Give a large peer table's scratch space back when demand subsides.
+        self.socket_buffer = None;
         // Keep draining ETW on the regular wakeup. Full inventories backstop
         // missing events and expiry; ownership requests still use the active cadence.
         self.refresh_processes(
@@ -207,6 +216,7 @@ impl AttributionSource {
         tables: SocketTables,
         read_at: u64,
         flush: bool,
+        ports: Option<&SocketPorts>,
     ) -> Result<AttributionSnapshot> {
         if let Some(rules) = rules.filter(|rule| !rule.service_names.is_empty()) {
             let names = &rules.service_names;
@@ -243,7 +253,13 @@ impl AttributionSource {
         for (protocol, rows) in [(6, &mut tcp), (17, &mut udp)] {
             for six in [false, true] {
                 if tables.contains(SocketTables::table(protocol, six)) {
-                    rows.extend(owners::read(protocol, six, module_hosts)?);
+                    rows.extend(owners::read(
+                        &mut self.socket_buffer,
+                        protocol,
+                        six,
+                        module_hosts,
+                        ports,
+                    )?);
                 }
             }
         }

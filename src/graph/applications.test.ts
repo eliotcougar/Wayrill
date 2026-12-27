@@ -13,6 +13,12 @@ const rows = (names: string[]) => nativeProcessSelectors(names);
 it('keeps large disjoint process sets linear while retaining OR and every compatible mask', () => {
   const sets = Array.from({ length: 128 }, (_, i) => rows([`app${i}.exe`]));
   expect(processProfiles(sets)).toHaveLength(129);
+  const [named] = rows(['editor.exe']);
+  const path = 'C:\\Apps\\editor.exe';
+  expect(processProfiles([[named], [{ ...named, value: path }], rows([path])])).toContain('7');
+  expect(
+    processProfiles([[{ ...named, mode: 'folder', value: path }], rows(['C:\\Apps\\helper.exe'])]),
+  ).toContain('3');
   expect(processProfiles([rows(['a.exe', 'b.exe']), rows(['b.exe', 'c.exe'])])).toEqual([
     '0',
     '1',

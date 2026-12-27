@@ -172,3 +172,58 @@ it('keeps the NAT branch of a renamed native TUN scoped to its original rules', 
     ]),
   );
 });
+
+it('shares authenticated app predicates with priority without changing the selected route', () => {
+  const g = fixture(false);
+  const child = {
+    kind: 'process',
+    value: 'launcher.exe',
+    mode: 'name',
+    children: true,
+    enabled: true,
+  } as const;
+  const filter = makeNode('routing-filter', { x: 200, y: 200 }, 'filter');
+  Object.assign(
+    filter.data.settings,
+    tableSettings({
+      outputs: [
+        { id: 'chosen', name: 'App' },
+        { id: 'fallback', name: 'Other' },
+      ],
+      defaultOutput: 'fallback',
+      rules: [{ ...row, conditions: {}, applications: [child] }],
+    }),
+  );
+  g.nodes.push(filter);
+  g.edges = [
+    edge('tun', 'traffic', 'filter'),
+    edge('filter', 'chosen', 'direct'),
+    edge('filter', 'fallback', 'block'),
+  ];
+  const before = compileRuntimeGraph(g);
+  expect(before.capture?.priority).toBeUndefined();
+  const settings = g.nodes[0].data.settings;
+  // Settings can come back from the service with a different JSON key order.
+  settings.highPriorityApps = JSON.stringify([child], Object.keys(child).sort());
+  settings.highPriorityPorts = '443, 8000-8010';
+  settings.uploadLimitMbps = '1.25';
+  settings.backgroundPriorityApps = JSON.stringify([
+    { ...child, value: 'peer.exe', children: false },
+  ]);
+  const after = compileRuntimeGraph(g);
+  expect(after.capture?.priority).toEqual({
+    uploadBytesPerSecond: 156250,
+    high: {
+      predicate: 0,
+      ports: [
+        [443, 443],
+        [8000, 8010],
+      ],
+    },
+    background: { predicate: 1, ports: [] },
+  });
+  expect(after.capture?.inputs[0].predicates).toHaveLength(2);
+  expect(after.config.routing).toEqual(before.config.routing);
+  settings.backgroundPriorityPorts = '8010';
+  expect(() => compileRuntimeGraph(g)).toThrow(/priority/);
+});
