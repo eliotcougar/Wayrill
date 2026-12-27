@@ -1,22 +1,6 @@
-/** Display names and editor IDs stay outside the configuration. */
-export type RoutingHop = {
-  filterId: string;
-  ruleId: string | null;
-  rule: string;
-  outputId: string;
-  output: string;
-};
-export type RoutingInput = { nodeId: string; port: string };
+import type { CompiledRule, RoutingHop, RoutingInput } from '@wayrill/core/routingPaths';
 
-/** A rule stays together with its decisions through scope splitting and cloning.
- * Only fields and (for the bundled router) numeric decisions reach Xray. */
-export type CompiledRule = {
-  fields: Record<string, unknown>;
-  input?: RoutingInput;
-  trail?: RoutingHop[];
-  path?: number[];
-  required?: number[];
-};
+export type { CompiledRule, RoutingHop, RoutingInput } from '@wayrill/core/routingPaths';
 
 export function emitRouting(rules: CompiledRule[], domainStrategy: unknown) {
   const activityInputs: Record<string, RoutingInput> = {};

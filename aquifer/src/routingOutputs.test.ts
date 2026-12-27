@@ -1,4 +1,6 @@
 import { expect, it } from 'vitest';
+import { readRuleTable, tableSettings } from './graph/rules';
+import { compileXrayGraph, diagnoseXrayGraph } from './graph/xrayCompiler';
 import { demoConfig } from './demo';
 import { applyRoutingOutputs, readRoutingOutputs } from './routingOutputs';
 import { remoteView } from './remoteModel';
@@ -97,4 +99,78 @@ it('can name a previously pooled unused outbound without duplicating it or alter
   expect(compileRemote(edited, createUserWorkspace(edited.original, emptyLibrary()))).toMatchObject(
     { config, errors: [] },
   );
+});
+
+it('protects nested IP fallbacks on stock Xray without changing explicit matches', () => {
+  const { graph } = remoteView(
+    JSON.stringify({
+      outbounds: [
+        { tag: 'direct', protocol: 'freedom' },
+        { tag: 'proxy', protocol: 'freedom' },
+        { tag: 'block', protocol: 'blackhole' },
+      ],
+      routing: { domainStrategy: 'IPIfNonMatch', rules: [{ port: '443', outboundTag: 'proxy' }] },
+    }),
+  );
+  const root = graph.nodes.find((n) => n.data.kind === 'routing-filter')!;
+  const path = graph.edges.find(
+    (e) =>
+      e.source === root.id && e.sourceHandle === readRuleTable(root.data.settings).rules[0].output,
+  )!;
+  const child = structuredClone(root);
+  child.id = 'second-filter';
+  const ip = {
+    id: 'ip',
+    name: 'Block range',
+    output: 'reject',
+    matchAll: false,
+    enabled: true,
+    conditions: { ip: '203.0.113.0/24' },
+  };
+  const table = {
+    outputs: [
+      { id: 'reject', name: 'Block' },
+      { id: 'miss', name: 'Proxy' },
+    ],
+    defaultOutput: 'miss',
+    rules: [ip],
+  };
+  Object.assign(child.data.settings, tableSettings(table));
+  graph.nodes.push(child);
+  const miss = { ...path, id: 'miss', source: child.id, sourceHandle: 'miss' };
+  graph.edges.push(miss, { ...miss, id: 'reject', sourceHandle: 'reject', target: 'native-out-2' });
+  path.target = child.id;
+  expect(diagnoseXrayGraph(graph)).toContainEqual(
+    expect.objectContaining({
+      nodeId: child.id,
+      severity: 'error',
+      message: expect.stringContaining('IPOnDemand'),
+    }),
+  );
+  expect(() => compileXrayGraph(graph)).toThrow('IPIfNonMatch');
+  graph.defaults!.settings.routingDomainStrategy = 'IPOnDemand';
+  expect(compileXrayGraph(graph).config.routing).toEqual({
+    domainStrategy: 'IPOnDemand',
+    rules: [
+      { port: '443', ip: ['203.0.113.0/24'], outboundTag: 'block' },
+      { port: '443', outboundTag: 'proxy' },
+    ],
+  });
+  graph.defaults!.settings.routingDomainStrategy = 'IPIfNonMatch';
+  miss.target = 'native-out-0';
+  expect(compileXrayGraph(graph).config.routing).toEqual({
+    domainStrategy: 'IPIfNonMatch',
+    rules: [{ port: '443', ip: ['203.0.113.0/24'], outboundTag: 'block' }],
+  });
+  miss.target = 'native-out-1';
+  Object.assign(
+    child.data.settings,
+    tableSettings({
+      ...table,
+      rules: [ip, { ...ip, id: 'always', conditions: {}, matchAll: true, output: 'miss' }],
+    }),
+  );
+  expect(compileXrayGraph(graph).config.routing).toMatchObject({
+    rules: [{ outboundTag: 'block' }, { outboundTag: 'proxy' }],
+  });
 });

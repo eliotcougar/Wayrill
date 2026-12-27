@@ -15,7 +15,7 @@ import { udpDnsPolicyWarnings } from './dnsTransport';
 import { resourceCompilationGraph, resourceDependencies } from './resources';
 import { compileCaptureRouting } from './capture';
 import { allOutboundNodes } from './nativePool';
-import { routingPaths, RoutingPathError } from './routingPaths';
+import { routingPaths, RoutingPathError, stockRoutingRules } from './routingPaths';
 import { LIMITS, CONFIG_LIMIT_LABEL, OUTBOUND_LIMIT_LABEL } from '../limits';
 import {
   compileFakeDnsPools,
@@ -358,7 +358,7 @@ export function compileXrayGraph(source: GraphState) {
   const applicationWarnings: Diagnostic[] = [];
   const captureAvailable = inputNodes.some((n) => n.data.kind === 'tun-inbound');
   const ordinaryAvailable = inputNodes.some((n) => n.data.kind !== 'tun-inbound');
-  const rules = paths.expand(
+  const decisions = paths.expand(
     filter,
     {},
     {
@@ -419,8 +419,19 @@ export function compileXrayGraph(source: GraphState) {
           ),
       },
     );
-    rules.unshift(...extra);
+    decisions.unshift(...extra);
   }
+  const config = patchProjection(
+    nativeJson(options.data),
+    meta.defaultsProjection,
+    coreProjection(graph.defaults!),
+  );
+  const routing = jsonRecord(config.routing) ? config.routing : {};
+  const rules = stockRoutingRules(
+    decisions,
+    nativeValue(routing, 'domainStrategy'),
+    outbounds[0]?.tag,
+  );
   const ruleTags = new Set<unknown>();
   for (const rule of rules)
     if (rule.ruleTag) {
@@ -476,15 +487,9 @@ export function compileXrayGraph(source: GraphState) {
         : projected;
     }
   }
-  const config = patchProjection(
-    nativeJson(options.data),
-    meta.defaultsProjection,
-    coreProjection(graph.defaults!),
-  );
   if (meta.inboundsPresent || inbounds.length) config.inbounds = inbounds;
   if (meta.outboundsPresent || outbounds.length || aliases.length)
     config.outbounds = [...outbounds, ...aliases];
-  const routing = jsonRecord(config.routing) ? config.routing : {};
   if (meta.rulesPresent || rules.length) routing.rules = rules;
   if (meta.balancersPresent || balancers.length) routing.balancers = balancers;
   if (meta.routingPresent || Object.keys(routing).length) config.routing = routing;
