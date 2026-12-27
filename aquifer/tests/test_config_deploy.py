@@ -491,16 +491,44 @@ class DeploymentTests(unittest.TestCase):
         self.assertEqual(self.target.read_bytes(), self.original)
         self.assertEqual(self.companion.read_bytes(), previous)
 
-    def test_external_companion_edit_during_failed_apply_preserves_both_for_review(self):
-        self.add_companion()
+    def test_external_companion_edit_cannot_block_native_recovery(self):
+        old = self.add_companion()
+        starts = []
         def restart(*args):
-            self.companion.write_bytes(b'{"external":true}')
-            raise RuntimeError('failed restart')
-        with patch.dict(self.ns, deploy_restart=restart), self.assertRaises(self.ns['ActionError']):
+            starts.append(self.target.read_bytes())
+            if len(starts) == 1:
+                self.companion.write_bytes(b'{"external":true}')
+                raise RuntimeError('failed restart')
+        with patch.dict(self.ns, deploy_restart=restart), self.assertRaises(self.ns['ActionError']) as failure:
             self.apply()
+        self.assertEqual(starts, [self.candidate, self.original])
+        self.assertEqual(failure.exception.code, 'CONFIG_RESTORED')
+        self.assertIn('Wayrill file', failure.exception.message)
         self.assertEqual(self.companion.read_bytes(), b'{"external":true}')
-        self.assertEqual(self.target.read_bytes(), self.candidate)
-        self.assertEqual((self.directory / 'config.backup').read_bytes(), self.original)
+        self.assertEqual(self.target.read_bytes(), self.original)
+        self.assertEqual((self.directory / 'wayrill.backup').read_bytes(), old)
+
+    def test_external_companion_conflict_survives_exhausted_restart_retries(self):
+        self.add_companion()
+        external = b'{"external":true}'
+        def restart(service):
+            if self.target.read_bytes() == self.candidate:
+                self.companion.write_bytes(external)
+            raise self.ns['ActionError']('CONFIG_RESTART', 'synthetic failure')
+
+        with patch.dict(self.ns, deploy_restart=restart, RESTORE_RETRY_DELAYS=(0,)):
+            with self.assertRaises(self.ns['ActionError']) as failure:
+                self.apply()
+            self.assertEqual(failure.exception.code, 'CONFIG_RESTART_PENDING')
+            self.assertIn('Wayrill file', self.state['message'])
+            self.ns['recover_config'](self.identifier, retry_restart=True)
+
+        result = json.loads((self.directory / 'state.json').read_text(encoding='utf-8'))
+        self.assertEqual(result['errorCode'], 'CONFIG_ROLLBACK')
+        self.assertIn('Wayrill file', result['message'])
+        self.assertIn('restarted', result['message'])
+        self.assertEqual(self.target.read_bytes(), self.original)
+        self.assertEqual(self.companion.read_bytes(), external)
 
     def test_merged_and_implicit_service_configs_are_rejected(self):
         for args in (['xray', 'run'], ['xray', '-c', 'a', '-c', 'b'], ['xray', '-confdir', '/etc/xray'], ['xray', '-c', 'stdin:']):

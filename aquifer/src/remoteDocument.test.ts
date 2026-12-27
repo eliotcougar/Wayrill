@@ -3,7 +3,12 @@ import { demoConfig, sharedUsersExample } from './demo';
 import { remoteView } from './remoteModel';
 import { compileRemote } from './remoteExport';
 import { createUserWorkspace, emptyLibrary } from './users/model';
-import { emptyLayout, restoreRemoteDocument, saveRemoteDocument } from './remoteDocument';
+import {
+  bindDocument,
+  emptyLayout,
+  restoreRemoteDocument,
+  saveRemoteDocument,
+} from './remoteDocument';
 
 describe('server companion documents', () => {
   it('restores edited positions, viewport and shared user-set identity on reconnection', () => {
@@ -31,6 +36,58 @@ describe('server companion documents', () => {
     expect(reconnected.layout.positions['native-in-0']).toEqual({ x: 642, y: 321 });
   });
 
+  it('recovers display identity only for unchanged, uniquely bound listeners', () => {
+    const source = JSON.stringify(sharedUsersExample);
+    const view = remoteView(source);
+    const users = createUserWorkspace(view.original, emptyLibrary());
+    users.sets[0].name = 'Studio';
+    const position = { x: 12, y: 34 };
+    const saved = saveRemoteDocument(view, users, {
+      positions: { 'native-in-0': position },
+      shown: [],
+    });
+    const bound = bindDocument(saved, '1'.repeat(64));
+    const reopen = (config: unknown) =>
+      restoreRemoteDocument(JSON.stringify(config), bound, '2'.repeat(64), emptyLibrary());
+    expect(() => restoreRemoteDocument(source, bound, '2'.repeat(64))).toThrow();
+    expect(restoreRemoteDocument(source, bound, '1'.repeat(64)).warning).toBe('');
+    const edited = { ...sharedUsersExample, log: { loglevel: 'debug' } };
+    const opened = reopen(edited);
+    expect(opened.users.sets[0].name).toEqual('Studio');
+    expect(opened.layout.positions['native-in-0']).toEqual(position);
+    expect(compileRemote(opened.view, opened.users).config).toEqual(edited);
+    const inbounds = [...edited.inbounds].reverse();
+    const moved = reopen({ ...edited, inbounds });
+    expect(moved.layout.positions).toEqual({ 'native-in-2': position });
+    expect(moved.users.sets[0].id).toBe(users.sets[0].id);
+    expect(compileRemote(moved.view, moved.users).config.inbounds).toEqual(inbounds);
+    expect(() => reopen({ ...edited, inbounds: [...edited.inbounds, edited.inbounds[0]] })).toThrow(
+      'Duplicate native inbound tag',
+    );
+    const changed = [
+      { ...edited.inbounds[0], settings: { clients: [], decryption: 'none' } },
+      ...edited.inbounds.slice(1),
+    ];
+    const reduced = reopen({ ...edited, inbounds: changed });
+    expect(reduced.users.sets.some((s) => s.name === 'Studio')).toBe(false);
+    expect(compileRemote(reduced.view, reduced.users).config.inbounds).toEqual(changed);
+  });
+
+  it('drops broken coordinates independently without losing a valid user set', () => {
+    const source = JSON.stringify(sharedUsersExample);
+    const view = remoteView(source);
+    const users = createUserWorkspace(view.original, emptyLibrary());
+    const saved = JSON.parse(saveRemoteDocument(view, users, emptyLayout()));
+    saved.layout = {
+      positions: { bad: { x: 'bad', y: 0 }, good: { x: 3, y: 4 } },
+      shown: [],
+      viewport: { x: 0, y: 0, zoom: 2 },
+    };
+    const opened = restoreRemoteDocument(source, JSON.stringify(saved));
+    expect(opened.users).toEqual(users);
+    expect(opened.layout).toEqual({ positions: { good: { x: 3, y: 4 } }, shown: [] });
+  });
+
   it('compares JSON structurally, keeping rule and outbound order significant', () => {
     const source = JSON.stringify(demoConfig);
     const view = remoteView(source);
@@ -50,7 +107,7 @@ describe('server companion documents', () => {
     ).toThrow('does not compile');
   });
 
-  it('rejects unsupported documents, corrupt graphs, bad bindings and invalid coordinates', () => {
+  it('rejects unsupported documents, corrupt graphs, and bad bindings', () => {
     const source = JSON.stringify(sharedUsersExample);
     const view = remoteView(source);
     const saved = saveRemoteDocument(
@@ -70,12 +127,6 @@ describe('server companion documents', () => {
       },
       (d: Record<string, unknown>) => {
         d.users = { sets: [], bindings: [{ set: 'missing', inbound: 0 }] };
-      },
-      (d: Record<string, unknown>) => {
-        d.layout = { positions: { node: { x: 'bad', y: 0 } }, shown: [] };
-      },
-      (d: Record<string, unknown>) => {
-        d.layout = { positions: {}, shown: [], viewport: { x: 0, y: 0, zoom: 200 } };
       },
     ]) {
       const document = JSON.parse(saved) as Record<string, unknown>;

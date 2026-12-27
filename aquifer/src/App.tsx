@@ -46,7 +46,7 @@ import { get } from './nativeProperties';
 import { compileRemote } from './remoteExport';
 import PrivateForwardingDialog from './PrivateForwardingDialog';
 import { addPrivateForwards } from './privateForwarding';
-import { saveRemoteDocument, type RemoteLayout } from './remoteDocument';
+import { bindDocument, saveRemoteDocument, type RemoteLayout } from './remoteDocument';
 import {
   bindTarget,
   confirmDeployment,
@@ -188,7 +188,7 @@ export default function App({
   const [busy, setBusy] = useState(''),
     [error, setError] = useState(''),
     [selected, setSelected] = useState('');
-  const [showConfig, setShowConfig] = useState(false),
+  const [showConfig, setShowConfig] = useState<false | 'native' | 'previous'>(false),
     [reveal, setReveal] = useState(false),
     [propertiesTab, setPropertiesTab] = useState<'properties' | 'json'>('properties');
   const [query, setQuery] = useState(''),
@@ -406,7 +406,7 @@ export default function App({
     setConfiguration(workspace);
     setFilesOpen(false);
     setNoticesOpen(notices);
-    setShowConfig(!!error);
+    setShowConfig(error ? 'native' : false);
     setError(error);
   };
   const cacheObserved = (server: SavedSession | undefined, result: ConfigSnapshot) => {
@@ -726,8 +726,12 @@ export default function App({
     }
   }, [snapshot]);
   const raw = showConfig ? sourceJson : node?.data.raw;
-  const visibleJson =
-    raw === undefined
+  const previous = showConfig === 'previous';
+  const visibleJson = previous
+    ? reveal
+      ? snapshot?.companion?.text
+      : 'This file can include credentials and disabled users. Reveal credentials to inspect its original text.'
+    : raw === undefined
       ? reveal
         ? snapshot?.text
         : 'Unable to parse this file. Reveal credentials to inspect its original text.'
@@ -783,9 +787,10 @@ export default function App({
     else if (view && nodeSettings(view, id) && discardInline()) setSettingsId(id);
     else selectNode(id);
   };
-  const openSource = () => {
+  const openSource = (file: 'native' | 'previous' = 'native') => {
     if (!discardInline()) return;
-    setShowConfig(true);
+    setReveal(false);
+    setShowConfig(file);
     setSelected('');
     setPropertiesVisible(true);
   };
@@ -1003,7 +1008,7 @@ export default function App({
             if (!propertiesVisible || discardInline()) setPropertiesVisible(!propertiesVisible);
           },
         },
-        { label: 'Source JSON…', disabled: blocked || !snapshot, action: openSource },
+        { label: 'Source JSON…', disabled: blocked || !snapshot, action: () => openSource() },
       ],
     },
     {
@@ -1432,6 +1437,15 @@ export default function App({
           )}
           {noticesOpen && notices.length > 0 && (
             <div className="import-notices">
+              {snapshot?.companion?.text && !documentSynced && (
+                <button
+                  type="button"
+                  className="secondary-button"
+                  onClick={() => openSource('previous')}
+                >
+                  Inspect previous Wayrill file
+                </button>
+              )}
               {notices.map((notice) => (
                 <p key={notice}>{notice}</p>
               ))}
@@ -1512,9 +1526,19 @@ export default function App({
             <header>
               <div>
                 <strong>
-                  {showConfig ? 'Source configuration' : (node?.data.title ?? 'Properties')}
+                  {previous
+                    ? 'Previous Wayrill file'
+                    : showConfig
+                      ? 'Source configuration'
+                      : (node?.data.title ?? 'Properties')}
                 </strong>
-                <span>{showConfig ? 'Original file · JSON / JSONC' : node?.data.subtitle}</span>
+                <span>
+                  {previous
+                    ? 'Read-only · JSON'
+                    : showConfig
+                      ? 'Original file · JSON / JSONC'
+                      : node?.data.subtitle}
+                </span>
               </div>
               <button
                 className="icon-button"
@@ -1800,7 +1824,7 @@ export default function App({
                 path:
                   snapshot.companion?.path ??
                   snapshot.path.replace(/\.[^/.]+$/, '') + '.wayrill.json',
-                text: documentText,
+                text: bindDocument(documentText, sha256),
                 sha256: wayrillSha256,
               },
             };

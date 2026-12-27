@@ -71,7 +71,8 @@ export function openConfiguration(source: ConfigurationSource, library: UserLibr
     let graph;
     if (typeof companion?.text === 'string') {
       try {
-        graph = restoreRemoteDocument(text, companion.text);
+        graph = restoreRemoteDocument(text, companion.text, source.snapshot.sha256, library);
+        warning = graph.warning;
       } catch (reason) {
         warning =
           'Wayrill file ignored: ' +
@@ -95,7 +96,7 @@ export function openConfiguration(source: ConfigurationSource, library: UserLibr
       settingsDirty: false,
       inlineDirty: false,
     };
-    workspace.documentSynced = !!graph;
+    workspace.documentSynced = !!graph && !warning;
     return { workspace, notices: !!warning || !!companion?.error, error: '' };
   } catch (reason) {
     return { workspace, notices: false, error: 'Graph conversion: ' + errorMessage(reason) };
@@ -136,17 +137,26 @@ export function confirmDeployment(
   if (!source?.server || snapshot.path !== source.snapshot.path)
     throw new Error('Deployment target changed.');
   const document = snapshot.companion?.text;
-  const users =
+  const restored =
     !submitted && document !== undefined
-      ? restoreRemoteDocument(snapshot.text, document).users
-      : submitted
-        ? draft.users
-        : null;
+      ? restoreRemoteDocument(snapshot.text, document, snapshot.sha256)
+      : null;
+  const submittedDraft = submitted ? draft : restored;
+  const users = submittedDraft?.users;
+  const baseline =
+    document !== undefined && submittedDraft?.view && users
+      ? saveRemoteDocument(
+          submittedDraft.view,
+          users,
+          submittedDraft.layout,
+          submittedDraft.forwarding,
+        )
+      : '';
   return {
     source: { ...source, snapshot },
     draft: {
       ...draft,
-      documentBaseline: document ?? '',
+      documentBaseline: baseline,
       usersBaseline: users ? stable(users) : draft.usersBaseline,
       settingsDirty: !submitted && draft.settingsDirty,
       inlineDirty: !submitted && draft.inlineDirty,

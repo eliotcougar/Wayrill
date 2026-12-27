@@ -421,27 +421,16 @@ def deploy_check_companion(plan):
     return data
 
 
-def deploy_companion_restore_check(journal, restored=False):
+def deploy_companion_restore(directory, journal, restored):
     companion = journal.get('companion')
     if not companion:
         return
     data, _ = deploy_companion_read(companion['target'])
-    allowed = (companion['sourceSha256'],) if restored else (companion['sourceSha256'], companion['configSha256'])
-    if deploy_optional_hash(data) not in allowed:
-        raise ActionError('CONFIG_ROLLBACK_CONFLICT', 'The Wayrill file changed outside Wayrill. Both backups were retained for review.')
-    if companion['sourceSha256'] is not None:
-        original, _ = deploy_read(os.path.dirname(journal['result']['backupPath']) + '/wayrill.backup')
-        if deploy_digest(original) != companion['sourceSha256']:
-            raise ActionError('CONFIG_BACKUP', 'The Wayrill backup failed its integrity check.')
-
-
-def deploy_companion_restore(directory, journal):
-    companion = journal.get('companion')
-    if not companion:
+    digest = deploy_optional_hash(data)
+    if digest == companion['sourceSha256']:
         return
-    data, _ = deploy_companion_read(companion['target'])
-    if deploy_optional_hash(data) == companion['sourceSha256']:
-        return
+    if restored or digest != companion['configSha256']:
+        raise ActionError('CONFIG_ROLLBACK_CONFLICT', 'The Wayrill file changed outside Aquifer.')
     if companion['sourceSha256'] is None:
         os.unlink(companion['target'])
         deploy_sync(os.path.dirname(companion['target']))
@@ -450,6 +439,17 @@ def deploy_companion_restore(directory, journal):
         if deploy_digest(original) != companion['sourceSha256']:
             raise ActionError('CONFIG_BACKUP', 'The Wayrill backup failed its integrity check.')
         deploy_replace(companion['target'], original, companion['metadata'])
+
+
+def restoration_message(journal, message):
+    if journal.get('companionConflict'):
+        return message + ' The Wayrill file could not be restored safely. Review the current file and retained backups before applying again.'
+    return message
+
+
+def restoration_failure(journal, error):
+    message = error.message if isinstance(error, ActionError) else 'Automatic restoration failed. The backup was retained.'
+    return restoration_message(journal, message)
 
 
 def validate_config(request):
@@ -471,6 +471,8 @@ def validate_config(request):
             raise ActionError('CONFIG_FILE', 'The Wayrill document exceeds 16 MiB.')
         try:
             document = json.loads(companion_data)
+            if 'nativeSha256' in document and document['nativeSha256'] != deploy_digest(data):
+                raise ValueError()
             if document['format'] != 'wayrill.remote' or document['version'] != 1 or not isinstance(document['graph'], dict):
                 raise ValueError()
         except (ValueError, KeyError, TypeError):
@@ -562,7 +564,6 @@ def deploy_restore(directory, journal, before_start=False):
     allowed = (journal['sourceSha256'],) if restored else (journal['sourceSha256'], journal['configSha256'])
     if os.path.realpath(journal['path']) != journal['target'] or current_hash not in allowed:
         raise ActionError('CONFIG_ROLLBACK_CONFLICT', 'The configuration changed outside Wayrill. It was left unchanged; restore the retained backup after reviewing the external changes.')
-    deploy_companion_restore_check(journal, restored)
     restart_needed = journal.get('restoreRestartRequired', journal.get('restartRequired', True))
     if not restored:
         original, _ = deploy_read(directory + '/config.backup')
@@ -570,7 +571,13 @@ def deploy_restore(directory, journal, before_start=False):
             raise ActionError('CONFIG_BACKUP', 'The saved backup failed its integrity check. Automatic restoration was stopped.')
         if current_hash != journal['sourceSha256']:
             deploy_replace(journal['target'], original, journal['metadata'])
-        deploy_companion_restore(directory, journal)
+    # Ownership of the native configuration was established independently.
+    # A changed/unreadable editor document must not strand Xray on bad bytes.
+    try:
+        deploy_companion_restore(directory, journal, restored)
+    except (ActionError, OSError):
+        journal['companionConflict'] = True
+    if not restored:
         restart_needed = restart_needed and (current_hash != journal['sourceSha256'] or journal['phase'] != 'prepared')
         journal.update(phase='file-restored', restoreRestartRequired=restart_needed)
         deploy_save(directory + '/deployment.json', journal)
@@ -658,20 +665,22 @@ def _recover_config(identifier, before_start):
                      percent=100 if committed else None, updatedAt=journal.get('committedAt', int(time.time())))
         state['configResult']['rollback'] = 'succeeded' if journal['phase'] == 'restored' else 'failed' if journal['phase'] == 'needs-attention' else 'not-needed'
         if journal['phase'] == 'restored':
-            state.update(stage='Previous configuration restored', message='The previous configuration was restored.', errorCode='CONFIG_RECOVERED')
+            state.update(stage='Previous configuration restored', message=restoration_message(journal, 'The previous configuration was restored.'), errorCode='CONFIG_RECOVERED')
+        elif journal['phase'] == 'needs-attention':
+            state.update(stage='Restoration needs attention', message=restoration_failure(journal, None), errorCode='CONFIG_ROLLBACK')
         deploy_save(directory + '/state.json', state)
         return
     try:
         deploy_restore(directory, journal, before_start)
-        state.update(stage='Previous configuration restored', message='The backup was restored before Xray startup.' if before_start else 'The apply worker stopped; its backup was restored and Xray is running.', errorCode='CONFIG_RECOVERED')
+        state.update(stage='Previous configuration restored', message=restoration_message(journal, 'The backup was restored before Xray startup.' if before_start else 'The apply worker stopped; its backup was restored and Xray is running.'), errorCode='CONFIG_RECOVERED')
         state['configResult']['rollback'] = 'succeeded'
     except Exception as error:
         if isinstance(error, ActionError) and error.code == 'CONFIG_RESTART_PENDING':
-            report_restart_pending(state, error)
+            report_restart_pending(state, journal, error)
             state['updatedAt'] = int(time.time())
             deploy_save(directory + '/state.json', state)
             return journal.get('restoreRetryAt', time.time())
-        state.update(stage='Restoration needs attention', message=error.message if isinstance(error, ActionError) else 'Automatic restoration failed. The backup was retained.', errorCode='CONFIG_ROLLBACK')
+        state.update(stage='Restoration needs attention', message=restoration_failure(journal, error), errorCode='CONFIG_ROLLBACK')
         state['configResult']['rollback'] = 'failed'
         journal['phase'] = 'needs-attention'
         deploy_save(directory + '/deployment.json', journal)
@@ -680,9 +689,9 @@ def _recover_config(identifier, before_start):
     deploy_disarm_boot_guard(identifier, journal['guardService'], reload=not before_start)
 
 
-def report_restart_pending(state, error):
+def report_restart_pending(state, journal, error):
     state.update(state='running', stage='Retrying Xray restart', percent=None,
-                 message=error.message, errorCode=error.code)
+                 message=restoration_failure(journal, error), errorCode=error.code)
     state['configResult']['rollback'] = 'pending'
 
 
@@ -792,14 +801,14 @@ def _apply_config(request, state, write):
             state['configResult']['rollback'] = 'succeeded'
         except Exception as rollback_error:
             if isinstance(rollback_error, ActionError) and rollback_error.code == 'CONFIG_RESTART_PENDING':
-                report_restart_pending(state, rollback_error)
+                report_restart_pending(state, journal, rollback_error)
                 write()
                 raise
             state['configResult']['rollback'] = 'failed'
             journal['phase'] = 'needs-attention'
             deploy_save(directory + '/deployment.json', journal)
-            raise ActionError('CONFIG_ROLLBACK', rollback_error.message if isinstance(rollback_error, ActionError) else 'Automatic restoration failed. The backup was retained.') from rollback_error
-        raise ActionError('CONFIG_RESTORED', 'Apply failed. The previous configuration was restored and Xray is running.') from error
+            raise ActionError('CONFIG_ROLLBACK', restoration_failure(journal, rollback_error)) from rollback_error
+        raise ActionError('CONFIG_RESTORED', restoration_message(journal, 'Apply failed. The previous configuration was restored and Xray is running.')) from error
     finally:
         if journal['phase'] in ('committed', 'restored', 'needs-attention', 'aborted') or not armed:
             deploy_disarm_boot_guard(request['id'], journal['guardService'])

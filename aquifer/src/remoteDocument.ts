@@ -1,9 +1,15 @@
 import type { Viewport, XYPosition } from '@xyflow/react';
 import { parseGraph, toDocument } from './graph/model';
-import { stringArray, jsonEqual, jsonRecord, parseXrayJson } from './graph/xrayJson';
+import { jsonEqual, jsonRecord, parseXrayJson } from './graph/xrayJson';
 import { compileRemote } from './remoteExport';
 import { remoteView, type RemoteView } from './remoteModel';
-import { emptyLibrary, parseUserLibrary, type UserWorkspace } from './users/model';
+import { recoverPresentation } from './remotePresentation';
+import {
+  emptyLibrary,
+  parseUserLibrary,
+  type UserLibrary,
+  type UserWorkspace,
+} from './users/model';
 import { parsePrivateForwarding, type PrivateForwarding } from './privateForwarding';
 
 export interface RemoteLayout {
@@ -41,7 +47,12 @@ export function saveRemoteDocument(
 }
 
 /** Never trust a companion until its executable graph reproduces the server file. */
-export function restoreRemoteDocument(source: string, text: string) {
+export function restoreRemoteDocument(
+  source: string,
+  text: string,
+  nativeSha256?: string,
+  library?: UserLibrary,
+) {
   if (new TextEncoder().encode(text).length > 16 * 1024 * 1024)
     throw new Error('The Wayrill file exceeds 16 MiB.');
   const raw = parseXrayJson(text);
@@ -51,8 +62,7 @@ export function restoreRemoteDocument(source: string, text: string) {
     raw.version !== 1 ||
     !jsonRecord(raw.users) ||
     !Array.isArray(raw.users.bindings) ||
-    raw.users.bindings.length > 10000 ||
-    !jsonRecord(raw.layout)
+    raw.users.bindings.length > 10000
   )
     throw new Error('Unsupported Wayrill Aquifer document.');
   const graph = parseGraph(JSON.stringify(raw.graph));
@@ -74,9 +84,37 @@ export function restoreRemoteDocument(source: string, text: string) {
   const forwarding =
     raw.privateForwarding === undefined ? undefined : parsePrivateForwarding(raw.privateForwarding);
   const result = compileRemote(view, users, forwarding);
-  if (result.errors.length || !jsonEqual(result.config, view.normalized))
+  if (result.errors.length)
     throw new Error('The saved graph does not compile to the current Xray configuration.');
-  const positions = raw.layout.positions;
+  const layout = readLayout(raw.layout);
+  if (
+    (raw.nativeSha256 !== undefined && raw.nativeSha256 !== nativeSha256) ||
+    !jsonEqual(result.config, view.normalized)
+  ) {
+    if (!library)
+      throw new Error('The saved graph does not compile to the current Xray configuration.');
+    const current = remoteView(source);
+    return {
+      view: current,
+      forwarding: undefined,
+      ...recoverPresentation(result.config, current.normalized, users, layout, library),
+      warning:
+        'The saved graph does not compile to the current Xray configuration. Loaded the native file and kept only verified labels and positions.',
+    };
+  }
+  return { view, users, layout, forwarding, warning: '' };
+}
+
+// Only the deployed copy is generation-bound. The editor compares unbound
+// documents so the server digest never counts as a local edit.
+export function bindDocument(text: string, nativeSha256: string) {
+  const document = parseXrayJson(text);
+  if (!jsonRecord(document)) throw new Error('Invalid Wayrill document.');
+  return JSON.stringify({ ...document, nativeSha256 }, null, 2);
+}
+
+function readLayout(raw: unknown): RemoteLayout {
+  if (!jsonRecord(raw)) return emptyLayout();
   const point = (v: unknown): v is XYPosition =>
     jsonRecord(v) &&
     typeof v.x === 'number' &&
@@ -85,32 +123,20 @@ export function restoreRemoteDocument(source: string, text: string) {
     typeof v.y === 'number' &&
     Number.isFinite(v.y) &&
     Math.abs(v.y) <= 1e7;
-  const validPositions = (data: unknown): data is Record<string, XYPosition> =>
-    jsonRecord(data) && Object.keys(data).length <= 1500 && Object.values(data).every(point);
-  if (
-    !validPositions(positions) ||
-    !stringArray(raw.layout.shown) ||
-    raw.layout.shown.length > 1500 ||
-    raw.layout.shown.some((v) => v.length > 128)
-  )
-    throw new Error('Invalid saved graph layout.');
-  const viewport = raw.layout.viewport;
+  const layout = emptyLayout();
+  if (jsonRecord(raw.positions) && Object.keys(raw.positions).length <= 1500)
+    layout.positions = Object.fromEntries(
+      Object.entries(raw.positions).flatMap(([key, value]) =>
+        point(value) ? [[key, { x: value.x, y: value.y }]] : [],
+      ),
+    );
+  if (Array.isArray(raw.shown) && raw.shown.length <= 1500)
+    layout.shown = raw.shown.filter(
+      (id: unknown): id is string => typeof id === 'string' && id.length <= 128,
+    );
+  const viewport = raw.viewport;
   const zoom = jsonRecord(viewport) ? viewport.zoom : undefined;
-  if (
-    viewport !== undefined &&
-    (!point(viewport) ||
-      typeof zoom !== 'number' ||
-      !Number.isFinite(zoom) ||
-      zoom < 0.12 ||
-      zoom > 1.6)
-  )
-    throw new Error('Invalid saved graph viewport.');
-  const layout: RemoteLayout = {
-    positions,
-    shown: raw.layout.shown,
-    ...(viewport && typeof zoom === 'number'
-      ? { viewport: { x: viewport.x, y: viewport.y, zoom } }
-      : {}),
-  };
-  return { view, users, layout, ...(forwarding ? { forwarding } : {}) };
+  if (point(viewport) && typeof zoom === 'number' && zoom >= 0.12 && zoom <= 1.6)
+    layout.viewport = { x: viewport.x, y: viewport.y, zoom };
+  return layout;
 }

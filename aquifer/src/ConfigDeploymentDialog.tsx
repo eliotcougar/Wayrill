@@ -8,7 +8,7 @@ import {
 } from './remoteClient';
 import { useServerJob } from './useServerJob';
 import ServerJobProgress from './ServerJobProgress';
-import { restoreRemoteDocument } from './remoteDocument';
+import { bindDocument, restoreRemoteDocument } from './remoteDocument';
 
 async function sha256(text: string) {
   const bytes = new Uint8Array(
@@ -115,10 +115,9 @@ export default function ConfigDeploymentDialog({
         expectedSha256 === receipt.installedSha256 &&
         (expectedWayrillSha256 ?? null) === installedCompanion;
       if (!alreadyRead && receipt.originalSha256 === expectedSha256) {
-        const [configHash, graphHash] = await Promise.all([
-          sha256(configText),
-          wayrillText === undefined ? Promise.resolve(null) : sha256(wayrillText),
-        ]);
+        const configHash = await sha256(configText);
+        const graphHash =
+          wayrillText === undefined ? null : await sha256(bindDocument(wayrillText, configHash));
         signal.throwIfAborted();
         if (
           configHash === receipt.installedSha256 &&
@@ -184,6 +183,9 @@ export default function ConfigDeploymentDialog({
     setError('');
     try {
       if (wayrillText !== undefined) restoreRemoteDocument(configText, wayrillText);
+      const document =
+        wayrillText === undefined ? undefined : bindDocument(wayrillText, await sha256(configText));
+      controller.signal.throwIfAborted();
       const result = await client.validateConfig(
         sessionId,
         {
@@ -191,8 +193,8 @@ export default function ConfigDeploymentDialog({
           service,
           expectedSha256,
           configText,
-          ...(wayrillText !== undefined
-            ? { wayrillText, expectedWayrillSha256: expectedWayrillSha256 ?? null }
+          ...(document !== undefined
+            ? { wayrillText: document, expectedWayrillSha256: expectedWayrillSha256 ?? null }
             : {}),
           stage: true,
         },
