@@ -3,7 +3,7 @@ use crate::display_names::DisplayNames;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
-    collections::{BTreeMap, BTreeSet, HashSet, VecDeque},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
@@ -28,22 +28,32 @@ fn printable(value: &str, max: usize) -> bool {
 pub fn validate_metadata(names: &DisplayNames, config: &Value) -> Result<()> {
     let rules = config["routing"]["rules"].as_array();
     let trails = names.routing.values().chain(names.routing_default.iter());
-    if names.routing.keys().any(|key| {
-        key.parse::<usize>()
-            .ok()
-            .is_none_or(|i| i.to_string() != *key || rules.is_none_or(|r| i >= r.len()))
-    }) || trails.clone().any(|trail| {
-        trail.is_empty()
-            || trail.len() > 128
-            || trail.iter().any(|h| {
-                !printable(&h.filter_id, 160)
-                    || !printable(&h.output_id, 160)
-                    || !printable(&h.rule, 160)
-                    || !printable(&h.output, 160)
-                    || h.rule_id.as_ref().is_some_and(|id| !printable(id, 160))
-            })
-    }) || serde_json::to_vec(&(&names.routing, &names.routing_default))
-        .map_or(true, |b| b.len() > 4 * 1024 * 1024)
+    let predicates = names.routing_predicates.as_ref();
+    if predicates.is_some_and(|map| {
+        map.values()
+            .any(|ids| ids.len() > 768 || ids.iter().any(|id| *id >= 768))
+    }) || names
+        .routing
+        .keys()
+        .chain(predicates.into_iter().flat_map(|map| map.keys()))
+        .any(|key| {
+            key.parse::<usize>()
+                .ok()
+                .is_none_or(|i| i.to_string() != *key || rules.is_none_or(|r| i >= r.len()))
+        })
+        || trails.clone().any(|trail| {
+            trail.is_empty()
+                || trail.len() > 128
+                || trail.iter().any(|h| {
+                    !printable(&h.filter_id, 160)
+                        || !printable(&h.output_id, 160)
+                        || !printable(&h.rule, 160)
+                        || !printable(&h.output, 160)
+                        || h.rule_id.as_ref().is_some_and(|id| !printable(id, 160))
+                })
+        })
+        || serde_json::to_vec(&(&names.routing, &names.routing_default, predicates))
+            .map_or(true, |b| b.len() > 4 * 1024 * 1024)
     {
         return Err(ApiError::new(
             "INVALID_PARAMS",
@@ -117,17 +127,10 @@ pub fn enable(config: &mut Value) {
     if !config["log"].is_object() {
         config["log"] = json!({});
     }
-    if config["log"]["loglevel"] != "debug" {
-        config["log"]["loglevel"] = json!("info");
-    }
     config["log"]["access"] = json!("none");
     config["log"]["error"] = json!("");
-    // The live decision ring needs the real destination. Privacy masking is a
-    // presentation/export concern; it cannot be undone after Xray formats a line.
-    config["log"].as_object_mut().unwrap().remove("maskAddress");
 }
-/// Read the required bits of the compiler's authenticated application user
-/// pattern. This also works for a saved graph restored by an installer upgrade.
+/// Compatibility for saved plans predating explicit predicate metadata.
 fn application_predicates(rule: &Value) -> Option<Vec<usize>> {
     let users = rule["user"].as_array().filter(|users| users.len() == 1)?;
     let pattern = users[0]
@@ -194,32 +197,33 @@ pub fn instrument(
     if !config["routing"]["rules"].is_array() {
         config["routing"]["rules"] = json!([]);
     }
-    // IPIfNonMatch must first exhaust the domain pass before resolving and
-    // retrying IP rules. A catch-all would suppress that second pass. Leave its
-    // implicit fallback unobserved rather than change the route to observe it.
-    let observe_default = !config["routing"]["domainStrategy"]
-        .as_str()
-        .is_some_and(|s| s.eq_ignore_ascii_case("IPIfNonMatch"));
-    if observe_default {
-        config["routing"]["rules"]
-            .as_array_mut()
-            .unwrap()
-            .push(json!({"type":"field", "network":"tcp,udp", "outboundTag":default}));
-    }
+    // The dispatcher reports a real implicit fallback with an empty tag.
+    // Never append a catch-all, which would suppress Xray's DNS retry.
+    let trail = names.routing_default.clone().unwrap_or_default();
+    session
+        .filters
+        .extend(trail.iter().map(|h| h.filter_id.clone()));
+    session.routes.insert(
+        String::new(),
+        Route {
+            index: config["routing"]["rules"].as_array()?.len(),
+            weight: serde_json::to_vec(&trail).map_or(0, |b| b.len()),
+            trail: Arc::new(trail),
+            target: default.clone(),
+            balanced: false,
+            shared: false,
+            application_predicates: Vec::new(),
+        },
+    );
     let rules = config["routing"]["rules"].as_array_mut()?;
     let mut used_tags: BTreeSet<String> = rules
         .iter()
         .filter_map(|r| r["ruleTag"].as_str().map(str::to_owned))
         .collect();
-    let last = rules.len().saturating_sub(1);
     let empty_trail = Vec::new();
     for (index, rule) in rules.iter_mut().enumerate() {
-        let trail = names.routing.get(&index.to_string()).or_else(|| {
-            (observe_default && index == last)
-                .then_some(names.routing_default.as_ref())
-                .flatten()
-        });
-        let trail = trail.unwrap_or(&empty_trail);
+        let key = index.to_string();
+        let trail = names.routing.get(&key).unwrap_or(&empty_trail);
         let target = rule["outboundTag"]
             .as_str()
             .or_else(|| rule["balancerTag"].as_str())
@@ -248,7 +252,11 @@ pub fn instrument(
                 balanced: rule["balancerTag"].is_string(),
                 weight: serde_json::to_vec(trail).map_or(0, |b| b.len()),
                 shared: false,
-                application_predicates: application_predicates(rule).unwrap_or_default(),
+                application_predicates: match &names.routing_predicates {
+                    Some(map) => map.get(&key).cloned(),
+                    None => application_predicates(rule),
+                }
+                .unwrap_or_default(),
             },
         );
     }
@@ -330,7 +338,6 @@ struct Row {
     source: &'static str,
     companion: Option<(Arc<str>, u16)>,
     application_match: Option<ApplicationMatch>,
-    event: Option<Arc<(u32, String)>>,
     weight: usize,
 }
 impl Row {
@@ -357,7 +364,7 @@ struct CompanionHop<'a> {
 struct State {
     session: Option<Session>,
     previous_sessions: VecDeque<Session>,
-    monitored: VecDeque<u64>,
+    dropped: u64,
     collecting: bool,
     sequence: u64,
     expired_through: u64,
@@ -369,7 +376,6 @@ struct State {
     known: BTreeMap<Arc<str>, Arc<Row>>,
     known_order: BTreeMap<u64, Arc<str>>,
     known_bytes: usize,
-    seen: HashSet<Arc<(u32, String)>>,
 }
 #[derive(Default)]
 pub struct Log {
@@ -378,12 +384,7 @@ pub struct Log {
 impl Log {
     pub fn begin(&self, session: Option<Session>) {
         let mut state = self.state.lock().unwrap();
-        if let Some(s) = &session {
-            state.monitored.push_back(s.generation);
-            if state.monitored.len() > 8 {
-                state.monitored.pop_front();
-            }
-        }
+        state.dropped = 0;
         state.previous_sessions.clear();
         state.collecting = session.is_some();
         state.session = session;
@@ -422,50 +423,75 @@ impl Log {
             session.revision = revision;
         }
     }
-    /// Consume monitored Info messages before the generic core-log event/tail.
-    /// Keep the actual selection made by the routing core.
+    pub fn consume(&self, generation: u64, origin: u32, input: impl std::io::Read) {
+        use std::io::{BufRead, BufReader, Read};
+        let mut input = BufReader::new(input);
+        let mut line = Vec::new();
+        loop {
+            line.clear();
+            if input
+                .by_ref()
+                .take(65536)
+                .read_until(b'\n', &mut line)
+                .is_err()
+                || !line.ends_with(b"\n")
+            {
+                break;
+            }
+            let Ok(record) = serde_json::from_slice::<WireDecision>(&line) else {
+                continue;
+            };
+            if record.v != 1 {
+                continue;
+            }
+            if record.dropped > 0 {
+                let mut state = self.state.lock().unwrap();
+                if state.collecting
+                    && state
+                        .session
+                        .as_ref()
+                        .is_some_and(|s| s.generation == generation)
+                {
+                    state.dropped = state.dropped.saturating_add(record.dropped);
+                }
+            }
+            if let Some(decision) = record.decode() {
+                self.record(generation, origin, "Xray", decision);
+            }
+        }
+    }
     #[cfg(test)]
     fn ingest(&self, generation: u64, text: &str) -> bool {
         self.ingest_from(generation, 0, "Xray", text)
     }
-    pub fn ingest_from(
-        &self,
-        generation: u64,
-        origin: u32,
-        source: &'static str,
-        text: &str,
-    ) -> bool {
-        if !is_info(text) {
+    #[cfg(test)]
+    fn ingest_from(&self, generation: u64, origin: u32, source: &'static str, text: &str) -> bool {
+        let Ok(record) = serde_json::from_str::<WireDecision>(text) else {
             return false;
+        };
+        if let Some(decision) = record.decode() {
+            self.record(generation, origin, source, decision);
         }
+        true
+    }
+    fn record(&self, generation: u64, origin: u32, source: &'static str, decision: Decision<'_>) {
         let mut state = self.state.lock().unwrap();
         if !state.collecting {
-            return state.monitored.contains(&generation);
+            return;
         }
-        let Some(decision) = decision(text) else {
-            return state.monitored.contains(&generation);
-        };
         let Some(session) = state
             .session
             .iter()
             .chain(state.previous_sessions.iter().rev())
             .find(|s| s.generation == generation && s.routes.contains_key(decision.tag))
         else {
-            return state.monitored.contains(&generation);
+            return;
         };
         let Some(route) = session.routes.get(decision.tag) else {
-            return true;
+            return;
         };
-        // Dedupe an exact logger observation, never a destination. Independent
-        // cores/connections and later dispatches must retain their own decisions.
-        let event = decision
-            .session_id
-            .map(|_| Arc::new((origin, text.trim_end().to_owned())));
-        if event
-            .as_ref()
-            .is_some_and(|event| state.seen.contains(event))
-        {
-            return true;
+        if decision.tag.is_empty() && decision.outbound != route.target {
+            return;
         }
         let source = if decision.shared { "ICS TUN" } else { source };
         let outbound = session.outbound_name(decision.outbound).to_owned();
@@ -499,7 +525,6 @@ impl Log {
             + outbound.len()
             + balancer.as_ref().map_or(0, String::len)
             + route.weight
-            + text.len()
             + application_bytes
             + 256;
         let row = Row {
@@ -522,12 +547,8 @@ impl Log {
             source,
             companion,
             application_match,
-            event,
             weight,
         };
-        if let Some(event) = &row.event {
-            state.seen.insert(event.clone());
-        }
         state.sequence = row.id;
         state.bytes += weight;
         let row = Arc::new(row);
@@ -552,14 +573,10 @@ impl Log {
             if let Some(old) = state.rows.pop_front() {
                 state.expired_through = state.expired_through.max(old.id);
                 state.bytes -= old.weight;
-                if let Some(event) = &old.event {
-                    state.seen.remove(event);
-                }
             } else {
                 break;
             }
         }
-        true
     }
     /// Decorative graph activity, using the existing bounded decision ring.
     /// No destinations, new log stream, draining cursor, or per-packet work.
@@ -616,6 +633,7 @@ impl Log {
         } else {
             "stopped"
         };
+        let dropped = state.dropped;
         let belongs = |row: &Row| row.trail.iter().position(|hop| hop.filter_id == filter);
         let rows: Vec<_> = state
             .rows
@@ -637,7 +655,7 @@ impl Log {
             }
             Some(item)
         }).collect();
-        json!({"instanceId":instance,"generation":generation,"revision":revision,"state":status,"capacity":PAGE,"rows":rows,
+        json!({"instanceId":instance,"generation":generation,"revision":revision,"state":status,"capacity":PAGE,"dropped":dropped,"rows":rows,
             "cursor":format!("{instance}:{sequence}"),"reset":after.is_none(),"oldestRetainedId":oldest.map(|id| id.to_string())})
     }
     /// Host destination correlation, never proof about a browser tab or socket.
@@ -719,10 +737,43 @@ impl Log {
             "timestampMs":now,"capacity":CAPACITY,"hosts":hosts})
     }
 }
-pub(crate) fn is_info(text: &str) -> bool {
-    wayrill_diagnostics::xray_level(text) == Some("info")
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct WireDecision {
+    v: u8,
+    rule: String,
+    outbound: String,
+    destination: String,
+    network: String,
+    connection: Option<u32>,
+    proof: Option<String>,
+    shared: bool,
+    dropped: u64,
 }
-pub(crate) struct Decision<'a> {
+impl WireDecision {
+    fn decode(&self) -> Option<Decision<'_>> {
+        if (!self.rule.is_empty() && !printable(&self.rule, 128))
+            || !printable(&self.outbound, 160)
+            || !printable(&self.destination, 1024)
+        {
+            return None;
+        }
+        Some(Decision {
+            tag: &self.rule,
+            outbound: &self.outbound,
+            destination: &self.destination,
+            transport: match self.network.as_str() {
+                "tcp" => "tcp",
+                "udp" => "udp",
+                _ => return None,
+            },
+            session_id: self.connection.filter(|id| *id != 0),
+            shared: self.shared,
+            application_proof: self.proof.as_deref().filter(|proof| proof.len() <= 4096),
+        })
+    }
+}
+struct Decision<'a> {
     tag: &'a str,
     outbound: &'a str,
     destination: &'a str,
@@ -731,62 +782,6 @@ pub(crate) struct Decision<'a> {
     application_proof: Option<&'a str>,
     shared: bool,
 }
-// Only the timestamp, severity and session may precede a dispatcher observation.
-fn dispatcher_message<'a>(text: &'a str, marker: &str) -> Option<(&'a str, &'a str)> {
-    let (prefix, message) = text.trim_end().split_once(marker)?;
-    (prefix.contains("[Info]")
-        && prefix
-            .chars()
-            .all(|c| c.is_ascii_digit() || "/:. []Info".contains(c)))
-    .then_some((prefix, message))
-}
-pub(crate) fn decision(text: &str) -> Option<Decision<'_>> {
-    let (prefix, message) = dispatcher_message(text, " app/dispatcher: Hit route rule: [")?;
-    let (tag, tail) = message.split_once("] so taking detour [")?;
-    let (outbound, tail) = tail.split_once("] for [")?;
-    let (target, application_proof) = match tail.rsplit_once("\twayrill-app=") {
-        Some((target, proof))
-            if proof.len() <= 4096 && proof.starts_with('{') && proof.ends_with('}') =>
-        {
-            (target, Some(proof))
-        }
-        _ => (tail, None),
-    };
-    let (target, shared) = target
-        .strip_suffix("\twayrill-ics")
-        .map_or((target, false), |s| (s, true));
-    let target = target.strip_suffix(']')?;
-    let (transport, destination) = if let Some(destination) = target.strip_prefix("tcp:") {
-        ("tcp", destination)
-    } else {
-        ("udp", target.strip_prefix("udp:")?)
-    };
-    if !tag.starts_with("wrr-")
-        || !printable(tag, 128)
-        || !printable(outbound, 160)
-        || !printable(destination, 1024)
-    {
-        return None;
-    }
-    let session_id = prefix.split_once("[Info]").and_then(|(_, rest)| {
-        rest.trim()
-            .strip_prefix('[')?
-            .strip_suffix(']')?
-            .parse::<u32>()
-            .ok()
-            .filter(|id| *id != 0)
-    });
-    Some(Decision {
-        tag,
-        outbound,
-        destination,
-        transport,
-        session_id,
-        application_proof,
-        shared,
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -805,10 +800,7 @@ mod tests {
             {"process":{"name":"other.exe","pid":55},"predicates":[1]},
             {"process":codex,"predicates":[2]}
         ]});
-        let with_proof = format!(
-            "{}\twayrill-app={proof}",
-            line(1, "tcp:example.org:443", "direct").trim_end()
-        );
+        let with_proof = json!({"v":1,"rule":"wrr-AQcA","outbound":"direct","network":"tcp","destination":"example.org:443","proof":proof.to_string()}).to_string();
         assert!(log.ingest_from(1, 20, "TUN", &with_proof));
         let snapshot = log.snapshot("parent", "test");
         assert_eq!(snapshot["rows"][0]["destination"], "example.org:443");
@@ -823,6 +815,18 @@ mod tests {
         log.begin(instrument(&mut config(), &names(), 1, 7));
         assert!(log.ingest_from(1, 21, "TUN", &with_proof));
         assert!(log.snapshot("parent", "test")["rows"][1]["applicationMatch"].is_null());
+        let mut explicit = names();
+        explicit.routing_predicates = Some(BTreeMap::from([("0".into(), vec![0, 2])]));
+        let mut plan = config();
+        plan["routing"]["rules"][0]["user"] = json!(["regexp:updated-format"]);
+        validate_metadata(&explicit, &plan).unwrap();
+        log.begin(instrument(&mut plan, &explicit, 1, 7));
+        let wire = with_proof;
+        log.consume(1, 22, format!("{wire}\n").as_bytes());
+        assert_eq!(
+            log.snapshot("parent", "test")["rows"][2]["applicationMatch"],
+            snapshot["rows"][0]["applicationMatch"]
+        );
     }
     #[test]
     fn graph_activity_is_bounded_ephemeral_and_scoped_to_the_active_rules() {
@@ -835,10 +839,7 @@ mod tests {
         log.begin(instrument(&mut config.clone(), &names(), 1, 7));
         let first = line(1, "tcp:example.org:443", "direct");
         log.ingest(1, &first);
-        log.ingest(1, &first); // Exact duplicate reports are not new matches.
-        let other = first
-            .replace("wrr-AQcA", "wrr-AQcB")
-            .replace("[345]", "[346]");
+        let other = first.replace("wrr-AQcA", "wrr-AQcB").replace("345", "346");
         log.ingest(1, &other);
         let now = Instant::now();
         let expected = json!([{"index":0,"matches":1},{"index":1,"matches":1}]);
@@ -885,8 +886,8 @@ mod tests {
                 let session = instrument(&mut config, &metadata, 1, 7).unwrap();
                 assert_eq!(config["routing"]["rules"].as_array().unwrap().len(), 1);
                 assert_eq!(config["routing"]["rules"][0]["outboundTag"], "ip-match");
-                assert!(session.routes.values().all(|route| route.trail.is_empty()));
-                assert!(session.filters.is_empty());
+                assert!(session.routes["wrr-AQcA"].trail.is_empty());
+                assert_eq!(session.filters.is_empty(), !with_default_metadata);
             }
         }
         let mut scripted =
@@ -938,8 +939,8 @@ mod tests {
         let names = DisplayNames::default();
         log.begin(instrument(&mut simple, &names, 1, 7));
         assert!(saved.get("routing").is_none());
-        assert_eq!(simple["routing"]["rules"][0]["outboundTag"], "direct");
-        log.ingest(1, &line(1, "tcp:example.org:443", "direct"));
+        assert_eq!(simple["routing"]["rules"], json!([]));
+        log.consume(1, 100, b"{\"v\":1,\"network\":\"tcp\",\"destination\":\"example.org:443\",\"outbound\":\"direct\"}\n".as_slice());
         let hosts = BTreeSet::from(["example.org".into()]);
         let snapshot = log.companion(&hosts, "instance", crate::traffic::timestamp_ms());
         assert_eq!(snapshot["state"], "collecting");
@@ -1189,8 +1190,7 @@ mod tests {
         );
     }
     #[test]
-    fn preserves_distinct_connections_and_cores_to_one_destination_but_deduplicates_exact_observations(
-    ) {
+    fn preserves_distinct_connections_and_cores_to_one_destination() {
         let log = Log::default();
         let mut config = config();
         config["routing"]["rules"]
@@ -1204,10 +1204,7 @@ mod tests {
         names.routing.insert("1".into(), later);
         log.begin(instrument(&mut config, &names, 1, 7));
         let first = line(1, "tcp:mtalk.google.com:5228", "direct");
-        let second = first
-            .replace("[345]", "[678]")
-            .replace("wrr-AQcA", "wrr-AQcB");
-        log.ingest_from(1, 100, "TUN", &first);
+        let second = first.replace("345", "678").replace("wrr-AQcA", "wrr-AQcB");
         log.ingest_from(1, 100, "TUN", &first);
         log.ingest_from(1, 100, "TUN", &second);
         log.ingest_from(1, 200, "Xray", &first);
@@ -1220,7 +1217,7 @@ mod tests {
         assert_eq!(snapshot["rows"][0]["transport"], "tcp");
         assert_eq!(snapshot["rows"][2]["source"], "Xray");
         // A later dispatch on one session is not an exact duplicate.
-        log.ingest_from(1, 100, "TUN", &first.replace("02.123", "03.123"));
+        log.ingest_from(1, 100, "TUN", &first);
         assert_eq!(
             log.snapshot("parent", "test")["rows"]
                 .as_array()
@@ -1230,10 +1227,10 @@ mod tests {
         );
     }
     #[test]
-    fn duplicate_index_expires_with_the_bounded_ring_and_absent_session_ids_are_not_conflated() {
+    fn absent_session_ids_are_not_conflated() {
         let log = Log::default();
         log.begin(instrument(&mut config(), &names(), 1, 7));
-        let no_id = line(1, "udp:no-id.example:53", "direct").replace(" [345]", "");
+        let no_id = line(1, "udp:no-id.example:53", "direct").replace("345", "0");
         log.ingest_from(1, 100, "Xray", &no_id);
         log.ingest_from(1, 100, "Xray", &no_id);
         assert_eq!(
@@ -1244,17 +1241,6 @@ mod tests {
             2
         );
         assert!(log.snapshot("parent", "test")["rows"][0]["connectionId"].is_null());
-        for i in 0..CAPACITY + 10 {
-            log.ingest_from(
-                1,
-                100,
-                "Xray",
-                &line(1, &format!("udp:host{i}.example:53"), "direct"),
-            );
-        }
-        let state = log.state.lock().unwrap();
-        assert!(state.seen.len() <= CAPACITY);
-        assert_eq!(state.seen.len(), state.rows.len());
     }
     #[test]
     fn shared_ipv6_alias_keeps_the_original_filter_decision() {
@@ -1266,7 +1252,7 @@ mod tests {
             1,
             100,
             "TUN",
-            &line(1, "tcp:[2001:db8::1]:443", "wi6-A").replace("[wrr-AQcA]", "[wrr-AQcA-ics6]")
+            &line(1, "tcp:[2001:db8::1]:443", "wi6-A").replace("wrr-AQcA", "wrr-AQcA-ics6")
         ));
         let rows = log.snapshot("parent", "test");
         assert_eq!(rows["rows"].as_array().unwrap().len(), 1);
@@ -1287,7 +1273,8 @@ mod tests {
     fn line(generation: u64, destination: &str, outbound: &str) -> String {
         let revision = if generation == 2 { 8 } else { 7 };
         let tag = format!("wrr-{}", crate::tags::sequence(&[generation, revision, 0]));
-        format!("2026/10/13 12:01:02.123 [Info] [345] app/dispatcher: Hit route rule: [{tag}] so taking detour [{outbound}] for [{destination}]\r\n")
+        let (network, destination) = destination.split_once(':').unwrap();
+        json!({"v":1,"rule":tag,"outbound":outbound,"network":network,"destination":destination,"connection":345}).to_string()
     }
     #[test]
     fn actual_decision_retains_every_filter() {
@@ -1320,11 +1307,8 @@ mod tests {
             json!({"domain":["domain:example.org"],"balancerTag":"group"});
         log.begin(instrument(&mut config, &names, 1, 7));
 
-        let shared = |outbound| {
-            format!(
-                "{}\twayrill-ics",
-                line(1, "tcp:example.org:443", outbound).trim_end()
-            )
+        let shared = |outbound: &str| {
+            json!({"v":1,"rule":"wrr-AQcA","outbound":outbound,"network":"tcp","destination":"example.org:443","shared":true}).to_string()
         };
         log.ingest_from(1, 201, "Xray", &shared("member"));
         let before = log.snapshot("parent", "test");
@@ -1352,30 +1336,53 @@ mod tests {
         assert_eq!(restarted["rows"], snapshot["rows"]);
     }
     #[test]
-    fn instrumentation_does_not_change_author_profile_and_fallback_is_last() {
+    fn private_decisions_distinguish_fallback_drop_reports_and_obsolete_cores() {
+        let log = Log::default();
+        let mut meta = names();
+        meta.routing_default = meta.routing.get("0").cloned();
+        log.begin(instrument(&mut ip_retry_config(), &meta, 1, 7));
+        let input=concat!(
+            r#"{"v":1,"network":"tcp","destination":"fallback.test:443","outbound":"default-block","dropped":2}"#, "\n",
+            r#"{"v":1,"dropped":5}"#, "\n",
+            r#"{"v":2,"network":"tcp","destination":"future.test:443","outbound":"default-block","dropped":55}"#, "\n",
+            r#"{"v":1,"network":"tcp","destination":"wrong.test:443","outbound":"other"}"#, "\n",
+            "bad line\n",
+            r#"{"v":1,"network":"tcp","destination":"partial.test:443","outbound":"default-block"}"#
+        ).as_bytes();
+        log.consume(0, 100, input);
+        log.consume(1, 100, input);
+        let page = log.snapshot("parent", "test");
+        assert_eq!(page["dropped"], 7);
+        assert_eq!(page["rows"].as_array().unwrap().len(), 1);
+        assert_eq!(page["rows"][0]["destination"], "fallback.test:443");
+        log.stop();
+        log.consume(1, 100, input);
+        assert_eq!(log.snapshot("parent", "test")["dropped"], 7);
+    }
+    #[test]
+    fn instrumentation_keeps_fallback_implicit() {
         let mut config = config();
         let original = config.clone();
         let mut names = names();
         names.routing_default = names.routing.get("0").cloned();
         let session = instrument(&mut config, &names, 8, 12).unwrap();
         assert_eq!(original["routing"]["rules"][0]["ruleTag"], "original");
-        assert_eq!(config["routing"]["rules"].as_array().unwrap().len(), 2);
-        assert_eq!(config["routing"]["rules"][1]["outboundTag"], "direct");
-        assert_eq!(config["routing"]["rules"][1]["network"], "tcp,udp");
+        assert_eq!(config["routing"]["rules"].as_array().unwrap().len(), 1);
+        assert_eq!(session.routes[""].target, "direct");
         assert_eq!(session.routes.len(), 2);
         enable(&mut config);
-        assert_eq!(config["log"]["loglevel"], "info");
+        assert_eq!(config["log"]["loglevel"], original["log"]["loglevel"]);
         config["log"]["loglevel"] = json!("debug");
         enable(&mut config);
         assert_eq!(config["log"]["loglevel"], "debug");
     }
     #[test]
-    fn live_telemetry_removes_irreversible_address_masking_from_runtime_only() {
+    fn live_telemetry_preserves_address_masking() {
         for mask in ["quarter", "half", "full"] {
             let saved = json!({"log":{"maskAddress":mask,"loglevel":"warning"}});
             let mut runtime = saved.clone();
             enable(&mut runtime);
-            assert!(runtime["log"].get("maskAddress").is_none());
+            assert_eq!(runtime["log"]["maskAddress"], mask);
             assert_eq!(saved["log"]["maskAddress"], mask);
             assert_eq!(runtime["log"]["access"], "none");
             assert_eq!(runtime["log"]["error"], "");
@@ -1392,7 +1399,7 @@ mod tests {
         assert_eq!(config["routing"]["rules"][0]["ruleTag"], "wrr-AQEA-1");
         assert!(session.routes.contains_key("wrr-AQEA-1"));
         assert_eq!(config["routing"]["rules"][1]["ruleTag"], "wrr-AQEB");
-        assert_eq!(config["routing"]["rules"][2]["ruleTag"], "wrr-AQEC");
+        assert_eq!(session.routes[""].index, 2);
     }
     #[test]
     #[cfg(feature = "core-integration")]
@@ -1490,15 +1497,14 @@ mod tests {
         log.begin(instrument(&mut config(), &names(), 1, 7));
         for bad in [
             line(1, "tcp:bad\n.example:443", "direct"),
-            line(1, "tcp:bad.example:443", "direct").replace("app/dispatcher:", "proxy/vless:"),
+            line(1, "tcp:bad.example:443", "direct").replace("tcp", "unknown"),
             line(2, "tcp:wrong.example:443", "direct"),
             line(1, &format!("tcp:{}:443", "x".repeat(1025)), "direct"),
-            "[Info] proxy/socks: account secret-password".into(),
         ] {
             assert!(log.ingest(1, &bad));
         }
         assert_eq!(log.snapshot("parent", "test")["rows"], json!([]));
-        assert!(!log.ingest(1, "[Warning] cannot connect"));
+        assert!(!log.ingest(1, "[Info] proxy/socks: account secret-password"));
         assert!(!log.ingest(
             1,
             "2026/10/13 12:01:02 [Warning] failed target contains [Info]"

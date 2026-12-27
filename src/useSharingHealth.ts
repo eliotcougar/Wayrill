@@ -111,7 +111,7 @@ export default function useSharingHealth() {
     }
     const read = async () => {
       try {
-        const result = await serviceCall<Health>('tun.sharing.health');
+        const result = await serviceCall('tun.sharing.health');
         if (!cancelled) finish(checked(state, result));
       } catch (reason) {
         if (cancelled) return;
@@ -151,7 +151,7 @@ export default function useSharingHealth() {
     const { session, routeOnly } = state.health;
     setState({ phase: 'repairing', routeOnly });
     try {
-      const result = await serviceCall<Health>('tun.sharing.repair', {
+      const result = await serviceCall('tun.sharing.repair', {
         expectedSession: session,
         routeOnly,
       });

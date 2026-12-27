@@ -5,7 +5,7 @@ import {
   processMaskPattern,
   parseApplicationSelectors,
 } from './applications';
-import { compileCaptureRouting } from './capture';
+import { compileRouting } from './capture';
 import { makeNode } from './catalog';
 import { intersectPredicates } from './routingPaths';
 import type { GraphState } from './types';
@@ -41,7 +41,7 @@ it('rejects invalid selector paths and enhanced application conditions outside c
   ).toThrow(/absolute/);
   const graph: GraphState = { name: 'None', nodes: [], edges: [] };
   expect(() =>
-    compileCaptureRouting(graph, { routing: { rules: [{ _wayrillApplications: ['[]'] }] } }),
+    compileRouting(graph, {}, [{ fields: { _wayrillApplications: ['[]'] } }], true),
   ).toThrow(/TUN/);
 });
 
@@ -62,7 +62,12 @@ function captureBridge(rules: Record<string, unknown>[]) {
     inbounds: [{ tag: 'tun-inbound' }, { tag: 'ordinary' }],
     routing: { rules },
   };
-  const plan = compileCaptureRouting(graph, config)!;
+  const plan = compileRouting(
+    graph,
+    config,
+    rules.map((fields) => ({ fields })),
+    true,
+  ).capture!;
   return { rules: config.routing.rules, plan };
 }
 it.each(['service', 'package'] as const)(

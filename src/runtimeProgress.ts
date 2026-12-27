@@ -63,7 +63,8 @@ export const runtimeCommands = {
   'traffic.reset': undefined,
   'tun.adapters.set': undefined,
   'tun.adapters.remove': undefined,
-} as const satisfies Record<string, RuntimeOperation | undefined>;
+} as const satisfies Record<import('./serviceMethods').RoutingMethod, RuntimeOperation> &
+  Record<string, RuntimeOperation | undefined>;
 export type RuntimeCommand = keyof typeof runtimeCommands;
 const titles: Record<RuntimeOperation, string> = {
   start: 'Starting networking',

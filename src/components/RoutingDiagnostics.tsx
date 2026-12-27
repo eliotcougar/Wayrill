@@ -112,9 +112,7 @@ function useDiagnosticJob(request: typeof serviceCall, tickets: boolean) {
     try {
       if (tickets) {
         try {
-          job.selector = await interruptible(signal, () =>
-            request<{ ticket: string }>('routing.diagnosticPrepare'),
-          );
+          job.selector = await interruptible(signal, () => request('routing.diagnosticPrepare'));
         } catch (error) {
           if (!serviceCode(error, 'METHOD_NOT_FOUND')) throw error;
         }

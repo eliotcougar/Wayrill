@@ -31,9 +31,10 @@ fn preparation_lifetime(method: &str) -> Duration {
 }
 
 fn tracks_routing(method: &str) -> bool {
-    use CommandKind::*;
-    let kind = CommandKind::from(method);
-    configuration_write(kind) || matches!(kind, Start | Restart | Stop)
+    matches!(
+        wayrill_protocol::command_policy(method),
+        Some((_, wayrill_protocol::Delivery::Routing))
+    )
 }
 
 #[derive(Deserialize)]

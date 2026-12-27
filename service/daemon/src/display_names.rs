@@ -20,7 +20,50 @@ pub struct DisplayNames {
         skip_serializing_if = "Option::is_none"
     )]
     pub routing_default: Option<Vec<crate::routing_log::Hop>>,
+    #[serde(
+        default,
+        rename = "routingPredicates",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub routing_predicates: Option<BTreeMap<String, Vec<usize>>>,
 }
+// Older services allow new profile fields, but reject new keys inside
+// displayNames. Keep the strict IPC shape separate from the on-disk envelope.
+pub(super) mod saved {
+    use super::{BTreeMap, DisplayNames};
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    #[derive(Default, Serialize, Deserialize)]
+    #[serde(default, rename_all = "camelCase")]
+    struct Labels {
+        display_names: DisplayNames,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        routing_predicates: Option<BTreeMap<String, Vec<usize>>>,
+    }
+
+    pub fn serialize<S: Serializer>(
+        names: &DisplayNames,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        let mut display_names = names.clone();
+        Labels {
+            routing_predicates: display_names.routing_predicates.take(),
+            display_names,
+        }
+        .serialize(serializer)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<DisplayNames, D::Error> {
+        let mut labels = Labels::deserialize(deserializer)?;
+        if let Some(predicates) = labels.routing_predicates {
+            labels.display_names.routing_predicates = Some(predicates);
+        }
+        Ok(labels.display_names)
+    }
+}
+
 impl DisplayNames {
     pub fn validate(&self, config: &Value) -> Result<()> {
         let outputs: std::collections::HashSet<_> = config["outbounds"]

@@ -11,6 +11,8 @@ import {
   routingBaseConfig,
 } from '../test/routingScenarios';
 import { compileRuntimeGraph } from './runtime';
+import { routingPaths } from './routingPaths';
+import { emitRouting } from './routingTrace';
 import { createTrafficExample } from './example';
 import { enableDefaults } from './defaults';
 import { makeNode } from './catalog';
@@ -139,6 +141,34 @@ it('retries only the unmatched filter and retains its own fallback on DNS failur
       },
     ]),
   ).toEqual([['block', 'block', 'direct', 'preferred']]);
+
+  // Both the web branch and an explicit catch-all enter the same child.
+  // Transport each rule separately to break all shared object identities.
+  const explicit = readRuleTable(root.data.settings);
+  explicit.rules.push({ ...row('all', {}, 'preferred'), matchAll: true });
+  Object.assign(root.data.settings, tableSettings(explicit));
+  const expanded = routingPaths(graph).expand(
+    root,
+    { inboundTag: ['local-socks'] },
+    {
+      input: { nodeId: 'socks', port: 'data' },
+      terminal: (node) => ({ outboundTag: node.data.settings.tag }),
+    },
+  );
+  const copied = expanded.map((rule) => structuredClone(rule));
+  const strategy = 'IPIfNonMatch';
+  const projected = emitRouting(copied, strategy);
+  expect(projected).toEqual(emitRouting(expanded, strategy));
+  const probes = [443, 80].flatMap((port) =>
+    ['parent.test', 'child.test', 'unknown.test'].map((name) => flow(name, port)),
+  );
+  const expected = ['preferred', 'direct', 'preferred', 'preferred', 'direct', 'preferred'];
+  expect(
+    testRoutes('explicit-shared-child', [
+      { routing: { domainStrategy: strategy, rules: projected.fields }, flows: probes, answers },
+      { routing: compileRuntimeGraph(graph).config.routing, flows: probes, answers },
+    ]),
+  ).toEqual([expected, expected]);
 });
 
 it('routes v2rayN profiles using their own match semantics and final outbound', () => {

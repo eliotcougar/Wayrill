@@ -7,7 +7,7 @@ export default function WindowsProxyScope({
 }: {
   row: CaptureSettingsRow;
   busy: boolean;
-  run: (method: string, params: Record<string, unknown>) => Promise<void>;
+  run: (method: 'system.capture.setScope', params: Record<string, unknown>) => Promise<void>;
 }) {
   return (
     <>

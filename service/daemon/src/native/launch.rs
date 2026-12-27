@@ -25,7 +25,9 @@ pub(crate) enum Role<'a> {
     Diagnose {
         assets: &'a Path,
     },
-    Validate,
+    Validate {
+        assets: &'a Path,
+    },
     Standalone,
     Routing {
         assets: &'a Path,
@@ -110,7 +112,10 @@ impl<'a> Role<'a> {
                 assets,
                 ..worker("wayrill-diagnose", Reply(256 * MIB))
             },
-            Self::Validate => worker("run -test -format json -config stdin:", Core),
+            Self::Validate { assets } => Launch {
+                assets,
+                ..worker("run -test -format json -config stdin:", Core)
+            },
             Self::Standalone => xray(),
             Self::Routing {
                 assets,

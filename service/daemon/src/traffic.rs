@@ -114,7 +114,6 @@ const READ_BUDGET: Duration = Duration::from_millis(800);
 pub struct Bridge {
     endpoint: MetricsEndpoint,
     pub config: Arc<Value>,
-    pub control_rule: Value,
     outbound_sources: Arc<crate::loopback::CounterSources>,
 }
 
@@ -184,11 +183,10 @@ impl Bridge {
         run["routing"]["rules"]
             .as_array_mut()
             .unwrap()
-            .insert(0, control_rule.clone());
+            .insert(0, control_rule);
         Ok(Self {
             endpoint: MetricsEndpoint { address, password },
             config: Arc::new(run),
-            control_rule,
             outbound_sources: Arc::default(),
         })
     }

@@ -38,10 +38,9 @@ export function SharingRecovery({
     setBusy(true);
     setError('');
     try {
-      await serviceCall(
-        `tun.sharing.${mode}`,
-        mode === 'keep' ? { expectedVersion: sharing.version } : {},
-      );
+      if (mode === 'keep')
+        await serviceCall('tun.sharing.keep', { expectedVersion: sharing.version });
+      else await serviceCall('tun.sharing.restore');
       refresh();
     } catch (e) {
       setError(errorText(e));

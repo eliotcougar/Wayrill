@@ -59,9 +59,7 @@ export interface GlobalDefaults {
   settings: Record<string, SettingValue>;
 }
 export type PoolGraphLink = { id: string; target?: string };
-export interface GraphState {
-  /** Pool editor history only. The Pool stores these links beside its graph document. */
-  poolLayerLinks?: PoolGraphLink[];
+interface GraphContent {
   /** Identifies the enrollment that supplied the managed routing graph. */
   poolId?: string;
   /** Published settings for this revision. Local defaults remain editable and intact. */
@@ -75,13 +73,34 @@ export interface GraphState {
   /** Workspace quick-switch target; never an Xray setting. */
   mainOutboundId?: string;
   name: string;
-  nodes: RuleNode[];
-  edges: RuleEdge[];
   viewport?: Viewport;
   defaults?: GlobalDefaults;
   xray?: XrayGraphMetadata;
 }
-export interface GraphDocument extends GraphState {
+export interface GraphState extends GraphContent {
+  /** Pool editor history only. The Pool stores these links beside its graph document. */
+  poolLayerLinks?: PoolGraphLink[];
+  nodes: RuleNode[];
+  edges: RuleEdge[];
+}
+
+/** Only portable state goes on the wire. Canvas selection and compiler hints stay local. */
+export interface GraphDocument extends GraphContent {
+  nodes: (Pick<RuleNode, 'id' | 'type' | 'position'> & {
+    data: Pick<
+      RuleNodeData,
+      | 'kind'
+      | 'label'
+      | 'description'
+      | 'settings'
+      | 'enabled'
+      | 'overrides'
+      | 'native'
+      | 'stashLink'
+      | 'poolOutbound'
+    >;
+  })[];
+  edges: Pick<RuleEdge, 'id' | 'source' | 'target' | 'sourceHandle' | 'targetHandle'>[];
   format: 'wayrill.graph';
   version: 2;
 }

@@ -26,7 +26,7 @@ that a fix has landed in the bundled base.
 | X10 | Reopen TUN without reapplying owned Windows settings | Worker | Private service-authorized reuse flag and native setup bypass |
 | X11 | Real, upstream-bound ICMP echo through TUN | Worker | Private Windows implementation and packet-stack hooks |
 | X12 | Routing-control and FakeDNS authority commands | Worker | App-owned commands. Routing updates use existing upstream gRPC |
-| X13 | Shared-client routing observations | Worker | Adds a source marker to the dispatcher decision |
+| X13 | [Routing decisions](../../service/xray-patches/routing-decisions.patch) | Shared | Sends selected routes and implicit defaults to the service over a bounded, one-way pipe. The worker identifies shared clients and supplies process evidence. |
 | X14 | uTLS handshake deadline | Shared | Uses the implementation from unmerged [#7427](https://github.com/XTLS/Xray-core/pull/7427) |
 | X15 | Per-destination UDP routing with route-scoped FullCone | Worker | Adapts [#7346](https://github.com/XTLS/Xray-core/pull/7346) to the attributed Wayrill dispatcher |
 | X16 | DNS resolver attempt counters | Shared | Uses the existing stats manager and metrics handler. The query counter is a private hook. |
@@ -35,6 +35,12 @@ that a fix has landed in the bundled base.
 | X19 | Recovery after a Windows TUN read failure | Worker | Connects unexpected reader termination to Wayrill's existing worker supervision |
 | X20 | Host and ICS packet transport and adapter helpers | Worker | One restricted routing instance, with Wintun ownership isolated in a separate job |
 | X21 | TCP dial lifetime | Worker | Stop abandoned dispatches and avoid redialing the same literal Direct peer |
+
+Each pipe belongs to one core generation. Version 1 carries the selected outbound,
+destination and rule tag. An empty rule denotes the implicit default. A decision
+records the dispatch, not whether the remote peer answered. A slow reader can
+lose observations, and the next record reports the number missed. Routing never
+waits for the reader. Application proof stays out of ordinary logs.
 
 ### IP retries in chained filters
 

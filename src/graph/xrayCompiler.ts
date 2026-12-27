@@ -7,16 +7,15 @@ import {
 import { uniqueDiagnostics } from '@wayrill/core/graphDiagnostics';
 import { parseListenEndpoint } from '@wayrill/core/addressValidation';
 import { settingText } from '@wayrill/core/settings';
-import { sharedConfigRules, icsNodeProblems, sharedRuleVariants } from './internetSharing';
+import { icsNodeProblems, sharedRuleVariants } from './internetSharing';
 import { compileNatRouting } from './natRouting';
 import { listenerProblem, listenerEndpointsConflict } from './listeners';
 import { isDisabledInbound } from './inboundState';
 import { udpDnsPolicyWarnings } from './dnsTransport';
 import { resourceCompilationGraph, resourceDependencies } from './resources';
-import { compileCaptureRouting } from './capture';
+import { compileRouting } from './capture';
 import { allOutboundNodes } from './nativePool';
 import { routingPaths, RoutingPathError } from './routingPaths';
-import { markIPFallbacks } from './routingTrace';
 import { LIMITS, CONFIG_LIMIT_LABEL, OUTBOUND_LIMIT_LABEL } from '../limits';
 import {
   compileFakeDnsPools,
@@ -62,7 +61,6 @@ import {
   nativeProblems,
 } from './xrayNodes';
 import {
-  requireRecord,
   requireRecords,
   parseJsonObject,
   checkJson,
@@ -457,7 +455,7 @@ export function compileXrayGraph(
     rules.unshift(...extra);
   }
   const ruleTags = new Set<unknown>();
-  for (const rule of rules)
+  for (const { fields: rule } of rules)
     if (rule.ruleTag) {
       if (ruleTags.has(rule.ruleTag))
         throw new Error(
@@ -529,7 +527,7 @@ export function compileXrayGraph(
   if (meta.outboundsPresent || outbounds.length || aliases.length)
     config.outbounds = [...outbounds, ...aliases];
   const routing = jsonRecord(config.routing) ? config.routing : {};
-  if (meta.rulesPresent || rules.length) routing.rules = rules;
+  if (meta.rulesPresent || rules.length || expansion.rules.length) routing.rules = [];
   if (meta.balancersPresent || balancers.length) routing.balancers = balancers;
   if (meta.routingPresent || Object.keys(routing).length) config.routing = routing;
   Object.assign(config, observation);
@@ -564,21 +562,21 @@ export function compileXrayGraph(
   const fakeIssues = fakeDnsConfigProblems(config);
   const fakeError = fakeIssues.find((i) => i.severity === 'error');
   if (fakeError) throw new Error(fakeError.message);
-  if (expansion.rules.length) {
-    const routing = requireRecord(config.routing);
-    routing.rules = [...expansion.rules, ...requireRecords(routing.rules ?? [])];
-  }
-  sharedConfigRules(graph, config);
-  const capture = compileCaptureRouting(graph, config);
-  if (runtimeNat) markIPFallbacks(routing);
+  const { capture, activityInputs, traces, routingPredicates, trafficRuleCount } = compileRouting(
+    graph,
+    config,
+    [...expansion.rules.map((fields) => ({ fields })), ...rules],
+    runtimeNat,
+  );
   checkJson(config);
   if (new TextEncoder().encode(JSON.stringify(config)).length > LIMITS.configBytes)
     throw new Error(`The exported configuration exceeds ${CONFIG_LIMIT_LABEL}.`);
   if (outbounds.length + aliases.length > LIMITS.maxOutbounds)
     throw new Error(`The service supports at most ${OUTBOUND_LIMIT_LABEL} outbounds.`);
   return {
+    activityInputs,
     displayNames: {
-      ...displayNames(graph, config, policyNames),
+      ...displayNames(graph, config, policyNames, traces, routingPredicates),
       ...(paths.defaultTrace?.length ? { routingDefault: paths.defaultTrace } : {}),
     },
     config,
@@ -593,7 +591,7 @@ export function compileXrayGraph(
           port: Number(i.port ?? 0),
         })),
       outboundCount: requireRecords(config.outbounds ?? []).length,
-      trafficRuleCount: requireRecords(requireRecord(config.routing ?? {}).rules ?? []).length,
+      trafficRuleCount,
       dnsServerCount: dnsServers,
     },
     warnings: uniqueDiagnostics([

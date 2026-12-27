@@ -1,18 +1,13 @@
 import { uniqueDiagnostics } from '@wayrill/core/graphDiagnostics';
 import { settingText } from '@wayrill/core/settings';
 import { effectivePoolApplications } from './applications';
-import {
-  sharedRuleVariants,
-  sharedFilterSources,
-  sharedConfigRules,
-  icsNodeProblems,
-} from './internetSharing';
+import { sharedRuleVariants, sharedFilterSources, icsNodeProblems } from './internetSharing';
 import { parseJson } from './xrayJson';
 import { isGeneratedTag } from './tags';
 import { enabledInboundGraph, isDisabledInbound, isGraphInbound } from './inboundState';
 import { listenerProblem, listenerEndpointsConflict } from './listeners';
 import { resourceCompilationGraph, resourcePlans, type ResourceFilePlan } from './resources';
-import { captureReachableFilters, compileCaptureRouting, type CapturePlan } from './capture';
+import { captureReachableFilters, compileRouting, type CapturePlan } from './capture';
 import { routingPaths } from './routingPaths';
 import { LIMITS, CONFIG_LIMIT_LABEL, OUTBOUND_LIMIT_LABEL } from '../limits';
 import {
@@ -28,7 +23,7 @@ import { getDefinition } from './catalog';
 import { isNativeDnsHandler } from './dns';
 import { compileDnsGraph } from './dnsCompilation';
 import { inboundPreview, isInboundKind, listenerEndpointKeys, inboundPreFilters } from './inbounds';
-import { diagnoseGraph, parseGraph, serializeGraph } from './model';
+import { diagnoseGraph, validatedGraph } from './model';
 import { runtimeOutboundBundle } from './xrayCompiler';
 import { isXrayOutbound } from './xrayNodes';
 import { expandCompositeOutbounds, compositeDiagnostics } from './composites';
@@ -38,8 +33,8 @@ import { captureRuleVariants, hasCaptureOnlyApplications, type TableRule } from 
 import { effectiveDefaults, factoryDefaults } from './defaults';
 import { udpListenerEnvironment } from './udpListeners';
 import type { Diagnostic, GraphState, RuleNode } from './types';
-import { getRoutingInput, markIPFallbacks, type RoutingInput } from './routingTrace';
-import { jsonRecord } from './xrayJson';
+import type { CompiledRule, RoutingInput } from './routingTrace';
+import { stringArray } from './xrayJson';
 
 export interface RuntimeCompilation {
   /** Editor-only provenance, retained across analysis-worker structured cloning. */
@@ -64,7 +59,7 @@ export interface RuntimeCompilation {
 export function compileRuntimeGraph(source: GraphState): RuntimeCompilation {
   if (source.nodes.some((node) => node.data.kind === 'inbound-placeholder'))
     throw new Error('Assign local inbounds to the Pool placeholders before running this graph.');
-  const saved = parseGraph(serializeGraph(source));
+  const saved = validatedGraph(source);
   const parsed = saved.xray ? saved : enabledInboundGraph(saved);
   return sharingIntent(saved, {
     ...compileResolvedRuntimeGraph(resourceCompilationGraph(parsed)),
@@ -86,16 +81,7 @@ export function compileResolvedRuntimeGraph(
   source: GraphState,
   generated = false,
 ): RuntimeCompilation {
-  const result = sharingIntent(source, compileActiveRuntimeGraph(source, generated));
-  const routing = result.config.routing;
-  if (jsonRecord(routing) && Array.isArray(routing.rules)) {
-    result.activityInputs = {};
-    routing.rules.forEach((rule: unknown, index: number) => {
-      const input = jsonRecord(rule) ? getRoutingInput(rule) : undefined;
-      if (input) result.activityInputs![index] = input;
-    });
-  }
-  return result;
+  return sharingIntent(source, compileActiveRuntimeGraph(source, generated));
 }
 function compileActiveRuntimeGraph(source: GraphState, generated: boolean): RuntimeCompilation {
   const active = enabledInboundGraph(source);
@@ -213,7 +199,11 @@ function compileActiveRuntimeGraph(source: GraphState, generated: boolean): Runt
       );
     return { outboundTag: String(node.data.settings.tag) };
   };
-  const rules: Record<string, unknown>[] = [...expansion.rules, ...(dns?.routing.rules ?? [])];
+  const rules: CompiledRule[] = expansion.rules.map((fields) => ({ fields }));
+  for (const fields of dns?.routing.rules ?? []) {
+    const tag = stringArray(fields.inboundTag) ? fields.inboundTag[0] : undefined;
+    rules.push({ fields, input: tag ? dns?.queryInputs?.[tag] : undefined });
+  }
   const paths = routingPaths(graph, rules.length);
   rules.push(...compileNatRouting(graph, paths, terminal, warnings));
   const captureFilters = captureReachableFilters(graph);
@@ -315,7 +305,7 @@ function compileActiveRuntimeGraph(source: GraphState, generated: boolean): Runt
       ...(configured('routingDomainStrategy')
         ? { domainStrategy: defaults.routingDomainStrategy }
         : {}),
-      rules,
+      rules: [],
       ...(policies.balancers.length ? { balancers: policies.balancers } : {}),
     },
     ...policies.observation,
@@ -337,15 +327,19 @@ function compileActiveRuntimeGraph(source: GraphState, generated: boolean): Runt
     if (issue.severity === 'error') throw new Error(issue.message);
     warnings.push(issue);
   }
-  sharedConfigRules(graph, config);
-  const capture = compileCaptureRouting(graph, config);
-  markIPFallbacks(config.routing);
+  const { capture, activityInputs, traces, routingPredicates, trafficRuleCount } = compileRouting(
+    graph,
+    config,
+    rules,
+    true,
+  );
   if (new TextEncoder().encode(JSON.stringify(config)).length > LIMITS.configBytes)
     throw new Error(
       `The compiled configuration exceeds the service limit of ${CONFIG_LIMIT_LABEL}.`,
     );
   return {
-    displayNames: displayNames(graph, config, policies.displayNames),
+    activityInputs,
+    displayNames: displayNames(graph, config, policies.displayNames, traces, routingPredicates),
     resolverActivity: dns?.resolverActivity,
     config,
     capture,
@@ -359,7 +353,7 @@ function compileActiveRuntimeGraph(source: GraphState, generated: boolean): Runt
           port: Number(i.port),
         })),
       outboundCount: config.outbounds.length,
-      trafficRuleCount: (config.routing as { rules: unknown[] }).rules.length,
+      trafficRuleCount,
       dnsServerCount: dns?.dns.servers.length ?? 0,
     },
     warnings: uniqueDiagnostics(warnings),

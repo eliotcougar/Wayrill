@@ -144,7 +144,7 @@ pub(super) struct Pending {
     connection: Connection,
     source_digest: String,
     config_hash: String,
-    // Older receipts and deliveries that reuse running routes have no activation.
+    // Only pre-identity journals predicted a revision.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     activation_revision: Option<u64>,
     stash: String,
@@ -155,9 +155,13 @@ pub(super) struct Pending {
 
 impl Pending {
     fn matches(&self, applied: &Applied) -> bool {
-        self.activation_revision
-            .is_none_or(|revision| revision == applied.revision)
-            && self.config_hash == applied.hash
+        self.connection.verified_source.as_ref().map_or_else(
+            || {
+                self.activation_revision
+                    .is_none_or(|revision| revision == applied.revision)
+            },
+            |source| *source == applied.source_hash,
+        ) && self.config_hash == applied.hash
             && self.source_digest == digest(&applied.graph)
     }
 }
@@ -559,10 +563,6 @@ impl Check<'_> {
         mode: Mode,
         delivery: Delivery,
     ) -> Result<()> {
-        let mut routing = controller(self.kernel)?;
-        worker::check(self.stop, self.shutdown)?;
-        let observed = routing.subscription_profile();
-        snapshot.recheck(&observed, mode)?;
         let Delivery {
             mut pending,
             graph,
@@ -577,11 +577,21 @@ impl Check<'_> {
                 .applied
                 .as_ref()
                 .is_some_and(|a| a.graph == graph && a.hash == pending.config_hash);
-        if !already_applied {
-            // Re-enrolling can require starting the *same* graph. Its previous
-            // revision (or a rollback of it) must not confirm a failed start.
-            pending.activation_revision = Some(crate::kernel::advance_revision(observed.revision)?);
-        }
+        // A new seal distinguishes a successful re-enrollment from the
+        // identical routes that were present before a failed start.
+        let source = if already_applied {
+            None
+        } else {
+            Some(crate::kernel::ProtectedGraph::seal(&graph)?)
+        };
+        let mut routing = controller(self.kernel)?;
+        worker::check(self.stop, self.shutdown)?;
+        let observed = routing.subscription_profile();
+        snapshot.recheck(&observed, mode)?;
+        pending.connection.verified_source = source
+            .as_ref()
+            .map(|s| s.identity().to_owned())
+            .or_else(|| observed.source_hash.clone());
         routing.install_pool_resources(&config, files, self.stop)?;
         worker::check(self.stop, self.shutdown)?;
         let mut next = self.current.clone();
@@ -590,29 +600,28 @@ impl Check<'_> {
 
         // From here on, reconcile even on cancellation or failed activation.
         // A checkpoint still awaiting recovery leaves the journal in place.
-        let result = if already_applied {
-            Ok(())
-        } else {
+        let result = if let Some(source) = source {
             let start = observed.wants_running
                 || observed.running
                 || matches!(mode, Mode::Enroll { start: true });
-            routing
-                .handle(
-                    if start {
-                        "config.applyAndStart"
-                    } else {
-                        "config.apply"
-                    },
-                    json!({
-                        "config": config, "capture": capture, "displayNames": display_names,
-                        "sourceGraph": graph, "expectedRevision": observed.revision,
-                    }),
-                )
-                .map(|_| ())
+            routing.apply_pool(
+                start,
+                json!({
+                    "config": config, "capture": capture, "displayNames": display_names,
+                    "expectedRevision": observed.revision,
+                }),
+                source,
+            )
+        } else {
+            Ok(())
         };
         drop(routing);
         let reconciled = finish_pending(self.kernel, manager, self.stop, self.shutdown);
-        result.and(reconciled)
+        result?;
+        if !reconciled? {
+            return Err(error("The applied graph changed before this Pool delivery was confirmed. Check for updates again."));
+        }
+        Ok(())
     }
 }
 
@@ -731,15 +740,16 @@ pub(super) fn finish_pending(
     manager: &Manager,
     stop: &AtomicBool,
     shutdown: &AtomicBool,
-) -> Result<()> {
+) -> Result<bool> {
     let current = manager.state.lock().unwrap().library.clone();
     let mut next = (*current).clone();
     let Some(mut pending) = next.pool_pending.take() else {
-        return Ok(());
+        return Ok(false);
     };
     let mut routing = controller(kernel)?;
     let Some(applied) = routing.pool_source()?.filter(|a| pending.matches(a)) else {
-        return manager.commit(next);
+        manager.commit(next)?;
+        return Ok(false);
     };
     pending.connection.verified_source = Some(applied.source_hash.clone());
     if pending.base_version != Some(current.version) {
@@ -757,7 +767,8 @@ pub(super) fn finish_pending(
         require_same_source(&routing, &applied)?;
         next.pool = Some(pending.connection);
         next.applied = Some(applied);
-        return worker::accept(manager, next, stash, []);
+        worker::accept(manager, next, stash, [])?;
+        return Ok(true);
     }
     next.applied = Some(applied);
     next.pool = Some(pending.connection);
@@ -767,7 +778,8 @@ pub(super) fn finish_pending(
         .version
         .checked_add(1)
         .ok_or_else(|| error("Stash version exhausted."))?;
-    manager.commit(next)
+    manager.commit(next)?;
+    Ok(true)
 }
 
 fn require_same_source(routing: &Kernel, applied: &Applied) -> Result<()> {
@@ -848,6 +860,28 @@ mod tests {
         applied.revision += 1;
         assert!(reopened.matches(&applied));
         applied.revision += 1;
+        assert!(!reopened.matches(&applied));
+
+        // A fresh seal proves the save, even when a healthy runtime is reused
+        // and the cleartext graph is byte-identical to the previous one.
+        let graph = r#"{"format":"wayrill.graph","version":2}"#;
+        let original = crate::kernel::ProtectedGraph::seal(graph).unwrap();
+        let replacement = crate::kernel::ProtectedGraph::seal(graph).unwrap();
+        applied.graph = graph.to_owned();
+        applied.source_hash = original.identity().to_owned();
+        pending.source_digest = digest(graph);
+        pending.activation_revision = None;
+        pending.connection.verified_source = Some(replacement.identity().to_owned());
+        let reopened: Pending =
+            serde_json::from_slice(&serde_json::to_vec(&pending).unwrap()).unwrap();
+        assert!(!reopened.matches(&applied));
+        applied.source_hash = replacement.identity().to_owned();
+        assert!(reopened.matches(&applied));
+        applied.hash = "other config".into();
+        assert!(!reopened.matches(&applied));
+        applied.hash = "config".into();
+        applied.revision += 1;
+        applied.source_hash = original.identity().to_owned();
         assert!(!reopened.matches(&applied));
     }
 }

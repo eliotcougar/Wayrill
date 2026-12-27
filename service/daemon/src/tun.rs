@@ -16,7 +16,6 @@ mod forwarding;
 mod inventory;
 use inventory::{alias_luid, interface_error, luid_id, Adapters, Interface};
 pub(crate) mod keeper;
-pub(crate) mod live;
 pub(crate) mod network;
 mod notifications;
 pub(crate) mod protection;
@@ -1211,7 +1210,6 @@ pub struct Plan {
     resolver_auth: Option<String>,
     applications: Option<Value>,
     sharing_options: Option<sharing::Options>,
-    pub routing_aliases: RoutingAliases,
     network_key: Value,
 }
 impl Plan {
@@ -1348,7 +1346,6 @@ fn prepare_sources(
     prepare_transport(&mut main, input, uplink, &loopback_interface()?)?;
     let primary = packet_inbound(&mut main, input, uplink, shared_only)?;
     let mut secondary = None;
-    let mut routing_aliases = Vec::new();
     if let (Some(options), Some((shared, upstream))) = (options, &sources.shared) {
         if !shared_only {
             secondary = Some(packet_inbound(&mut main, shared, upstream, true)?);
@@ -1367,15 +1364,6 @@ fn prepare_sources(
                 }
                 outbound["streamSettings"]["sockopt"]["interface"] = json!(upstream);
             }
-        }
-        if options.ipv6 {
-            let (mut rules, aliases) = shared_ipv6_rules(config, options)?;
-            let main_rules = main["routing"]["rules"]
-                .as_array_mut()
-                .ok_or_else(|| invalid("Shared IPv6 requires routing rules."))?;
-            rules.append(main_rules);
-            *main_rules = rules;
-            routing_aliases = aliases;
         }
     }
     let applications = (!shared_only).then(|| {
@@ -1413,7 +1401,6 @@ fn prepare_sources(
         resolver_auth,
         applications,
         sharing_options: options.cloned(),
-        routing_aliases,
         network_key: update::network_key(config, capture),
     }))
 }
@@ -1521,6 +1508,41 @@ pub(crate) fn client_ipv6_settings(settings: &Value) -> Result<bool> {
             matches!(ip, IpAddr::V6(v) if !v.is_unicast_link_local() && !v.is_loopback() && !v.is_unspecified() && !v.is_multicast())
         }))
 }
+/// Detach the replaceable table before allocating any private listeners.
+/// Forwarded IPv6 and its log aliases belong to the same rule generation.
+pub(crate) fn take_routes(
+    config: &mut Value,
+    capture: Option<&crate::capture::Plan>,
+    session: Option<&mut crate::routing_log::Session>,
+) -> Result<Vec<Value>> {
+    validate(config)?;
+    let mut rules = Vec::new();
+    if let Some(options) = capture
+        .and_then(|p| p.tun_sharing.as_ref())
+        .filter(|s| s.ipv6)
+    {
+        if !config["routing"]["rules"].is_array() {
+            return Err(invalid("Shared IPv6 requires routing rules."));
+        }
+        let (shared, aliases) = shared_ipv6_rules(config, options)?;
+        if let Some(session) = session {
+            session.include_shared_aliases(&aliases);
+        }
+        rules = shared;
+    }
+    if let Some(authored) = config
+        .get_mut("routing")
+        .and_then(|routing| routing.get_mut("rules"))
+        .and_then(Value::as_array_mut)
+    {
+        if rules.is_empty() {
+            return Ok(std::mem::take(authored));
+        }
+        rules.append(authored);
+    }
+    Ok(rules)
+}
+
 // Forwarded IPv6 arrives on the host adapter. Project the shared rules into
 // that inbound with the original targets, including the selected balancer.
 fn shared_ipv6_rules(
@@ -1754,17 +1776,22 @@ impl Manager {
             self.sharing.inspect()
         }
     }
-    pub fn sharing_health(&mut self, repair: Option<sharing::Repair>) -> Result<Value> {
-        let keeper = self.keeper.as_mut().ok_or_else(|| {
+    fn sharing_owner(&mut self) -> Result<&mut keeper::Client> {
+        self.keeper.as_mut().ok_or_else(|| {
             ApiError::new(
                 "ICS_INACTIVE",
                 "Start routing with ICS TUN before checking Internet sharing.",
             )
-        })?;
-        match repair {
-            Some(request) => keeper.call("repair", json!(request)),
-            None => keeper.call("health", json!({})),
-        }
+        })
+    }
+    pub fn sharing_health(&mut self) -> Result<Value> {
+        self.sharing_owner()?.call("health", json!({}))
+    }
+    pub fn begin_repair(&mut self, request: sharing::Repair) -> Result<keeper::Exchange> {
+        self.sharing_owner()?.begin("repair", json!(request), None)
+    }
+    pub fn finish_repair(&mut self, observation: keeper::Observation) -> Result<Value> {
+        self.sharing_owner()?.finish(observation)
     }
     // Before replacing a running graph, automatic selection reuses its known
     // physical uplink instead of mistaking our own active split routes for it.
@@ -2278,7 +2305,12 @@ impl Manager {
         Ok(())
     }
     pub fn poll(&mut self) -> Result<()> {
-        if self.sharing_poll.elapsed() >= Duration::from_secs(2) {
+        if self.sharing_poll.elapsed() >= Duration::from_secs(2)
+            && !self
+                .keeper
+                .as_ref()
+                .is_some_and(keeper::Client::awaiting_reply)
+        {
             if let Some(keeper) = &mut self.keeper {
                 keeper.call("status", json!({}))?;
             } else {
@@ -2720,6 +2752,20 @@ mod shared_ipv6_tests {
         assert_eq!(rules[0]["sourceIP"].as_array().unwrap().len(), 1);
         assert_eq!(rules[0]["balancerTag"], "shared-group");
         assert_eq!(rules[1]["outboundTag"], "default");
+        let capture = crate::capture::Plan {
+            version: 2,
+            inputs: vec![],
+            tun_sharing: Some(options),
+            sharing_disabled: false,
+        };
+        let mut authored = config.clone();
+        let projected = take_routes(&mut authored, Some(&capture), None).unwrap();
+        assert_eq!(projected[..2], rules);
+        assert_eq!(
+            projected[2..],
+            config["routing"]["rules"].as_array().unwrap()[..]
+        );
+        assert_eq!(authored["routing"]["rules"], json!([]));
     }
     fn host() -> Value {
         json!({"inbounds":[{"tag":"host","protocol":"tun","settings":{"gateway":["fd90::1/64"],"autoSystemRoutingTable":["::/1","8000::/1"],"mtu":1420}}],"outbounds":[{"tag":"default","protocol":"blackhole"}]})

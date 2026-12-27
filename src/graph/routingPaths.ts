@@ -1,11 +1,6 @@
 import { RoutingPathAnalysis, RoutingPathError } from '@wayrill/core/routingPaths';
 import { intersectPredicates as intersect } from '@wayrill/core/routingPredicates';
-import {
-  setRoutingInput,
-  setRoutingTrace,
-  type RoutingHop,
-  type RoutingInput,
-} from './routingTrace';
+import type { CompiledRule, RoutingHop, RoutingInput } from './routingTrace';
 import { LIMITS } from '../limits';
 import { readRuleTable, routingRuleVariants, RuleFieldError, type TableRule } from './rules';
 import { jsonArray } from './xrayJson';
@@ -35,6 +30,9 @@ export function routingPaths(graph: GraphState, initialRules = 0) {
   };
   // One compiler invocation can enter the same filter through many branches.
   const tables = new Map<RuleNode, ReturnType<typeof readRuleTable>>();
+  // Allocate at entry. A shared filter can be reached through several parents.
+  // Zero is reserved for fall-through. Explicit catch-all rules get ordinary IDs.
+  let nextDecision = 1;
   let visits = 0,
     emitted = initialRules;
   const analysis = new RoutingPathAnalysis(LIMITS.maxPredicateTerms);
@@ -53,8 +51,8 @@ export function routingPaths(graph: GraphState, initialRules = 0) {
       defaultType?: boolean;
       onRule?: (node: RuleNode, row: TableRule, fields: Fields) => void;
     },
-  ): Fields[] {
-    const rules: Fields[] = [],
+  ): CompiledRule[] {
+    const rules: CompiledRule[] = [],
       active = new Set<string>();
     const visit = (
       node: RuleNode,
@@ -62,6 +60,7 @@ export function routingPaths(graph: GraphState, initialRules = 0) {
       root = false,
       entering = 'inbound scope',
       trail: RoutingHop[] = [],
+      decisions: number[] = [nextDecision++],
     ) => {
       if (++visits > LIMITS.maxPathVisits)
         throw new RoutingPathError(
@@ -78,16 +77,16 @@ export function routingPaths(graph: GraphState, initialRules = 0) {
             node.id,
             `${node.data.label}: expanded routing exceeds ${LIMITS.maxRoutingRules} rules.`,
           );
-        rules.push(
-          setRoutingTrace(
-            {
-              ...(options.defaultType === false ? {} : { type: 'field' }),
-              ...guard,
-              ...options.terminal(node),
-            },
-            trail,
-          ),
-        );
+        rules.push({
+          fields: {
+            ...(options.defaultType === false ? {} : { type: 'field' }),
+            ...guard,
+            ...options.terminal(node),
+          },
+          input: options.input,
+          trail,
+          path: options.tunAmbiguity || !trail.length ? undefined : decisions,
+        });
         return;
       }
       if (active.has(node.id))
@@ -116,16 +115,16 @@ export function routingPaths(graph: GraphState, initialRules = 0) {
             false,
             `${node.data.label} / Ambiguous TUN ownership`,
             [...trail, hop],
+            decisions,
           );
         } else {
           if (++emitted > LIMITS.maxRoutingRules)
             throw new RoutingPathError(node.id, 'Ambiguous TUN routing exceeds the rule limit.');
-          rules.push(
-            setRoutingTrace(
-              { type: 'field', ...guard, outboundTag: options.tunAmbiguity.blockTag },
-              [...trail, hop],
-            ),
-          );
+          rules.push({
+            fields: { type: 'field', ...guard, outboundTag: options.tunAmbiguity.blockTag },
+            input: options.input,
+            trail: [...trail, hop],
+          });
         }
         active.delete(node.id);
         return;
@@ -157,10 +156,17 @@ export function routingPaths(graph: GraphState, initialRules = 0) {
           (intersection, fields) => {
             options.onRule?.(node, row, fields);
             const output = table.outputs.find((o) => o.id === row.output)?.name ?? row.output;
-            visit(child, intersection, false, `${node.data.label} / ${row.name} → ${output}`, [
-              ...trail,
-              { filterId: node.id, ruleId: row.id, rule: row.name, outputId: row.output, output },
-            ]);
+            visit(
+              child,
+              intersection,
+              false,
+              `${node.data.label} / ${row.name} → ${output}`,
+              [
+                ...trail,
+                { filterId: node.id, ruleId: row.id, rule: row.name, outputId: row.output, output },
+              ],
+              [...decisions, nextDecision++],
+            );
           },
         );
         if (row.matchAll) {
@@ -186,11 +192,12 @@ export function routingPaths(graph: GraphState, initialRules = 0) {
                 table.defaultOutput,
             },
           ],
+          [...decisions, 0],
         );
       active.delete(node.id);
     };
     visit(start, scope, true);
-    return rules.map((rule) => setRoutingInput(rule, options.input));
+    return rules;
   }
   return {
     connected,

@@ -16,7 +16,9 @@ use std::{
 use wayrill_diagnostics::timestamp_ms as now;
 use wayrill_protocol::{params, ApiError, Result};
 pub(crate) mod dat;
+mod view;
 pub(crate) use dat::fields;
+pub(crate) use view::View;
 pub const MAX: usize = 128 * 1024 * 1024;
 const MAX_BATCH: usize = 256 * 1024 * 1024;
 const MAX_RETAINED_FILES: usize = 1024;
@@ -1934,15 +1936,12 @@ mod transactional_tests {
     impl Lab {
         fn new() -> Self {
             let root = std::env::temp_dir().join(format!(
-                "wayrill-resource-test-{}-{}",
-                std::process::id(),
-                std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .unwrap()
-                    .as_nanos()
+                "wayrill-resource-test-{}",
+                crate::tun::random_id().unwrap()
             ));
-            fs::create_dir_all(root.join("assets")).unwrap();
-            fs::create_dir_all(root.join("state")).unwrap();
+            fs::create_dir(&root).unwrap();
+            fs::create_dir(root.join("assets")).unwrap();
+            fs::create_dir(root.join("state")).unwrap();
             Self { root }
         }
         fn manager(&self) -> Manager {
@@ -2332,6 +2331,59 @@ mod transactional_tests {
     }
     fn dat() -> Vec<u8> {
         vec![10, 14, 10, 2, b'U', b'S', 18, 8, 10, 4, 1, 2, 3, 4, 16, 24]
+    }
+
+    #[test]
+    fn routing_and_dns_keep_the_committed_assets_until_a_compatible_replacement() {
+        let lab = Lab::new();
+        let mut manager = lab.manager();
+        let path = manager.assets.join("qa.dat");
+        fs::write(&path, dat()).unwrap();
+        let config = json!({
+            "routing":{"rules":[{"ip":["ext:qa.dat:!US"],"outboundTag":"block"},
+                               {"network":"tcp,udp","outboundTag":"direct"}]},
+            "dns":{"servers":[{"address":"192.0.2.1","expectedIPs":["ext:qa.dat:US"]}]}
+        });
+        let (original, first) = manager.prepare_view(&config, None, false).unwrap();
+        let checkpoint = serde_json::to_vec(&original.unwrap()).unwrap();
+        assert_eq!(first.config, config);
+        assert_ne!(first.assets, manager.assets);
+        drop(manager);
+
+        let prior: View = serde_json::from_slice(&checkpoint).unwrap();
+        let mut replacement = dat();
+        replacement[4..6].copy_from_slice(b"AU");
+        fs::write(&path, &replacement).unwrap();
+        let mut manager = lab.manager();
+        for policy in [
+            config.clone(),
+            json!({"routing":config["routing"]}),
+            json!({"dns":config["dns"]}),
+        ] {
+            let Err(error) = manager.prepare_view(&policy, Some(&prior), true) else {
+                panic!("lost selector accepted")
+            };
+            assert!(error.message.contains("US") && error.message.contains("qa.dat"));
+        }
+        let restored = manager.project_saved(&config, Some(&prior)).unwrap();
+        assert_eq!(restored.config, config);
+        assert_eq!(fs::read(restored.assets.join("qa.dat")).unwrap(), dat());
+
+        replacement[4..6].copy_from_slice(b"US");
+        replacement[10] = 9;
+        fs::write(&path, &replacement).unwrap();
+        let (next, candidate) = lab
+            .manager()
+            .prepare_view(&config, Some(&prior), true)
+            .unwrap();
+        assert_ne!(first.assets, candidate.assets);
+        fs::remove_file(path).unwrap();
+        for (saved, bytes) in [(&prior, dat()), (next.as_ref().unwrap(), replacement)] {
+            let projected = lab.manager().project_saved(&config, Some(saved)).unwrap();
+            assert_eq!(fs::read(projected.assets.join("qa.dat")).unwrap(), bytes);
+        }
+        fs::write(candidate.assets.join("qa.dat"), dat()).unwrap();
+        assert!(lab.manager().project_saved(&config, next.as_ref()).is_err());
     }
     #[test]
     fn rename_moves_the_file_and_preserves_applied_references_across_restart_and_undo() {

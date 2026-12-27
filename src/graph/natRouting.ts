@@ -1,6 +1,7 @@
 import { NAT_ROUTING_TAG } from './tun';
 import { captureRuleVariants, projectNativeRule, type TableRule } from './rules';
 import { isDisabledInbound } from './inboundState';
+import type { CompiledRule } from './routingTrace';
 import type { routingPaths } from './routingPaths';
 import type { Diagnostic, GraphState, RuleNode } from './types';
 
@@ -13,8 +14,8 @@ export function compileNatRouting(
   terminal: (node: RuleNode, allowDns: boolean) => Record<string, string>,
   warnings: Diagnostic[],
   inboundTagMap?: ReadonlyMap<string, string>,
-): Record<string, unknown>[] {
-  const rules: Record<string, unknown>[] = [];
+): CompiledRule[] {
+  const rules: CompiledRule[] = [];
   for (const input of graph.nodes.filter(
     (node) => node.data.kind === 'tun-inbound' && !isDisabledInbound(node.data),
   )) {

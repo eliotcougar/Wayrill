@@ -35,6 +35,7 @@ export type RoutingLogSnapshot = {
   rows: RoutingLogRow[];
   cursor?: string;
   reset?: boolean;
+  dropped?: number;
   oldestRetainedId?: string | null;
 };
 const rowHeight = 32;
@@ -72,6 +73,7 @@ function applyPage(
     page.generation === previous.generation &&
     page.revision === previous.revision &&
     page.state === previous.state &&
+    page.dropped === previous.dropped &&
     capacity === previous.capacity
   )
     return previous;
@@ -281,7 +283,10 @@ function FilterRoutingLog({
   return (
     <section className="routing-log" aria-label="Traffic log">
       <div className="action-row action-row--spread routing-log-controls">
-        <span role="status">{status}</span>
+        <span role="status">
+          {status}
+          {display?.dropped ? ` · ${display.dropped} observations missed across all filters` : ''}
+        </span>
         <button
           className="icon-button"
           aria-label="Copy displayed log"

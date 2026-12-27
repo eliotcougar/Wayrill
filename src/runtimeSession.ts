@@ -48,7 +48,10 @@ export interface ServiceView {
   hello: Hello;
   sequence: number;
 }
-export type ServiceRequest = <T>(method: string, params?: Record<string, unknown>) => Promise<T>;
+export type ServiceRequest = <T>(
+  method: import('./serviceMethods').ServiceMethod,
+  params?: Record<string, unknown>,
+) => Promise<T>;
 export interface RuntimeState {
   snapshot: ServiceSnapshot | null;
   subscriptions: SubscriptionStatus | null;
@@ -69,7 +72,7 @@ export interface RuntimeState {
   limits: { configBytes: number; outbounds: number; routingRules: number } | null;
 }
 
-type RoutingReceipt =
+export type RoutingReceipt =
   | { state: 'pending' | 'succeeded' | 'notSubmitted' | 'unavailable' }
   | { state: 'failed'; error: import('./serviceClient').ServiceError };
 

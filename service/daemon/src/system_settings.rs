@@ -540,7 +540,11 @@ impl Manager {
         Ok(self
             .leases()?
             .values()
-            .filter_map(|l| l.request.clone())
+            .filter_map(|lease| {
+                let mut request = lease.request.clone()?;
+                request.expected_version = version(&lease.before);
+                Some(request)
+            })
             .collect())
     }
     pub fn check_owned(&mut self) -> Result<()> {

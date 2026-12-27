@@ -18,8 +18,19 @@ enum ActivationPlan {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum ActivationKind {
     Apply,
+    RefreshOutbounds,
     Restart,
+    Recover,
+    RefreshResources,
     Rebuild,
+}
+impl ActivationKind {
+    fn runtime_only(self) -> bool {
+        matches!(self, Self::Restart | Self::Recover | Self::RefreshResources)
+    }
+    pub(super) fn can_reuse_runtime(self) -> bool {
+        matches!(self, Self::Apply | Self::RefreshOutbounds)
+    }
 }
 
 /// One immutable rollback authority owns all identities that must outlive a
@@ -49,6 +60,7 @@ pub(super) struct KernelActivation<'a> {
     plan: ActivationPlan,
     kind: ActivationKind,
     resource_config: Value,
+    resources: Option<crate::resources::View>,
     resource_report: crate::resource_rules::Report,
 }
 impl<'a> KernelActivation<'a> {
@@ -82,6 +94,7 @@ impl<'a> KernelActivation<'a> {
             source_graph,
             kernel,
             resource_config: input.config.clone(),
+            resources: None,
             resource_report: crate::resource_rules::Report::default(),
             config: input.config,
             display_names: input.display_names,
@@ -95,9 +108,49 @@ impl<'a> KernelActivation<'a> {
             kind,
         }
     }
+    fn validate_resources(&mut self) -> Result<crate::resource_rules::Projection> {
+        use ActivationKind::*;
+        let saved = self
+            .previous
+            .profile
+            .as_ref()
+            .and_then(|p| p.resources.as_ref());
+        let kernel = &mut self.kernel;
+        let validate = |kernel: &Kernel, projection: &crate::resource_rules::Projection| {
+            validate_core(&kernel.exe, kernel.identity(), projection)
+        };
+        // A normal subscription refresh owns outbound settings only. Recovery
+        // likewise uses the committed geodata, even with a deferred download.
+        if saved.is_none() || !matches!(self.kind, Recover | RefreshOutbounds) {
+            let guard = matches!(self.kind, Restart | RefreshResources);
+            let candidate = kernel
+                .resources
+                .prepare_view(&self.config, saved, guard)
+                .and_then(|(view, projection)| {
+                    validate(kernel, &projection)?;
+                    Ok((view, projection))
+                });
+            match candidate {
+                Ok((view, projection)) => {
+                    self.resources = view;
+                    return Ok(projection);
+                }
+                Err(error) if self.kind == Restart && saved.is_some() => {
+                    kernel.resource_reload = Some(ResourceReload::failed(
+                        kernel.resources.generation(),
+                        error,
+                        Instant::now(),
+                    ));
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        let projection = kernel.resources.project_saved(&self.config, saved)?;
+        validate(kernel, &projection)?;
+        self.resources = saved.cloned();
+        Ok(projection)
+    }
     fn restore_profile(&mut self) -> Result<()> {
-        // A runtime-only restart leaves the applied profile at its existing
-        // revision. Only replace a profile that this transaction published.
         if self.kernel.revision() != self.previous.revision {
             let revision = advance_revision(self.kernel.revision())?;
             if let Some(mut profile) = self.previous.profile.clone() {
@@ -118,6 +171,14 @@ impl<'a> KernelActivation<'a> {
             }
             self.kernel.statistics.revision(revision);
             self.kernel.changed("config.rolledBack");
+        } else if let (Some(old), Some(current)) =
+            (&self.previous.profile, &mut self.kernel.profile)
+        {
+            // Resource-only changes keep the authored revision.
+            if current.resources != old.resources {
+                storage::write(&self.kernel.profile_path, old)?;
+                *current = old.clone();
+            }
         }
         if !self.previous.wanted_running {
             self.kernel.recovery.stop()?;
@@ -144,16 +205,16 @@ impl<'a> KernelActivation<'a> {
     }
 
     fn prepare_live(&mut self) -> Result<Option<LiveUpdate>> {
-        let Some(previous) = &self.previous.profile else {
+        let (Some(previous), Some(control)) = (&self.previous.profile, &self.kernel.control) else {
             return Ok(None);
         };
-        if self.kind != ActivationKind::Apply
+        if !self.kind.can_reuse_runtime()
+            || previous.resources != self.resources
             || !self.previous.was_running
             || self.kernel.core_state != CoreState::Running
-            || self.kernel.control.is_none()
             || self.kernel.statistics_bridge.is_none()
             || self.kernel.core_resource_generation != self.kernel.resources.generation()
-            || !crate::live::same_except_rules(&previous.config, &self.config)
+            || !control.can_replace_rules(&previous.config, &self.config)
             || serde_json::to_value(&previous.capture).ok()
                 != serde_json::to_value(&self.capture).ok()
             || (previous.display_names.routing.is_empty()
@@ -177,37 +238,17 @@ impl<'a> KernelActivation<'a> {
         {
             return Ok(None);
         }
-        let mut config = self.kernel.network.configuration(&self.resource_config)?;
-        let mut session = crate::routing_log::instrument(
-            &mut config,
+        let (mut runtime, mut session) = self.kernel.runtime_projection(
+            &self.resource_config,
             &self.display_names,
             self.kernel.generation,
             advance_revision(self.kernel.revision())?,
-        );
+        )?;
         if let Some(pool) = &self.kernel.fake_dns {
-            pool.instrument(&mut config)?;
+            pool.instrument(&mut runtime)?;
         }
-        let runtime = config;
-        let control = self.kernel.control.as_ref().unwrap();
-        let Some(routes) =
-            crate::tun::live::live_routes(&runtime, &control.config, self.capture.as_ref())
-        else {
-            return Ok(None);
-        };
-        if let Some(session) = &mut session {
-            session.include_shared_aliases(&routes.aliases);
-        }
-        let new_main = control.routing(&crate::live::main_routing(
-            &self.kernel.statistics_bridge.as_ref().unwrap().control_rule,
-            self.kernel
-                .loopback_policy
-                .as_ref()
-                .map(|p| p.rules())
-                .unwrap_or(&[]),
-            routes.rules,
-            &runtime,
-            &control.config,
-        ));
+        let rules = crate::tun::take_routes(&mut runtime, self.capture.as_ref(), session.as_mut())?;
+        let new_main = control.routing(rules);
         // Reject unavailable control channels before saving or changing the profile.
         if let Err(error) = control.prepare(&self.kernel.exe, self.kernel.identity(), &new_main) {
             if matches!(error.code.as_str(), "LIVE_UNSUPPORTED" | "LIVE_UPDATE") {
@@ -234,8 +275,7 @@ impl crate::activation::Activation for KernelActivation<'_> {
     fn validate(&mut self) -> Result<()> {
         self.kernel.progress(crate::lifecycle::Stage::Validate);
         crate::tun::validate(&self.config)?;
-        let projection = self.kernel.resources.project(&self.config)?;
-        validate_core(&self.kernel.exe, self.kernel.identity(), &projection.config)?;
+        let projection = self.validate_resources()?;
         self.resource_config = projection.config;
         self.resource_report = projection.report;
         // Native preflight can finish a previous owned recovery. Reject malformed
@@ -243,7 +283,13 @@ impl crate::activation::Activation for KernelActivation<'_> {
         self.kernel
             .tun
             .preflight(&self.config, self.capture.as_ref())?;
-        let rename_only = self.kind == ActivationKind::Apply
+        let same_assets = self
+            .previous
+            .profile
+            .as_ref()
+            .is_some_and(|p| p.resources == self.resources);
+        let rename_only = same_assets
+            && self.kind.can_reuse_runtime()
             && self.previous.was_running
             && self.kernel.core_state == CoreState::Running
             && self
@@ -353,7 +399,7 @@ impl crate::activation::Activation for KernelActivation<'_> {
             SharingExit::Suspend
         };
         self.kernel.retire_core(
-            if self.kind == ActivationKind::Restart && self.kernel.protection.recovering_capture() {
+            if self.kind.runtime_only() && self.kernel.protection.recovering_capture() {
                 Retirement::Resume(network, sharing)
             } else {
                 Retirement::Replace(network, sharing)
@@ -367,11 +413,20 @@ impl crate::activation::Activation for KernelActivation<'_> {
         Ok(())
     }
     fn apply(&mut self) -> Result<()> {
-        if self.kind == ActivationKind::Restart {
+        if self.kind.runtime_only() {
+            if let Some(profile) = &mut self.kernel.profile {
+                if profile.resources != self.resources {
+                    let mut next = profile.clone();
+                    next.resources = self.resources.take();
+                    storage::write(&self.kernel.profile_path, &next)?;
+                    *profile = next;
+                }
+            }
             return Ok(());
         }
         self.kernel.progress(crate::lifecycle::Stage::SaveProfile);
         let profile = Profile {
+            resources: self.resources.take(),
             source_graph: self.source_graph.clone(),
             owner_sid: self.kernel.owner.clone(),
             revision: advance_revision(self.kernel.revision())?,
@@ -449,7 +504,7 @@ impl crate::activation::Activation for KernelActivation<'_> {
         storage::remove(&self.checkpoint)?;
         self.kernel.profile_recovery = None;
         self.kernel.resource_issues = self.resource_report.clone();
-        self.kernel.resource_issues_generation = self.kernel.resources.generation();
+        self.kernel.resource_issues_generation = self.kernel.core_resource_generation;
         self.kernel.events.routing.revision(self.kernel.revision());
         self.kernel.changed("config.recoveryCompleted");
         Ok(())

@@ -443,10 +443,7 @@ async fn serve(
         tokio::task::spawn_blocking(move || {
             // Poisoned state is used solely to close owned jobs and recover journals;
             // no more commands may run against a partially completed transition.
-            kernel
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .shutdown(reason)
+            kernel::Kernel::drain_repair(&kernel).shutdown(reason)
         }),
     )
     .await;
@@ -930,7 +927,7 @@ async fn client(
                     .requires_foreground()
                     .then(|| gate.foreground(&STOPPING))
                     .transpose()?;
-                let mut state = lock_state(&k)?;
+                let state = lock_state(&k)?;
                 if STOPPING.load(Ordering::SeqCst) {
                     Err(ApiError::new(
                         "SERVICE_STOPPING",
@@ -956,7 +953,15 @@ async fn client(
                         move |a| {
                             progress.send_replace(Some(a));
                         },
-                        || state.handle_command(command, request.params, reservation),
+                        || {
+                            kernel::Kernel::dispatch(
+                                &k,
+                                state,
+                                command,
+                                request.params,
+                                reservation,
+                            )
+                        },
                     )
                 }
             })();

@@ -2,12 +2,13 @@ import { jsonArray, jsonRecord } from './xrayJson';
 import { observedTag } from './tags';
 import type { GraphState } from './types';
 import { getDefinition } from './catalog';
-import { getRoutingTrace, type RoutingHop } from './routingTrace';
+import type { RoutingHop } from './routingTrace';
 export type DisplayNames = {
   inbound: Record<string, string>;
   outbound: Record<string, string>;
   routing?: Record<string, RoutingHop[]>;
   routingDefault?: RoutingHop[];
+  routingPredicates?: Record<string, number[]>;
   observed?: Record<string, string>;
 };
 /** Names belong to the applied revision, never to subsequently edited graph labels. */
@@ -15,6 +16,8 @@ export function displayNames(
   graph: GraphState,
   config: Record<string, unknown>,
   aliases: Record<string, string> = {},
+  traces: Record<string, RoutingHop[]> = {},
+  routingPredicates?: Record<string, number[]>,
 ): DisplayNames {
   const dictionary = () => {
     const labels: Record<string, string> = {};
@@ -65,17 +68,9 @@ export function displayNames(
       if (name) names[key][item.tag] = Array.from(name).slice(0, 160).join('');
     }
   }
-  const routing = config.routing;
-  if (jsonRecord(routing) && jsonArray(routing.rules)) {
-    const traces: Record<string, RoutingHop[]> = {};
-    routing.rules.forEach((rule, index) => {
-      if (jsonRecord(rule)) {
-        const trail = getRoutingTrace(rule);
-        if (trail?.length) traces[String(index)] = trail;
-      }
-    });
-    if (Object.keys(traces).length) names.routing = traces;
-  }
+  if (routingPredicates && Object.keys(routingPredicates).length)
+    names.routingPredicates = routingPredicates;
+  if (Object.keys(traces).length) names.routing = traces;
   return names;
 }
 

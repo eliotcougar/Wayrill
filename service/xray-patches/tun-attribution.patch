@@ -1,15 +1,3 @@
-diff --git a/common/session/session.go b/common/session/session.go
-index 8d47bd77b449..daffed634da3 100644
---- a/common/session/session.go
-+++ b/common/session/session.go
-@@ -35,6 +35,7 @@
- 
- // Inbound is the metadata of an inbound connection.
- type Inbound struct {
-+	WayrillApplicationProof string
- 	// Source address of the inbound connection.
- 	Source net.Destination
- 	// Local address of the inbound connection.
 diff --git a/proxy/tun/handler.go b/proxy/tun/handler.go
 index 59b643b5d153..4bdfa0acca02 100644
 --- a/proxy/tun/handler.go

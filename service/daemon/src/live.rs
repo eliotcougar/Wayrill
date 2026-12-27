@@ -13,10 +13,11 @@ pub(crate) mod selection;
 
 #[derive(Clone)]
 pub struct Control {
+    pub assets: Option<std::path::PathBuf>,
     pub config: Arc<Value>,
     address: SocketAddr,
     password: String,
-    rule: Value,
+    bindings: Arc<Bindings>,
     observation: Arc<OnceLock<crate::observation::GroupPlan>>,
 }
 impl Control {
@@ -41,31 +42,24 @@ impl Control {
         run["routing"]["rules"]
             .as_array_mut()
             .unwrap()
-            .insert(0, rule.clone());
+            .insert(0, rule);
         Ok(Self {
+            assets: None,
+            bindings: Arc::new(Bindings::new(&run)),
             config: Arc::new(run),
             address,
             password,
-            rule,
             observation: Arc::default(),
         })
     }
     pub(crate) fn port(&self) -> u16 {
         self.address.port()
     }
-    pub fn routing(&self, routing: &Value) -> Value {
-        let mut routing = routing.clone();
-        if !routing.is_object() {
-            routing = json!({});
-        }
-        if !routing["rules"].is_array() {
-            routing["rules"] = json!([]);
-        }
-        routing["rules"]
-            .as_array_mut()
-            .unwrap()
-            .insert(0, self.rule.clone());
-        routing
+    pub fn routing(&self, rules: Vec<Value>) -> Value {
+        self.bindings.render(rules)
+    }
+    pub fn can_replace_rules(&self, old: &Value, new: &Value) -> bool {
+        same_except_rules(old, new) && self.bindings.same_dns_routes(old, new)
     }
     pub fn call(
         &self,
@@ -91,7 +85,10 @@ impl Control {
             identity.token()?,
             &json!({"address":self.address,"password":self.password,"routing":routing,"prepare":prepare,"previous":if prepare {Some(&self.config["routing"])} else {None}}),
             native::Role::Control {
-                assets: exe.parent().unwrap(),
+                assets: self
+                    .assets
+                    .as_deref()
+                    .unwrap_or_else(|| exe.parent().unwrap()),
             },
         )?;
         let deadline = Instant::now() + Duration::from_secs(7);
@@ -211,78 +208,110 @@ pub fn same_except_rules(a: &Value, b: &Value) -> bool {
         a["routing"].as_object().unwrap_or(&empty),
         b["routing"].as_object().unwrap_or(&empty),
         "rules",
-    ) && same_dns_routes(a, b)
+    )
 }
-// RoutingService cannot retire DNS clients' cached UDP dispatcher sessions.
-// Reload the core if a changed rule can affect a routed resolver; otherwise a
-// newly selected Block or proxy would not take effect for its next requests.
-fn same_dns_routes(a: &Value, b: &Value) -> bool {
-    let tags: Vec<_> = a["dns"]["servers"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(|server| {
-            let address = server.as_str().or_else(|| server["address"].as_str())?;
-            if address == "localhost"
-                || address == "fakedns"
-                || address.contains("+local://")
-                || address.starts_with("wayrill-dns://127.0.0.1:")
-            {
-                return None;
-            }
-            Some(
-                server["tag"]
-                    .as_str()
-                    .filter(|s| !s.is_empty())
-                    .or_else(|| a["dns"]["tag"].as_str())
-                    .unwrap_or(""),
-            )
-        })
-        .collect();
-    if tags.is_empty() {
-        return true;
+
+/// The main core binds its private listeners while the client rules are
+/// detached. This table includes their exact scopes and frozen selectors.
+/// A replacement or rollback must never become the next template.
+struct Bindings {
+    routing: Value,
+    resolvers: Option<std::collections::BTreeSet<String>>,
+}
+
+impl Bindings {
+    fn new(config: &Value) -> Self {
+        Self {
+            routing: config["routing"].clone(),
+            resolvers: resolver_inputs(&config["dns"]),
+        }
     }
-    let relevant = |config: &Value| {
-        config["routing"]["rules"]
+
+    fn render(&self, rules: Vec<Value>) -> Value {
+        let mut routing = self.routing.clone();
+        routing["rules"].as_array_mut().unwrap().extend(rules);
+        routing
+    }
+
+    // The API can't evict a resolver's cached UDP dispatch. Use the actual
+    // startup DNS clients (including TUN defaults), but compare authored rules
+    // before observation adds a fresh revision tag to each one.
+    fn same_dns_routes(&self, old: &Value, new: &Value) -> bool {
+        let Some(tags) = &self.resolvers else {
+            return false;
+        };
+        if tags.is_empty() {
+            return true;
+        }
+        let relevant = |rule: &&Value| {
+            rule["inboundTag"].as_array().is_none_or(|inputs| {
+                inputs.is_empty()
+                    || inputs
+                        .iter()
+                        .any(|tag| tag.as_str().is_none_or(|tag| tags.contains(tag)))
+            })
+        };
+        let before = old["routing"]["rules"]
             .as_array()
             .into_iter()
             .flatten()
-            .filter(|rule| {
-                rule["inboundTag"].as_array().is_none_or(|inputs| {
-                    inputs.is_empty()
-                        || inputs
-                            .iter()
-                            .filter_map(Value::as_str)
-                            .any(|tag| tags.contains(&tag))
-                })
-            })
-            .cloned()
-            .collect::<Vec<_>>()
-    };
-    relevant(a) == relevant(b)
+            .filter(relevant);
+        let after = new["routing"]["rules"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(relevant);
+        before.eq(after)
+    }
 }
-pub fn main_routing(
-    protected: &Value,
-    local_rules: &[Value],
-    private_rules: Vec<Value>,
-    next: &Value,
-    current: &Value,
-) -> Value {
-    let mut routing = next["routing"].clone();
-    if !routing.is_object() {
-        routing = json!({});
+
+fn resolver_inputs(dns: &Value) -> Option<std::collections::BTreeSet<String>> {
+    let mut tags = std::collections::BTreeSet::new();
+    if dns.is_null() {
+        return Some(tags);
     }
-    // Rule-only updates retain the same transport handlers. Their private
-    // scopes and frozen policy selectors must survive every Apply/rollback.
-    if let Some(balancers) = current["routing"].get("balancers") {
-        routing["balancers"] = balancers.clone();
+    let fields = dns.as_object()?;
+    // Go accepts case-insensitive JSON keys. Don't guess which tag wins
+    // when an imported native configuration uses another spelling.
+    let unknown_tag = |object: &Value| {
+        object.as_object().is_some_and(|map| {
+            map.keys()
+                .any(|key| key.eq_ignore_ascii_case("tag") && key != "tag")
+        })
+    };
+    if unknown_tag(dns)
+        || fields.keys().any(|key| {
+            key.eq_ignore_ascii_case("script")
+                || (key.eq_ignore_ascii_case("servers") && key != "servers")
+        })
+    {
+        return None;
     }
-    let mut rules = vec![protected.clone()];
-    rules.extend_from_slice(local_rules);
-    rules.extend(private_rules);
-    rules.extend(routing["rules"].as_array().cloned().unwrap_or_default());
-    routing["rules"] = json!(rules);
-    routing
+    let Some(servers) = fields.get("servers") else {
+        return Some(tags);
+    };
+    for server in servers.as_array()? {
+        if unknown_tag(server) {
+            return None;
+        }
+        let address = server.as_str().or_else(|| server["address"].as_str())?;
+        if address == "localhost"
+            || address == "fakedns"
+            || address
+                .split_once("://")
+                .is_some_and(|(scheme, _)| scheme.ends_with("+local"))
+            || address.starts_with("wayrill-dns://127.0.0.1:")
+        {
+            continue;
+        }
+        let tag = server["tag"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .or_else(|| dns["tag"].as_str())
+            .unwrap_or("");
+        tags.insert(tag.to_owned());
+    }
+    Some(tags)
 }
 #[cfg(test)]
 mod tests {
@@ -342,18 +371,18 @@ mod tests {
         let a = json!({"dns":{"tag":"dns-main","servers":[{"address":"127.0.0.1","tag":"dns-local"},"tcp://192.0.2.1"]},"routing":{"rules":[{"inboundTag":["traffic"],"outboundTag":"proxy"},{"inboundTag":["dns-local"],"outboundTag":"proxy"},{"inboundTag":["dns-main"],"outboundTag":"proxy"}]}});
         let mut b = a.clone();
         b["routing"]["rules"][0]["outboundTag"] = json!("block");
-        assert!(same_except_rules(&a, &b));
+        assert!(Bindings::new(&a).same_dns_routes(&a, &b));
         for index in [1, 2] {
             let mut b = a.clone();
             b["routing"]["rules"][index]["outboundTag"] = json!("block");
-            assert!(!same_except_rules(&a, &b));
+            assert!(!Bindings::new(&a).same_dns_routes(&a, &b));
         }
         let mut b = a.clone();
         b["routing"]["rules"]
             .as_array_mut()
             .unwrap()
             .insert(0, json!({"outboundTag":"block"}));
-        assert!(!same_except_rules(&a, &b));
+        assert!(!Bindings::new(&a).same_dns_routes(&a, &b));
         for address in [
             "localhost",
             "tcp+local://127.0.0.1:53",
@@ -362,28 +391,46 @@ mod tests {
         ] {
             let mut a = a.clone();
             a["dns"]["servers"] = json!([address]);
-            assert!(same_dns_routes(&a, &b));
+            assert!(Bindings::new(&a).same_dns_routes(&a, &b));
+        }
+    }
+    #[test]
+    fn effective_resolvers_include_tun_defaults_and_unknown_dependencies_require_restart() {
+        let authored = json!({"routing":{"rules":[{"network":"udp","outboundTag":"proxy"}]}});
+        let mut changed = authored.clone();
+        changed["routing"]["rules"][0]["outboundTag"] = json!("block");
+        assert!(same_except_rules(&authored, &changed));
+        for dns in [
+            json!({"servers":["1.1.1.1"]}),
+            json!({"script":"custom"}),
+            json!({"servers":[{"Address":"1.1.1.1"}]}),
+            json!({"servers":[{"address":"1.1.1.1","Tag":"external"}]}),
+        ] {
+            let bindings = Bindings::new(&json!({"dns":dns}));
+            assert!(!bindings.same_dns_routes(&authored, &changed));
         }
     }
     #[test]
     fn rule_apply_retains_local_scopes_and_frozen_candidates() {
         let mut current = json!({"inbounds":[],"outbounds":[{"tag":"proxy","protocol":"freedom"}],"routing":{"balancers":[{"tag":"pool","selector":[""]}],"rules":[]}});
-        let policy = crate::loopback::Policy::apply(&mut current, "Loopback").unwrap();
-        let next = json!({"routing":{"balancers":[{"tag":"pool","selector":[""]}],"rules":[{"ip":["127.0.0.1"],"outboundTag":"deny"}]}});
-        let protected = json!({"inboundTag":["telemetry"],"outboundTag":"metrics"});
-        let scope = json!({"inboundTag":["tun-scope"],"outboundTag":"proxy"});
-        let routing = main_routing(
-            &protected,
-            policy.rules(),
-            vec![scope.clone()],
-            &next,
-            &current,
-        );
+        crate::loopback::Policy::apply(&mut current, "Loopback").unwrap();
+        let bridge = crate::traffic::Bridge::new(&current).unwrap();
+        let mut control = Control::new(&bridge.config).unwrap();
+        let prefix = control.config["routing"]["rules"]
+            .as_array()
+            .unwrap()
+            .clone();
+        let old = control.routing(vec![json!({"outboundTag":"old"})]);
+        control.commit(old.clone());
+        let routing = control.routing(vec![json!({"outboundTag":"deny"})]);
         let rules = routing["rules"].as_array().unwrap();
-        assert_eq!(rules[0], protected);
-        assert_eq!(&rules[1..1 + policy.rules().len()], policy.rules());
-        assert_eq!(rules[rules.len() - 2], scope);
+        assert_eq!(rules[..rules.len() - 1], prefix);
         assert_eq!(rules.last().unwrap()["outboundTag"], "deny");
+        control.commit(old);
+        assert_eq!(
+            control.routing(vec![json!({"outboundTag":"deny"})]),
+            routing
+        );
         assert_eq!(routing["balancers"][0]["selector"], json!(["p"]));
     }
     #[test]
@@ -404,8 +451,8 @@ mod tests {
     fn protects_control_before_user_catch_all() {
         let c =
             Control::new(&json!({"inbounds":[],"outbounds":[],"routing":{"rules":[]}})).unwrap();
-        let r = c.routing(&json!({"rules":[{"network":"tcp,udp","outboundTag":"block"}]}));
-        assert_eq!(r["rules"][0], c.rule);
+        let r = c.routing(vec![json!({"network":"tcp,udp","outboundTag":"block"})]);
+        assert_eq!(r["rules"][0]["outboundTag"], c.config["api"]["tag"]);
         assert_eq!(r["rules"][1]["outboundTag"], "block");
         assert!(c.config["api"].get("listen").is_none());
         assert_eq!(c.config["api"]["services"], json!(["RoutingService"]));

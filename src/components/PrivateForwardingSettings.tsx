@@ -18,7 +18,8 @@ type Profile = {
 type Status = { profiles: Profile[]; error: ServiceError | null };
 
 const loopback = (port: number) => `127.0.0.1:${port}`;
-const method = (name: string) => `privateForwarding.${name}`;
+type Change = 'start' | 'stop' | 'import' | 'port' | 'remove';
+const method = (name: Change | 'list') => `privateForwarding.${name}` as const;
 
 export default function PrivateForwardingSettings({ onClose }: { onClose: () => void }) {
   const [status, setStatus] = useState<Status>();
@@ -58,7 +59,7 @@ export default function PrivateForwardingSettings({ onClose }: { onClose: () => 
     };
   }, []);
 
-  const change = async (operation: string, params: Record<string, unknown>) => {
+  const change = async (operation: Change, params: Record<string, unknown>) => {
     if (mutation.current.pending) return false;
     mutation.current.pending = true;
     mutation.current.revision += 1;

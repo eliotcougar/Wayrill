@@ -187,6 +187,17 @@ export function parseGraph(text: string): GraphState {
   } catch {
     throw new Error('This file is not valid JSON.');
   }
+  return decodeGraph(raw);
+}
+
+/** Run the file and in-memory paths through the same structural validation. */
+export function validatedGraph(source: GraphState): GraphState {
+  const document = toDocument(source);
+  validateGraphSize(JSON.stringify(document, null, 2));
+  return decodeGraph(document);
+}
+
+function decodeGraph(raw: unknown): GraphState {
   if (!isRecord(raw) || raw.format !== 'wayrill.graph' || raw.version !== 2)
     throw new Error('This is not a supported Wayrill graph file.');
   if (

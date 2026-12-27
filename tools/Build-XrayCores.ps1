@@ -113,6 +113,7 @@ try {
         $taskPin.build.udpSafetyPatch=$taskPin.build.udpSafetyPatchSha256
         $taskPin.build.directIPv6RoutePatch=$taskPin.build.directIPv6RoutePatchSha256
         $taskPin.build.routingFallbackPatch=$taskPin.build.routingFallbackPatchSha256
+        $taskPin.build.routingDecisionsPatch=$taskPin.build.routingDecisionsPatchSha256
     }
     Invoke-CorePatches -Source $taskSource -Patches $taskPatches
     # App-owned executable initialization uses Xray's public listener hook.

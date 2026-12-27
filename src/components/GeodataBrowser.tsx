@@ -116,10 +116,7 @@ export default function GeodataBrowser({
       if (pending) return;
       pending = true;
       try {
-        const status = await serviceCall<{
-          generation: number;
-          files: { file: string; present: boolean }[];
-        }>('resources.status');
+        const status = await serviceCall('resources.status');
         if (active) {
           setGeneration(status.generation);
           setPresent(new Set(status.files.filter((f) => f.present).map((f) => f.file)));

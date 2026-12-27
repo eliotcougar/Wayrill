@@ -9,8 +9,7 @@ import {
   errorText,
   mutationOutcomeUnknown,
   serviceCall,
-  type ResourceScheduleVersion,
-  type ResourceWarningReport,
+  type ResourceStatus,
 } from '../serviceClient';
 import {
   parseResources,
@@ -24,22 +23,6 @@ import {
   type ResourceSet,
 } from '../graph/resources';
 
-type ResourceStatus = {
-  busy: boolean;
-  skippedSelectorCount?: number;
-  skippedSelectors?: ResourceWarningReport['skippedSelectors'];
-  restartRequired?: boolean;
-  reloadPending?: boolean;
-  reloadError?: { message: string; retryable?: boolean } | null;
-  files: {
-    file: string;
-    id?: string;
-    present: boolean;
-    updatedAtMs?: number;
-    bytes?: number | null;
-    lastError?: string;
-  }[];
-};
 const kindName = (kind: ResourceKind) => (kind === 'geosite' ? 'GeoSite' : 'GeoIP');
 const sourceOptions = (kind: ResourceKind) => resourceProviders.map((provider) => provider[kind]);
 export default function ResourceFields({
@@ -62,7 +45,7 @@ export default function ResourceFields({
     const read = () => {
       if (pending) return;
       pending = true;
-      void serviceCall<ResourceStatus>('resources.status')
+      void serviceCall('resources.status')
         .then((next) => {
           if (active) setStatus(next);
         })
@@ -94,8 +77,8 @@ export default function ResourceFields({
   };
   const update = (files: ResourceFile[]) =>
     run(async () => {
-      const base = await serviceCall<ResourceScheduleVersion>('resources.scheduleVersion');
-      return serviceCall<ResourceStatus>('resources.update', {
+      const base = await serviceCall('resources.scheduleVersion');
+      return serviceCall('resources.update', {
         base,
         files: resourceFiles({ ...value, files }),
       });
@@ -103,7 +86,7 @@ export default function ResourceFields({
   const importFile = async (file: File, entry: ResourceFile) => {
     if (!file.size || file.size > 128 * 1024 * 1024)
       throw new Error('Choose a nonempty DAT file up to 128 MiB.');
-    const { upload } = await serviceCall<{ upload: string }>('resources.uploadPrepare');
+    const { upload } = await serviceCall('resources.uploadPrepare');
     try {
       await serviceCall('resources.uploadBegin', {
         upload,
@@ -117,7 +100,7 @@ export default function ResourceFields({
         const hex = Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
         await serviceCall('resources.uploadChunk', { upload, offset, hex });
       }
-      return await serviceCall<ResourceStatus>('resources.uploadCommit', { upload });
+      return await serviceCall('resources.uploadCommit', { upload });
     } catch (e) {
       // Retire the reservation before retrying. If Commit already won, this
       // returns its committed status even when the original reply was lost.
@@ -125,7 +108,7 @@ export default function ResourceFields({
       for (;;) {
         let committed: ResourceStatus | null;
         try {
-          committed = await serviceCall<ResourceStatus | null>('resources.uploadCancel', {
+          committed = await serviceCall('resources.uploadCancel', {
             upload,
           });
         } catch (error) {

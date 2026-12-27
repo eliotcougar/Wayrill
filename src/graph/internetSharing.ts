@@ -1,5 +1,5 @@
 import { requireRecords, requireRecord } from '@wayrill/core/xrayJson';
-import { copyRoutingTrace } from './routingTrace';
+import type { CompiledRule } from './routingTrace';
 import { makeNode, uniqueInboundTag, uniqueOutboundTag } from './catalog';
 import { resolveNodeData } from './defaults';
 import { protocolConfig, protocolJson } from './protocols';
@@ -310,19 +310,23 @@ export function icsNodeProblems(graph: GraphState): Diagnostic[] {
 }
 
 /** Also guard preserved native rules; unsupported predicates never gain an ICS scope. */
-export function sharedConfigRules(graph: GraphState, config: Record<string, unknown>) {
+export function sharedConfigRules(
+  graph: GraphState,
+  config: Record<string, unknown>,
+  rules: CompiledRule[],
+) {
   const node = graph.nodes.find((n) => n.data.kind === 'ics-tun' && !isDisabledInbound(n.data));
-  if (!node) return;
+  if (!node) return rules;
   const tag = String(node.data.settings.tag);
   const allTags = requireRecords(config.inbounds).map((i) => String(i.tag));
-  const routing = requireRecord(config.routing);
-  routing.rules = requireRecords(routing.rules).flatMap((rule) => {
+  return rules.flatMap((compiled) => {
+    const rule = compiled.fields;
     if (!Object.entries(rule).some(([key, v]) => unsupportedSharedFields.has(key) && populated(v)))
-      return [rule];
+      return [compiled];
     const tags = (Array.isArray(rule.inboundTag) ? rule.inboundTag.map(String) : allTags).filter(
       (t) => t !== tag,
     );
-    return tags.length ? [copyRoutingTrace(rule, { ...rule, inboundTag: tags })] : [];
+    return tags.length ? [{ ...compiled, fields: { ...rule, inboundTag: tags } }] : [];
   });
 }
 

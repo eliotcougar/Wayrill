@@ -2,10 +2,10 @@
   "version": 1,
   "coreVersion": "26.11.9",
   "sourceCommit": "676eaf66f8f05d4d558ee7a74b4736623d3feeb9",
-  "executableSha256": "a1e12789a3697106634e5c31540f048bb0230dc336999bfd6bc52a000c1404be",
+  "executableSha256": "cef17d27090fcf3c0689ea3e16c16c7fa2cf6bb281b1a8bf1cc44b0aff5f961d",
   "platform": "windows/amd64",
   "auditedFiles": {
-    "app/dispatcher/default.go": "cf781882a50367dd764cf501d3c9906844ee0aa8c45005a213cac5b559a96b2b",
+    "app/dispatcher/default.go": "55048347ef9ad6f87dacc4f52e225e18ac788208058ac85e96676db8103bf081",
     "app/dispatcher/fakednssniffer.go": "e3173210d804ee0a156409b458f0c58d901494db62428e026c5eae94a3f9b455",
     "app/dispatcher/sniffer.go": "084b216b99e2db426eaf6c6fbfa64663e2031f72d0a027b38fcbdc89935f2b6c",
     "app/dns/cache_controller.go": "34002d8900b5f78e4259d9afcaee6706831ce91ec2147abaa2a5fa0ed5bb3242",

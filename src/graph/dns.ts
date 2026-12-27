@@ -1,7 +1,7 @@
 import { settingText } from '@wayrill/core/settings';
 import { enabledInboundGraph } from './inboundState';
 import { dnsParallelTag, generatedTag, GENERATED_DNS_TAG, resolverActivityId } from './tags';
-import { setRoutingInput, type RoutingInput } from './routingTrace';
+import type { RoutingInput } from './routingTrace';
 import { capturesSystemDns } from './dnsCapture';
 import {
   ownValue,
@@ -636,6 +636,7 @@ export function dnsProblems(
 export interface DnsFragment {
   dns: Record<string, unknown> & { servers: Record<string, unknown>[] };
   resolverActivity?: Record<string, RoutingInput[]>;
+  queryInputs?: Record<string, RoutingInput>;
   outbounds: Record<string, unknown>[];
   routing: { rules: Record<string, unknown>[]; balancers?: Record<string, unknown>[] };
   observatory?: unknown;
@@ -673,6 +674,7 @@ export function compileDnsGraph(graph: GraphState, options: DnsCompileOptions = 
       );
     return target;
   };
+  const queryInputs: Record<string, RoutingInput> = {};
   const routing: Record<string, unknown>[] = [],
     outbounds = new Map<string, Record<string, unknown>>();
   const reserved = 'wds-';
@@ -783,14 +785,12 @@ export function compileDnsGraph(graph: GraphState, options: DnsCompileOptions = 
       // Xray includes the input tag in DNS policy equivalence. Share it per
       // query path in parallel mode and keep the individual tags as aliases.
       const inputs = parallel ? [[dnsParallelTag(id, false), ...tags]] : tags.map((tag) => [tag]);
-      for (const inboundTag of inputs)
-        if (!routing.some((r) => jsonArray(r.inboundTag) && r.inboundTag.includes(inboundTag[0])))
-          routing.push(
-            setRoutingInput(
-              { type: 'field', inboundTag, ...destination },
-              { nodeId: id, port: 'queries' },
-            ),
-          );
+      for (const inboundTag of inputs) {
+        const tag = inboundTag[0];
+        if (Object.hasOwn(queryInputs, tag)) continue;
+        queryInputs[tag] = { nodeId: id, port: 'queries' };
+        routing.push({ type: 'field', inboundTag, ...destination });
+      }
     }
     for (const [index, entry] of active.entries()) {
       if (capturedSystemDns && entry.address.toLowerCase() === 'localhost')
@@ -905,7 +905,7 @@ export function compileDnsGraph(graph: GraphState, options: DnsCompileOptions = 
   }
   const pools = compileFakeDnsPools(graph);
   return {
-    ...(resolverActivity ? { resolverActivity } : {}),
+    ...(resolverActivity ? { resolverActivity, queryInputs } : {}),
     ...(pools === undefined ? {} : { fakedns: pools }),
     ...(policies?.observation ?? {}),
     dns: {

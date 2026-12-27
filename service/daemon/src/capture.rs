@@ -157,13 +157,16 @@ pub(crate) fn retire_unsupported_inputs(profile: &mut Value) -> HashSet<String> 
             kept.push(original_index);
             true
         });
-        if let Some(routing) = profile
-            .get_mut("displayNames")
-            .and_then(|names| names.get_mut("routing"))
-            .and_then(Value::as_object_mut)
-        {
+        for pointer in [
+            "/displayNames/routing",
+            "/routingPredicates",
+            "/displayNames/routingPredicates",
+        ] {
+            let Some(routing) = profile.pointer_mut(pointer).and_then(Value::as_object_mut) else {
+                continue;
+            };
             let mut old = std::mem::take(routing);
-            for (next, prev) in kept.into_iter().enumerate() {
+            for (next, prev) in kept.iter().enumerate() {
                 if let Some(name) = old.remove(&prev.to_string()) {
                     routing.insert(next.to_string(), name);
                 }

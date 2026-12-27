@@ -1,6 +1,6 @@
 mod command;
 pub mod companion;
-pub use command::CommandKind;
+pub use command::{command_policy, CommandKind, Delivery};
 mod config_guard;
 pub use config_guard::validate_udp_listener_environment;
 use serde::{Deserialize, Serialize};
@@ -195,6 +195,9 @@ pub fn check_request(request: &Request) -> Result<()> {
             "INVALID_REQUEST",
             "A method and object parameters are required.",
         ));
+    }
+    if command_policy(&request.method).is_none() {
+        return Err(ApiError::new("METHOD_NOT_FOUND", "Unknown service method."));
     }
     Ok(())
 }

@@ -119,7 +119,7 @@ export default function useSubscriptionMaintenance(
       const store = current.current.store;
       await protectedWrite('stash', serializeStash(store.get()), store.getBase());
       checkCancelled();
-      const { job } = await serviceCall<{ job: number }>('subscriptions.prepareRun');
+      const { job } = await serviceCall('subscriptions.prepareRun');
       let cancellation: Promise<unknown> | undefined;
       const isCancelling = () => cancellation !== undefined;
       const abort = () => {

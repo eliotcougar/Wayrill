@@ -3,6 +3,7 @@ use crate::lifecycle::{
     Cleanup, CoreState, Fault, NetworkChange as RestartMode, Retirement, SharingExit,
 };
 mod activation;
+mod sharing;
 use crate::{
     capture::{self, Plan},
     events::Events,
@@ -61,7 +62,7 @@ impl ResourceReload {
 // belongs to the ciphertext, including when restoring a profile from disk.
 #[derive(Clone, Deserialize)]
 #[serde(from = "String")]
-struct ProtectedGraph {
+pub(crate) struct ProtectedGraph {
     encrypted: Arc<String>,
     hash: String,
 }
@@ -82,7 +83,10 @@ impl Serialize for ProtectedGraph {
     }
 }
 impl ProtectedGraph {
-    fn seal(source: &str) -> Result<Self> {
+    pub(crate) fn identity(&self) -> &str {
+        &self.hash
+    }
+    pub(crate) fn seal(source: &str) -> Result<Self> {
         crate::subscriptions::vault::protect_graph(source).map(Self::from)
     }
     fn open(&self) -> Result<String> {
@@ -94,12 +98,14 @@ impl ProtectedGraph {
 #[serde(rename_all = "camelCase")]
 struct Profile {
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    resources: Option<crate::resources::View>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     source_graph: Option<ProtectedGraph>,
     owner_sid: String,
     revision: u64,
     hash: String,
     config: Value,
-    #[serde(default)]
+    #[serde(flatten, with = "crate::display_names::saved")]
     display_names: DisplayNames,
     #[serde(default, serialize_with = "serialize_saved_capture")]
     capture: Option<Plan>,
@@ -148,6 +154,7 @@ struct StopInput {
     disable_sharing: bool,
 }
 pub struct Kernel {
+    repair: Option<sharing::Repair>,
     pub(crate) browser_timezone: crate::browser_timezone::Manager,
     pub(crate) host_attribution: crate::attribution::Host,
     protection: crate::app_protection::Manager,
@@ -159,12 +166,12 @@ pub struct Kernel {
     startup: crate::startup::Startup,
     recovery: crate::recovery::Supervisor,
     upgrade_retry_at: Option<Instant>,
+    retiring_for: Option<crate::upgrade::Intent>,
     network: crate::tun::network::Monitor,
     resources: crate::resources::Manager,
     outbound_tests: crate::outbound_tests::Manager,
     routing_diagnostics: crate::routing_diagnostics::Manager,
     direct_egress: Option<crate::tun::OutboundEgress>,
-    loopback_policy: Option<crate::loopback::Policy>,
     core_resource_generation: u64,
     resource_reload: Option<ResourceReload>,
     resource_issues: crate::resource_rules::Report,
@@ -420,6 +427,17 @@ fn serialize_saved_capture<S: serde::Serializer>(
 }
 
 fn preserve_rollback_format(path: &std::path::Path, profile: &Profile) -> Result<()> {
+    let Some(mut saved) = storage::read::<Value>(path)? else {
+        return Ok(());
+    };
+    if saved["ownerSid"] != profile.owner_sid || saved["revision"] != profile.revision {
+        return Ok(());
+    }
+    // Upgrade authenticates the original bytes until its receipt is committed.
+    if profile.resources.is_some() && saved["resources"].is_null() {
+        saved["resources"] = json!(profile.resources);
+        storage::write(path, &saved)?;
+    }
     let Some(capture) = profile
         .capture
         .as_ref()
@@ -427,15 +445,10 @@ fn preserve_rollback_format(path: &std::path::Path, profile: &Profile) -> Result
     else {
         return Ok(());
     };
-    let Some(mut saved) = storage::read::<Value>(path)? else {
-        return Ok(());
-    };
     // Only migrate the compact TUN representation. Existing v2 records and
     // profiles that were projected to retire unsupported capture stay intact.
     if saved["capture"].get("interfaces").is_some()
         || saved["config"] != profile.config
-        || saved["ownerSid"] != profile.owner_sid
-        || saved["revision"] != profile.revision
         || saved["capture"] != json!(capture)
         || saved["hash"]
             != config_hash(&json!({"config":saved["config"],"capture":saved["capture"]}))
@@ -692,6 +705,7 @@ impl Kernel {
         }
         let host_attribution = crate::attribution::Host::new(base.join("attribution"));
         let mut kernel = Self {
+            repair: None,
             host_attribution: host_attribution.clone(),
             browser_timezone: crate::browser_timezone::Manager::new(
                 data.join("browser-timezones.json"),
@@ -727,7 +741,6 @@ impl Kernel {
             outbound_tests: crate::outbound_tests::Manager::new(),
             routing_diagnostics: crate::routing_diagnostics::Manager::new(),
             direct_egress: None,
-            loopback_policy: None,
             core_resource_generation: 0,
             resource_reload: None,
             resource_issues: crate::resource_rules::Report::default(),
@@ -737,6 +750,7 @@ impl Kernel {
             exe: base.join("xray").join("xray.exe"),
             profile_path,
             upgrade_retry_at: None,
+            retiring_for: None,
             profile,
             empty_revision,
             profile_recovery,
@@ -831,6 +845,7 @@ impl Kernel {
             "appProtection": self.protection.summary(),
             "serviceVersion": env!("CARGO_PKG_VERSION"),
             "apiVersion": 1,
+            "canPrepareUpgrade": true,
             "instanceId": self.events.instance_id,
             "ownerSid": self.owner,
             "uptimeSeconds": self.started.elapsed().as_secs(),
@@ -928,22 +943,37 @@ impl Kernel {
         self.handle_command(method.into(), input, None)
     }
 
-    pub(crate) fn handle_command(
+    fn handle_command(
         &mut self,
         command: Command<'_>,
         input: Value,
         reservation: Option<Foreground>,
     ) -> Result<Value> {
+        self.execute_command(command, reservation, |kernel| {
+            kernel.handle_request(command, input)
+        })
+    }
+
+    fn execute_command(
+        &mut self,
+        command: Command<'_>,
+        reservation: Option<Foreground>,
+        run: impl FnOnce(&mut Self) -> Result<Value>,
+    ) -> Result<Value> {
+        self.admit_command(command)?;
         let events = self.events.clone();
         crate::activity::with_events(events, || {
             if let Execution::Routing(operation) = command.execution {
                 self.begin_progress(operation);
             }
-            let result = self.handle_request(command, input);
+            let result = run(self);
             match command.execution {
                 Execution::Routing(_) => {
                     self.end_progress();
                     // Publish a terminal snapshot even when the handler captured progress.
+                    if command.method == "core.prepareUpgrade" {
+                        return result;
+                    }
                     result?;
                     let mut reply = self.snapshot();
                     if command.kind == CommandKind::StopForUpgrade {
@@ -982,12 +1012,26 @@ impl Kernel {
         }
         Ok(p)
     }
-    fn handle_request(&mut self, command: Command<'_>, input: Value) -> Result<Value> {
-        let method = command.method;
+    fn admit_command(&self, command: Command<'_>) -> Result<()> {
+        if let Some(repair) = &self.repair {
+            let first_stop = command.kind == CommandKind::Stop && repair.stop.is_none();
+            let independent =
+                command.kind == CommandKind::Other && !command.method.starts_with("tun.");
+            if !first_stop && !independent {
+                return Err(ApiError::new(
+                    "ICS_BUSY",
+                    "Internet sharing repair is still in progress.",
+                ));
+            }
+        }
         if command.waits_for_recovery() && crate::upgrade::pending(&self.profile_path) {
             return Err(ApiError::new("UPGRADE_RECOVERY_PENDING", "The update is restoring previous routing and Windows settings automatically. Stop cancels that recovery before applying another configuration."));
         }
-        if self.protection.upgrading() && command.blocked_during_upgrade() {
+        if (self.retiring_for.is_some()
+            && !matches!(command.kind, CommandKind::Stop | CommandKind::Other)
+            && command.method != "core.prepareUpgrade")
+            || (self.protection.upgrading() && command.blocked_during_upgrade())
+        {
             return Err(ApiError::new("UPGRADE_IN_PROGRESS", "Wayrill is being updated. Routing and app protection are held for the replacement service."));
         }
         if self.shutting_down {
@@ -996,6 +1040,10 @@ impl Kernel {
                 "The service is shutting down.",
             ));
         }
+        Ok(())
+    }
+    fn handle_request(&mut self, command: Command<'_>, input: Value) -> Result<Value> {
+        let method = command.method;
         if method.starts_with("subscriptions.") || method.starts_with("pool.") {
             let mut result = self.subscriptions.handle(method, input)?;
             if method == "pool.status" {
@@ -1145,22 +1193,13 @@ impl Kernel {
                 self.changed("appProtection.changed");
                 Ok(value)
             }
+            "core.prepareUpgrade" => {
+                let _: Empty = params(input)?;
+                self.prepare_upgrade()
+            }
             "core.stopForUpgrade" => {
                 let _: Empty = params(input)?;
-                self.events.receipts.stop_pending_routing();
-                // Unlike explicit Stop, installer retirement must not release
-                // applications between stopping this service and its successor.
-                if self.core.is_some() || self.recovery.wants_running() || self.protection.armed() {
-                    if self.protection.enabled() {
-                        self.progress(crate::lifecycle::Stage::ProtectApps);
-                    }
-                    self.protection.arm(crate::app_protection::Phase::Upgrade)?;
-                }
-                self.subscriptions.stop_replacements();
-                self.recovery.stop()?;
-                self.upgrade_retry_at = None;
-                self.network.cancel();
-                self.stop_core()?;
+                self.retire_for_upgrade()?;
                 Ok(self.snapshot())
             }
             "tun.sharing.get" => {
@@ -1169,19 +1208,7 @@ impl Kernel {
             }
             "tun.sharing.health" => {
                 let _: Empty = params(input)?;
-                self.tun.sharing_health(None)
-            }
-            "tun.sharing.repair" => {
-                let repair = params(input)?;
-                if self.core.is_none() || self.core_state != CoreState::Running {
-                    return Err(ApiError::new(
-                        "ICS_INACTIVE",
-                        "Repair requires a running ICS TUN.",
-                    ));
-                }
-                let result = self.tun.sharing_health(Some(repair));
-                self.changed("tun.sharing.changed");
-                result
+                self.tun.sharing_health()
             }
             "tun.sharing.keep" => {
                 let p: crate::tun::sharing::Keep = params(input)?;
@@ -1275,9 +1302,11 @@ impl Kernel {
                         )
                     })?;
                     crate::tun::validate(&profile.config)?;
-                    let projection = self.resources.project(&profile.config)?;
-                    validate_core(&self.exe, CoreIdentity::LocalService, &projection.config)
-                        .map_err(|e| {
+                    let projection = self
+                        .resources
+                        .project_saved(&profile.config, profile.resources.as_ref())?;
+                    validate_core(&self.exe, CoreIdentity::LocalService, &projection).map_err(
+                        |e| {
                             ApiError::new(
                                 "BOOT_CONFIG_INVALID",
                                 format!(
@@ -1285,7 +1314,8 @@ impl Kernel {
                                     e.message
                                 ),
                             )
-                        })?;
+                        },
+                    )?;
                 }
                 self.startup.set(change.enabled)?;
                 if !change.enabled {
@@ -1437,7 +1467,7 @@ impl Kernel {
 
                 crate::tun::validate(&config)?;
                 let projection = self.resources.project(&config)?;
-                validate_core(&self.exe, self.identity(), &projection.config)?;
+                validate_core(&self.exe, self.identity(), &projection)?;
                 require_recovered(&self.profile_path)?;
                 self.tun.preflight(&config, p.capture.as_ref())?;
                 Ok(
@@ -1445,50 +1475,14 @@ impl Kernel {
                 )
             }
             "config.apply" => {
-                let p = self.activation_input(input)?;
-                if p.expected_revision != self.revision() {
-                    return Err(ApiError::new(
-                        "REVISION_CONFLICT",
-                        "Configuration changed. Fetch config.get before applying.",
-                    ));
-                }
-                if self.core.is_some() {
-                    return Err(ApiError::new(
-                        "BUSY",
-                        "Stop Xray before applying a different configuration.",
-                    ));
-                }
-                let config = normalize_config(p.config)?;
-                p.display_names.validate(&config)?;
-                capture::validate(p.capture.as_ref(), &config)?;
-
-                crate::tun::validate(&config)?;
-                let projection = self.resources.project(&config)?;
-                validate_core(&self.exe, self.identity(), &projection.config)?;
-                require_recovered(&self.profile_path)?;
-                self.tun.preflight(&config, p.capture.as_ref())?;
-                let profile = Profile {
-                    source_graph: p
-                        .source_graph
-                        .as_deref()
-                        .map(ProtectedGraph::seal)
-                        .transpose()?,
-                    owner_sid: self.owner.clone(),
-                    revision: advance_revision(self.revision())?,
-                    hash: profile_hash(&config, p.capture.as_ref()),
-                    capture: p.capture,
-                    display_names: p.display_names,
-                    config,
-                };
-                self.recovery.stop()?;
-                storage::write(&self.profile_path, &profile)?;
-                self.network.cancel();
-                self.profile = Some(profile);
-                self.resource_issues = projection.report;
-                self.resource_issues_generation = self.resources.generation();
-                self.profile_recovery = None;
-                self.last_error = None;
-                self.changed("config.applied");
+                let mut p = self.activation_input(input)?;
+                let source = p
+                    .source_graph
+                    .take()
+                    .as_deref()
+                    .map(ProtectedGraph::seal)
+                    .transpose()?;
+                self.save_profile(p, source)?;
                 Ok(self.snapshot())
             }
             "config.applyAndStart" | "config.refreshOutbounds" | "config.rebuildRouting" => {
@@ -1518,6 +1512,8 @@ impl Kernel {
                 }
                 if method == "config.rebuildRouting" {
                     self.rebuild_routing(p)?;
+                } else if method == "config.refreshOutbounds" {
+                    self.activate(p, ActivationKind::RefreshOutbounds)?;
                 } else {
                     self.activate(p, ActivationKind::Apply)?;
                 }
@@ -1559,40 +1555,8 @@ impl Kernel {
                 Ok(self.snapshot())
             }
             "core.stop" => {
-                let p: StopInput = params(input)?;
-                self.events.receipts.stop_pending_routing();
-                self.subscriptions.stop_replacements();
-                if crate::upgrade::pending(&self.profile_path) {
-                    storage::remove(&crate::upgrade::path(&self.profile_path))?;
-                    self.upgrade_retry_at = None;
-                }
-                let intent = self.recovery.stop();
-                self.network.cancel();
-                let sharing = if p.disable_sharing
-                    || self
-                        .profile
-                        .as_ref()
-                        .and_then(|p| p.capture.as_ref())
-                        .is_some_and(|p| p.sharing_disabled)
-                {
-                    SharingExit::Disable
-                } else {
-                    SharingExit::Native
-                };
-                let retirement = self
-                    .tun
-                    .request_sharing_handback(sharing)
-                    .and_then(|()| self.stop_core_with_sharing(sharing));
-                let mut cleanup = Cleanup::default();
-                cleanup.record("cancel automatic recovery", intent);
-                cleanup.record("explicit routing stop", retirement);
-                cleanup.record("release app protection", self.protection.release());
-                let result = cleanup.finish();
-                if let Err(error) = &result {
-                    self.recovery
-                        .retirement_failed(error.clone(), Instant::now());
-                }
-                result?;
+                let stop = self.request_stop(params(input)?)?;
+                self.finish_stop(stop)?;
                 Ok(self.snapshot())
             }
             "windows.describeExecutable" => {
@@ -1705,6 +1669,54 @@ impl Kernel {
             CoreIdentity::Owner(&self.owner)
         }
     }
+    fn prepare_upgrade(&mut self) -> Result<Value> {
+        use crate::upgrade;
+        let id = upgrade::transaction(&self.profile_path, &self.owner, &self.events.instance_id)?;
+        if let Some(active) = &self.retiring_for {
+            if active.transaction_id != id {
+                return Err(ApiError::new(
+                    "UPGRADE_STATE",
+                    "Another installation is in progress.",
+                ));
+            }
+            active.verify_profile(&self.profile_path)?;
+        } else {
+            self.proxy.check_owned()?;
+            let intent = upgrade::Intent::capture(
+                &self.profile_path,
+                &self.owner,
+                self.revision(),
+                id.clone(),
+                self.core.is_some() || self.recovery.wants_running(),
+                self.recovery.boot_pending(),
+                self.proxy.requests()?,
+            )?;
+            // A crash on either side of retirement resumes exactly this intent.
+            storage::write(&upgrade::path(&self.profile_path), &intent)?;
+            self.retire_for_upgrade()?;
+            intent.verify_profile(&self.profile_path)?;
+            self.retiring_for = Some(intent);
+        }
+        Ok(json!({"transactionId":id,"revision":self.revision()}))
+    }
+
+    fn retire_for_upgrade(&mut self) -> Result<()> {
+        self.events.receipts.stop_pending_routing();
+        // Unlike explicit Stop, installer retirement must not release
+        // applications between stopping this service and its successor.
+        if self.core.is_some() || self.recovery.wants_running() || self.protection.armed() {
+            if self.protection.enabled() {
+                self.progress(crate::lifecycle::Stage::ProtectApps);
+            }
+            self.protection.arm(crate::app_protection::Phase::Upgrade)?;
+        }
+        self.subscriptions.stop_replacements();
+        self.recovery.stop()?;
+        self.upgrade_retry_at = None;
+        self.network.cancel();
+        self.stop_core()
+    }
+
     pub fn resume_upgrade(&mut self) -> bool {
         use crate::upgrade::{Handoff, Progress, Receipt};
         self.upgrade_retry_at = None;
@@ -1759,12 +1771,20 @@ impl Kernel {
                 if !self.recovery.wants_running() {
                     self.recovery.request(run)?;
                 }
-                let profile = self.profile.as_ref().ok_or_else(|| {
+                let profile = self.profile.as_mut().ok_or_else(|| {
                     ApiError::new("NO_CONFIG", "The upgrade's applied profile is unavailable.")
                 })?;
                 self.proxy.preflight_requests(&settings, &profile.config)?;
-                let projection = self.resources.project(&profile.config)?;
-                validate_core(&self.exe, self.identity(), &projection.config)?;
+                let projection = if profile.resources.is_some() {
+                    self.resources
+                        .project_saved(&profile.config, profile.resources.as_ref())?
+                } else {
+                    let (view, projection) =
+                        self.resources.prepare_view(&profile.config, None, false)?;
+                    profile.resources = view;
+                    projection
+                };
+                validate_core(&self.exe, self.identity(), &projection)?;
                 self.start_core()?;
             }
             let profile = self.profile.as_ref();
@@ -2012,7 +2032,7 @@ impl Kernel {
                     display_names: profile.display_names,
                     expected_revision: profile.revision,
                 },
-                ActivationKind::Restart,
+                ActivationKind::Recover,
             )
         })();
         if boot_start {
@@ -2072,8 +2092,103 @@ impl Kernel {
             Ok(true)
         }
     }
-    fn activate(&mut self, p: ActivateInput, kind: ActivationKind) -> Result<()> {
-        if self.protection.upgrading() {
+    /// Pool journals the exact sealed source before applying. Its identity
+    /// becomes visible only with a committed profile, including a verified
+    /// running graph that needs no Xray change.
+    pub(crate) fn apply_pool(
+        &mut self,
+        start: bool,
+        input: Value,
+        source: ProtectedGraph,
+    ) -> Result<()> {
+        let command = if start {
+            "config.applyAndStart"
+        } else {
+            "config.apply"
+        };
+        self.execute_command(command.into(), None, |kernel| {
+            kernel.resources.require_idle()?;
+            let p = params(input)?;
+            if start {
+                kernel.activate_prepared(p, ActivationKind::Apply, Some(source))?;
+            } else {
+                kernel.save_profile(p, Some(source))?;
+            }
+            Ok(Value::Null)
+        })
+        .map(drop)
+    }
+
+    fn save_profile(
+        &mut self,
+        p: ActivateInput,
+        source_graph: Option<ProtectedGraph>,
+    ) -> Result<()> {
+        if p.expected_revision != self.revision() {
+            return Err(ApiError::new(
+                "REVISION_CONFLICT",
+                "Configuration changed. Fetch config.get before applying.",
+            ));
+        }
+        if self.core.is_some() {
+            return Err(ApiError::new(
+                "BUSY",
+                "Stop Xray before applying a different configuration.",
+            ));
+        }
+        let config = normalize_config(p.config)?;
+        p.display_names.validate(&config)?;
+        capture::validate(p.capture.as_ref(), &config)?;
+
+        crate::tun::validate(&config)?;
+        require_recovered(&self.profile_path)?;
+        let (resources, projection) = self.resources.prepare_view(
+            &config,
+            self.profile.as_ref().and_then(|p| p.resources.as_ref()),
+            false,
+        )?;
+        validate_core(&self.exe, self.identity(), &projection)?;
+        self.tun.preflight(&config, p.capture.as_ref())?;
+        let profile = Profile {
+            resources,
+            source_graph,
+            owner_sid: self.owner.clone(),
+            revision: advance_revision(self.revision())?,
+            hash: profile_hash(&config, p.capture.as_ref()),
+            capture: p.capture,
+            display_names: p.display_names,
+            config,
+        };
+        self.recovery.stop()?;
+        storage::write(&self.profile_path, &profile)?;
+        self.network.cancel();
+        self.profile = Some(profile);
+        self.resource_issues = projection.report;
+        self.resource_issues_generation = self.resources.generation();
+        self.profile_recovery = None;
+        self.last_error = None;
+        self.changed("config.applied");
+        Ok(())
+    }
+
+    fn activate(&mut self, mut p: ActivateInput, kind: ActivationKind) -> Result<()> {
+        let previous = self.profile.as_ref().and_then(|p| p.source_graph.as_ref());
+        let source = match p.source_graph.take() {
+            Some(source) if previous.and_then(|g| g.open().ok()).as_ref() == Some(&source) => {
+                previous.cloned()
+            }
+            Some(source) => Some(ProtectedGraph::seal(&source)?),
+            None => None,
+        };
+        self.activate_prepared(p, kind, source)
+    }
+    fn activate_prepared(
+        &mut self,
+        mut p: ActivateInput,
+        kind: ActivationKind,
+        source_graph: Option<ProtectedGraph>,
+    ) -> Result<()> {
+        if self.retiring_for.is_some() || self.protection.upgrading() {
             return Err(ApiError::new(
                 "UPGRADE_IN_PROGRESS",
                 "Routing is paused for the Wayrill update.",
@@ -2086,18 +2201,9 @@ impl Kernel {
             ));
         }
         require_recovered(&self.profile_path)?;
-        let mut p = p;
         p.config = normalize_config(p.config)?;
-        let previous = self.profile.as_ref().and_then(|p| p.source_graph.as_ref());
-        let (source_graph, source_changed) = match p.source_graph.take() {
-            Some(source) if previous.and_then(|g| g.open().ok()).as_ref() == Some(&source) => {
-                (previous.cloned(), false)
-            }
-            Some(source) => (Some(ProtectedGraph::seal(&source)?), true),
-            None => (None, false),
-        };
         let config = &p.config;
-        if kind == ActivationKind::Apply
+        if kind.can_reuse_runtime()
             && self.profile.as_ref().is_some_and(|old| {
                 old.hash == profile_hash(config, p.capture.as_ref())
                     && serde_json::to_value(&old.display_names).ok()
@@ -2108,7 +2214,11 @@ impl Kernel {
             self.proxy.check_owned()?;
             self.recovery.healthy(Instant::now())?;
             self.routing_ready()?;
-            if source_changed {
+            let previous = self.profile.as_ref().and_then(|p| p.source_graph.as_ref());
+            if source_graph
+                .as_ref()
+                .is_some_and(|source| previous.is_none_or(|old| old.hash != source.hash))
+            {
                 let mut updated = self.profile.clone().unwrap();
                 updated.source_graph = source_graph;
                 storage::write(&self.profile_path, &updated)?;
@@ -2161,7 +2271,7 @@ impl Kernel {
         capture::validate(input.capture.as_ref(), &input.config)?;
         crate::tun::validate(&input.config)?;
         let projection = self.resources.project(&input.config)?;
-        validate_core(&self.exe, self.identity(), &projection.config)?;
+        validate_core(&self.exe, self.identity(), &projection)?;
 
         let data = self.profile_path.parent().unwrap().to_path_buf();
         let installer_busy = || {
@@ -2281,7 +2391,9 @@ impl Kernel {
         let hosts = if let Some(profile) = &self.profile {
             let config = self.network.configuration(&profile.config)?;
             self.tun.preflight(&config, profile.capture.as_ref())?;
-            let projected = self.resources.project(&profile.config)?;
+            let projected = self
+                .resources
+                .project_saved(&profile.config, profile.resources.as_ref())?;
             if self.needs_capture_retirement_to_resolve(&projected.config)? {
                 self.retire_core(Retirement::Replace(
                     RestartMode::Rebootstrap,
@@ -2340,6 +2452,19 @@ impl Kernel {
         }
         result
     }
+    fn runtime_projection(
+        &self,
+        config: &Value,
+        names: &DisplayNames,
+        generation: u64,
+        revision: u64,
+    ) -> Result<(Value, Option<crate::routing_log::Session>)> {
+        let mut runtime = self.network.configuration(config)?;
+        crate::traffic::instrument_resolvers(&mut runtime);
+        let session = crate::routing_log::instrument(&mut runtime, names, generation, revision);
+        Ok((runtime, session))
+    }
+
     fn start_core_attempt(
         &mut self,
         bootstrap_hosts: Option<Value>,
@@ -2360,15 +2485,15 @@ impl Kernel {
         if mode == RestartMode::PreserveNetwork {
             self.tun.rename(&profile.config, profile.capture.as_ref())?;
         }
-        let projection = self.resources.project(&profile.config)?;
-        let mut network_config = self.network.configuration(&projection.config)?;
-        crate::traffic::instrument_resolvers(&mut network_config);
-        let mut routing_log = crate::routing_log::instrument(
-            &mut network_config,
+        let projection = self
+            .resources
+            .project_saved(&profile.config, profile.resources.as_ref())?;
+        let (network_config, mut routing_log) = self.runtime_projection(
+            &projection.config,
             &profile.display_names,
             self.generation + 1,
             profile.revision,
-        );
+        )?;
         self.tun
             .preflight(&network_config, profile.capture.as_ref())?;
         // A main-core failure can retain healthy capture. Release our old TUN
@@ -2389,7 +2514,9 @@ impl Kernel {
             }
             // Rollback hosts can predate a DAT update. Keep resolved addresses
             // without reinserting now-unavailable selectors.
-            let projected = self.resources.project(&json!({"dns":{"hosts":hosts}}))?;
+            let projected = self
+                .resources
+                .project_fragment(&json!({"dns":{"hosts":hosts}}), profile.resources.as_ref())?;
             runtime_config["dns"]["hosts"] = projected.config["dns"]["hosts"].clone();
         }
         let fake_dns = crate::fakedns::prepare(
@@ -2406,6 +2533,11 @@ impl Kernel {
             pool.instrument(&mut runtime_config)?;
         }
         self.progress(crate::lifecycle::Stage::Resolve);
+        let client_rules = crate::tun::take_routes(
+            &mut runtime_config,
+            profile.capture.as_ref(),
+            routing_log.as_mut(),
+        )?;
         let mut tun_plan = crate::tun::prepare_with_applications(
             &runtime_config,
             fake_dns.is_some(),
@@ -2425,30 +2557,20 @@ impl Kernel {
             self.direct_egress = Some(selection);
         }
         let loopback = crate::tun::loopback_interface()?;
-        self.loopback_policy = Some(crate::loopback::Policy::apply(
-            tun_plan
-                .as_mut()
-                .map(|p| &mut p.main)
-                .unwrap_or(&mut runtime_config),
-            &loopback,
-        )?);
-        let mut bridge = Bridge::new(
-            tun_plan
-                .as_ref()
-                .map(|p| &p.main)
-                .unwrap_or(&runtime_config),
-        )?
-        .with_outbound_sources(self.loopback_policy.as_ref().unwrap().counter_sources());
+        let main = tun_plan
+            .as_mut()
+            .map(|plan| &mut plan.main)
+            .unwrap_or(&mut runtime_config);
+        let policy = crate::loopback::Policy::bind(main, &loopback)?;
+        let mut bridge = Bridge::new(main)?.with_outbound_sources(policy.counter_sources());
         if routing_log.is_some() {
             crate::routing_log::enable(std::sync::Arc::make_mut(&mut bridge.config));
-            if let Some(plan) = &mut tun_plan {
-                if let Some(session) = &mut routing_log {
-                    session.include_shared_aliases(&plan.routing_aliases);
-                }
-            }
         }
-        // Keep the resolver port reserved while allocating private listeners.
-        let control = crate::live::Control::new(&bridge.config)?;
+        // The reserved resolver and other private scopes form a stable prefix.
+        let mut control = crate::live::Control::new(&bridge.config)?;
+        control.assets = Some(projection.assets.clone());
+        control.commit(control.routing(client_rules));
+        crate::loopback::check_size(&control.config)?;
         if let Some(plan) = &mut tun_plan {
             plan.release_resolver();
         }
@@ -2467,17 +2589,20 @@ impl Kernel {
             let router = self
                 .tun
                 .prepare_router(tun_plan.as_mut(), mode == RestartMode::PreserveNetwork)?;
-            let core = crate::native::spawn_core_with_dns(
+            let core = crate::native::spawn_routing(
                 &self.exe,
                 self.identity(),
                 &bridge.config,
-                crate::native::DnsIpc {
-                    fakedns: fake_dns.as_ref().map(|p| p.endpoint()),
-                    resolver_auth: tun_plan.as_ref().and_then(crate::tun::Plan::resolver_auth),
+                crate::native::Role::Routing {
+                    assets: &projection.assets,
+                    dns: crate::native::DnsIpc {
+                        fakedns: fake_dns.as_ref().map(|p| p.endpoint()),
+                        resolver_auth: tun_plan.as_ref().and_then(crate::tun::Plan::resolver_auth),
+                    },
+                    events: self.events.clone(),
+                    generation: self.generation,
+                    router: router.as_ref(),
                 },
-                self.events.clone(),
-                self.generation,
-                router,
             )?;
             self.progress(crate::lifecycle::Stage::WaitCore);
             let now = Instant::now();
@@ -2510,6 +2635,9 @@ impl Kernel {
                         })
                     }
                 {
+                    // Listener ownership proves startup even if the user disabled
+                    // the warning log that normally announces Xray readiness.
+                    core.mark_started();
                     if let Some(plan) = tun_plan.take() {
                         self.progress(
                             if profile
@@ -2556,18 +2684,17 @@ impl Kernel {
             Ok(core) => {
                 self.statistics
                     .begin(self.generation, profile.revision, &profile.config);
-                if let Some(tag) = self
-                    .loopback_policy
-                    .as_ref()
-                    .and_then(|policy| policy.local_counter_tag())
-                {
+                if let Some(tag) = policy.local_counter_tag() {
                     self.statistics.include_outbound(tag);
                 }
                 self.statistics_bridge = Some(bridge);
                 self.control = Some(control);
-                self.core_resource_generation = self.resources.generation();
+                self.core_resource_generation = profile
+                    .resources
+                    .as_ref()
+                    .map_or_else(|| self.resources.generation(), |v| v.generation);
                 self.resource_issues = projection.report;
-                self.resource_issues_generation = self.resources.generation();
+                self.resource_issues_generation = self.core_resource_generation;
                 self.core = Some(core);
                 self.fake_dns = fake_dns;
                 self.core_state = CoreState::Running;
@@ -2692,11 +2819,11 @@ impl Kernel {
         };
         if !intent.retain_network() {
             self.direct_egress = None;
-            self.loopback_policy = None;
         }
         if intent.release_fake_dns() {
             self.fake_dns = None;
         }
+        let retired = tun_result.is_ok() && core_result.is_ok();
         let mut cleanup = Cleanup::default();
         cleanup.record("TUN retirement", tun_result);
         cleanup.record("core retirement", core_result);
@@ -2705,7 +2832,8 @@ impl Kernel {
             || matches!(
                 intent,
                 Retirement::Stop(_) | Retirement::Shutdown(crate::lifecycle::ServiceExit::Stop)
-            ) && !self.protection.upgrading()
+            ) && retired
+                && !self.protection.upgrading()
         {
             cleanup.record("release app protection", self.protection.release());
         }
@@ -2727,8 +2855,22 @@ impl Kernel {
     /// Recheck the current jobs under the kernel lock. Exit notifications
     /// can be coalesced and are never themselves evidence of a live fault.
     pub fn check_runtime(&mut self) -> bool {
+        if self.repair.as_ref().is_some_and(|r| r.fault.is_some()) {
+            return false;
+        }
         if let Some((fault, error)) = self.runtime_fault() {
-            self.fail_runtime(fault, error);
+            if let Some(repair) = &mut self.repair {
+                // A failed host router needs protection immediately. Only the
+                // retirement that touches the keeper must wait for its reply.
+                let guard = self.protection.arm(crate::app_protection::Phase::Recovery);
+                let error = Cleanup::after_failure(error, "protect apps", guard);
+                repair.fault = Some((fault, error.clone()));
+                self.core_state = CoreState::Failed;
+                self.last_error = Some(error);
+                self.changed(fault.event());
+            } else {
+                self.fail_runtime(fault, error);
+            }
             return false;
         }
         true
@@ -2784,6 +2926,9 @@ impl Kernel {
         self.changed(fault.event());
     }
     pub fn tick(&mut self) {
+        if self.retiring_for.is_some() {
+            return;
+        }
         let now = Instant::now();
         if self.private_forwarding.enabled() {
             let cached = self.core.as_ref().and(self.direct_egress.as_ref());
@@ -2805,9 +2950,15 @@ impl Kernel {
             self.resources.set_proxy_port(proxy_port);
             self.resources.tick();
         }
-        self.reconcile_user_settings();
+        if self.repair.is_none() {
+            self.reconcile_user_settings();
+        }
     }
     fn maintain_routing(&mut self, now: Instant) {
+        if self.repair.is_some() {
+            self.check_runtime();
+            return;
+        }
         // Recovery can use committed DAT files while the next batch downloads.
         // Keep that generation stable from preflight through Xray readiness.
         let installation = self.resources.installation_gate();
@@ -2986,7 +3137,7 @@ impl Kernel {
                 display_names: profile.display_names,
                 expected_revision: profile.revision,
             },
-            ActivationKind::Restart,
+            ActivationKind::RefreshResources,
         );
         let succeeded = result.is_ok();
         if let Err(error) = result {
@@ -3028,7 +3179,10 @@ impl Kernel {
         // Large subscription profiles are copied only for an actual reconnect,
         // never on the steady-state service tick.
         let profile = self.profile.clone().unwrap();
-        let projected = match self.resources.project(&profile.config) {
+        let projected = match self
+            .resources
+            .project_saved(&profile.config, profile.resources.as_ref())
+        {
             Ok(projection) => projection,
             Err(error) => {
                 self.network.waiting(error);
@@ -3329,6 +3483,7 @@ mod tests {
         std::fs::create_dir_all(&root).unwrap();
         let config = direct_example();
         let previous = Profile {
+            resources: None,
             source_graph: None,
             owner_sid: "test-owner".into(),
             revision: 7,
@@ -3338,6 +3493,31 @@ mod tests {
             capture: None,
         };
         (root, previous)
+    }
+    #[test]
+    fn rollback_clients_can_read_app_routing_labels_in_profiles_and_checkpoints() {
+        let (root, mut profile) = checkpoint_fixture();
+        profile.config["routing"]["rules"] = json!([{"network":"tcp","outboundTag":"direct"}]);
+        profile.hash = profile_hash(&profile.config, None);
+        let legacy = serde_json::to_value(&profile).unwrap();
+        profile.display_names.routing_predicates = Some([("0".into(), vec![1, 4])].into());
+        let saved = serde_json::to_value(Checkpoint {
+            previous: Some(profile),
+            next_revision: 8,
+            restore_stopped: false,
+        })
+        .unwrap();
+        let previous = &saved["previous"];
+        assert_eq!(previous["displayNames"], legacy["displayNames"]);
+        assert_eq!(previous["routingPredicates"], json!({"0":[1,4]}));
+        let loaded = stored_profile(previous.clone()).unwrap();
+        assert_eq!(serde_json::to_value(loaded).unwrap(), *previous);
+        assert!(stored_profile(legacy)
+            .unwrap()
+            .display_names
+            .routing_predicates
+            .is_none());
+        std::fs::remove_dir_all(root).unwrap();
     }
     #[test]
     fn pending_recovery_cannot_be_replaced_and_stop_restores_a_monotonic_profile() {

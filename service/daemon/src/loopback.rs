@@ -51,7 +51,6 @@ pub fn local_peer(outbound: &Value) -> bool {
 }
 
 pub struct Policy {
-    rules: Vec<Value>,
     counter_sources: Arc<CounterSources>,
     local_counter_tag: Option<String>,
 }
@@ -80,9 +79,6 @@ pub fn private_tag(config: &Value, base: &str) -> Result<String> {
     Ok(format!("{first}{prefix}-{}", crate::tun::random_tag_id()?))
 }
 impl Policy {
-    pub fn rules(&self) -> &[Value] {
-        &self.rules
-    }
     pub fn counter_sources(&self) -> Arc<CounterSources> {
         self.counter_sources.clone()
     }
@@ -90,6 +86,12 @@ impl Policy {
         self.local_counter_tag.as_deref()
     }
     pub fn apply(config: &mut Value, interface: &str) -> Result<Self> {
+        let policy = Self::bind(config, interface)?;
+        check_size(config)?;
+        Ok(policy)
+    }
+
+    pub fn bind(config: &mut Value, interface: &str) -> Result<Self> {
         let original = config["outbounds"]
             .as_array()
             .ok_or_else(|| ApiError::new("INVALID_CONFIG", "Missing core outbounds."))?;
@@ -218,34 +220,33 @@ impl Policy {
                     );
                 }
             }
-            let mut all = rules.clone();
-            all.extend(
-                config["routing"]["rules"]
-                    .as_array()
-                    .cloned()
-                    .unwrap_or_default(),
-            );
-            config["routing"]["rules"] = json!(all);
+            if let Some(user) = config["routing"]["rules"].as_array_mut() {
+                rules.append(user);
+            }
+            config["routing"]["rules"] = Value::Array(rules);
         }
         outputs.extend(internal);
         config["outbounds"] = json!(outputs);
-        if serde_json::to_vec(config)
-            .map_err(|e| ApiError::io("Encode local routing policy", e))?
-            .len()
-            > MAX_RUNTIME_BYTES
-        {
-            return Err(ApiError::new(
-                "INVALID_CONFIG",
-                "Expanded local routing policy exceeds the runtime budget.",
-            ));
-        }
         Ok(Self {
-            rules,
             counter_sources: Arc::new(counter_sources),
             local_counter_tag,
         })
     }
 }
+pub(crate) fn check_size(config: &Value) -> Result<()> {
+    if serde_json::to_vec(config)
+        .map_err(|e| ApiError::io("Encode local routing policy", e))?
+        .len()
+        > MAX_RUNTIME_BYTES
+    {
+        return Err(ApiError::new(
+            "INVALID_CONFIG",
+            "Expanded local routing policy exceeds the runtime budget.",
+        ));
+    }
+    Ok(())
+}
+
 pub(crate) fn freeze(value: &mut Value, key: &str, tags: &[String], unmatched: &str) {
     if let Some(selectors) = value[key].as_array() {
         // Keep efficient prefixes. Expanding a selector to thousands of exact
@@ -322,8 +323,8 @@ mod tests {
     fn guards_selected_transports_without_changing_block_or_user_rule_order() {
         let original = json!({"outbounds":[{"tag":"proxy","protocol":"socks","settings":{"address":"192.0.2.9","port":99},"mux":{"enabled":true}},{"tag":"direct","protocol":"freedom","streamSettings":{"sockopt":{"interface":"VPN"}}},{"tag":"deny","protocol":"blackhole"},{"tag":"chain","protocol":"loopback","settings":{"inboundTag":"chain-hop"}}],"routing":{"balancers":[{"tag":"pool","selector":[""]}],"rules":[{"ip":["127.9.0.0/16"],"outboundTag":"deny"},{"outboundTag":"proxy"}]},"observatory":{"subjectSelector":[""]}});
         let mut config = original.clone();
-        let policy = Policy::apply(&mut config, "Loopback").unwrap();
-        assert_eq!(policy.rules.len(), 5);
+        Policy::apply(&mut config, "Loopback").unwrap();
+        assert_eq!(config["routing"]["rules"].as_array().unwrap().len(), 7);
         assert_eq!(config["outbounds"][2], original["outbounds"][2]);
         assert_eq!(config["outbounds"][3], original["outbounds"][3]);
         assert_eq!(
@@ -384,15 +385,14 @@ mod tests {
             {"tag":"system","protocol":"freedom","streamSettings":{"sockopt":{"interface":"Ethernet","domainStrategy":"AsIs"}}},
             {"tag":"dns","protocol":"freedom","streamSettings":{"sockopt":{"domainStrategy":"ForceIPv4"}}}
         ]});
-        let policy = Policy::apply(&mut config, "Loopback").unwrap();
+        Policy::apply(&mut config, "Loopback").unwrap();
+        let rules = config["routing"]["rules"].as_array().unwrap();
         assert!(config["outbounds"][0].get("targetStrategy").is_none());
         assert_eq!(config["outbounds"][1]["targetStrategy"], "ForceIPv4");
-        assert!(policy
-            .rules()
+        assert!(rules
             .iter()
             .any(|rule| rule["ip"] == json!(["127.0.0.0/8"])));
-        assert!(policy
-            .rules()
+        assert!(rules
             .iter()
             .any(|rule| rule["domain"] == json!(["domain:localhost", "full:localhost."])));
     }
@@ -400,8 +400,11 @@ mod tests {
     fn supports_the_public_outbound_budget_without_admitting_helpers_to_groups() {
         let mut config = json!({"inbounds":[{"tag":"test","protocol":"socks","listen":"127.0.0.1","port":27940,"settings":{}}],"outbounds":(0..wayrill_protocol::MAX_OUTBOUNDS).map(|i|json!({"tag":format!("p{i}"),"protocol":"freedom"})).collect::<Vec<_>>(),"routing":{"balancers":[{"tag":"all","selector":["p"]}],"rules":[]}});
         wayrill_protocol::normalize_config(config.clone()).unwrap();
-        let policy = Policy::apply(&mut config, "Loopback").unwrap();
-        assert_eq!(policy.rules.len(), wayrill_protocol::MAX_OUTBOUNDS + 3);
+        Policy::apply(&mut config, "Loopback").unwrap();
+        assert_eq!(
+            config["routing"]["rules"].as_array().unwrap().len(),
+            wayrill_protocol::MAX_OUTBOUNDS + 3
+        );
         assert_eq!(
             config["outbounds"].as_array().unwrap().len(),
             2 * wayrill_protocol::MAX_OUTBOUNDS + 2

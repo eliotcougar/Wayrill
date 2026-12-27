@@ -1,7 +1,8 @@
 import { inboundPreFilters } from './inbounds';
 import type { RuleNode } from './types';
 import { LIMITS } from '../limits';
-import { copyRoutingTrace, setRoutingInput } from './routingTrace';
+import { emitRouting, type CompiledRule } from './routingTrace';
+import { sharedConfigRules } from './internetSharing';
 import { requireRecords, requireRecord, stringArray, jsonArray, parseJson } from './xrayJson';
 import { isDisabledInbound } from './inboundState';
 import type { GraphState } from './types';
@@ -118,15 +119,34 @@ export function compileCapturePlan(graph: GraphState): CapturePlan | undefined {
 
 /** Keep Xray's first-match rules intact; carry every matching Windows predicate
  * in TUN identity metadata so Xray chooses the route. */
-export function compileCaptureRouting(
+export function compileRouting(
   graph: GraphState,
   config: Record<string, unknown>,
-): CapturePlan | undefined {
-  const plan = compileCapturePlan(graph);
+  compiled: CompiledRule[],
+  runtime: boolean,
+) {
   const routing = config.routing === undefined ? undefined : requireRecord(config.routing);
-  const rules = requireRecords(routing?.rules ?? []);
+  const scoped = sharedConfigRules(graph, config, compiled);
+  const { rules, capture } = compileCaptureRouting(graph, config, scoped);
+  const { fields, activityInputs, traces, routingPredicates } = emitRouting(
+    rules,
+    runtime ? routing?.domainStrategy : undefined,
+  );
+  if (fields.length || (routing && (capture || Object.hasOwn(routing, 'rules')))) {
+    config.routing = { ...routing, rules: fields };
+  }
+  return { capture, activityInputs, traces, routingPredicates, trafficRuleCount: fields.length };
+}
+
+function compileCaptureRouting(
+  graph: GraphState,
+  config: Record<string, unknown>,
+  rules: CompiledRule[],
+) {
+  const plan = compileCapturePlan(graph);
   if (!plan) {
-    if (!rules.some((rule) => rule._wayrillApplications)) return undefined;
+    if (!rules.some(({ fields }) => fields._wayrillApplications))
+      return { rules, capture: undefined };
     if (!graph.poolId || !graph.poolTunFilters?.length)
       throw new Error(
         'Windows apps, services and child-process conditions require a connected TUN source.',
@@ -149,18 +169,19 @@ export function compileCaptureRouting(
   const captureTags = new Set(plan?.inputs.map((i) => i.tag));
   const allTags = requireRecords(config.inbounds).map((i) => String(i.tag));
   const icsTag = plan?.tunSharing?.tag;
-  const output: (Record<string, unknown> & { _wayrillRequired?: number[] })[] = [];
-  for (const rule of rules) {
+  const output: CompiledRule[] = [];
+  for (const compiled of rules) {
+    const rule = compiled.fields;
     const selectors = rule._wayrillApplications;
     if (selectors !== undefined && !stringArray(selectors))
       throw new Error('Invalid routing application selectors.');
     const groups = selectors?.map((s) => parseApplicationSelectors(parseJson(s))) ?? [];
     if (jsonArray(rule.process) && rule.process.length)
       groups.push(nativeProcessSelectors(rule.process.map(String)));
-    const clean = copyRoutingTrace(rule, { ...rule });
+    const clean = { ...rule };
     delete clean._wayrillApplications;
     if (!groups.length) {
-      output.push(clean);
+      output.push({ ...compiled, fields: clean });
       continue;
     }
     const tags = jsonArray(rule.inboundTag) ? rule.inboundTag.map(String) : allTags;
@@ -180,9 +201,10 @@ export function compileCaptureRouting(
             intersectNativeProcesses(previous, names, LIMITS.maxPredicateTerms) ?? [],
         );
         if (processes.length)
-          output.push(
-            copyRoutingTrace(clean, { ...clean, inboundTag: ordinary, process: processes }),
-          );
+          output.push({
+            ...compiled,
+            fields: { ...clean, inboundTag: ordinary, process: processes },
+          });
       }
     }
     if (captured.length) {
@@ -191,19 +213,13 @@ export function compileCaptureRouting(
           'A local capture application condition cannot also match an inbound account email.',
         );
       delete clean.process;
-      output.push(
-        copyRoutingTrace(clean, {
-          ...clean,
-          inboundTag: captured,
-          _wayrillRequired: groups.map(index),
-        }),
-      );
+      clean.inboundTag = captured;
+      output.push({ ...compiled, fields: clean, required: groups.map(index) });
     }
   }
   if (!plan) {
     // Only native-compatible alternatives remain for a Pool using Proxy capture.
-    if (routing) routing.rules = output;
-    return undefined;
+    return { rules: output, capture: undefined };
   }
   const masks = processProfiles(predicates);
   const allowAmbiguity = graph.nodes.some(
@@ -213,26 +229,17 @@ export function compileCaptureRouting(
   );
   const ambiguousMask =
     allowAmbiguity && plan.inputs.length ? unusedIdentityMask(masks) : undefined;
-  for (const rule of output) {
-    const required = rule._wayrillRequired;
-    if (!required) continue;
-    delete rule._wayrillRequired;
-    rule.user = [processMaskPattern(required, predicates.length, ambiguousMask?.length)];
-  }
-  const destinationRouting =
-    routing ?? (ambiguousMask ? { rules: [] as Record<string, unknown>[] } : undefined);
-  if (destinationRouting) {
-    if (!routing) config.routing = destinationRouting;
-    const updated = ambiguousMask
-      ? [...ambiguousTunRules(graph, config, plan, ambiguousMask), ...output]
-      : output;
-    destinationRouting.rules = updated;
-    if (
-      updated.length > LIMITS.maxRoutingRules ||
-      requireRecords(config.outbounds ?? []).length > LIMITS.maxOutbounds
-    )
-      throw new Error('Ambiguous TUN routing exceeds the runtime rule or outbound limit.');
-  }
+  for (const { fields, required } of output)
+    if (required)
+      fields.user = [processMaskPattern(required, predicates.length, ambiguousMask?.length)];
+  const updated = ambiguousMask
+    ? [...ambiguousTunRules(graph, config, plan, ambiguousMask, rules.length), ...output]
+    : output;
+  if (
+    updated.length > LIMITS.maxRoutingRules ||
+    requireRecords(config.outbounds ?? []).length > LIMITS.maxOutbounds
+  )
+    throw new Error('Ambiguous TUN routing exceeds the runtime rule or outbound limit.');
   for (const input of plan.inputs) {
     input.predicates = predicates;
     input.masks = masks;
@@ -240,7 +247,7 @@ export function compileCaptureRouting(
   }
   if (new TextEncoder().encode(JSON.stringify(plan)).length > 2 * 1024 * 1024)
     throw new Error('Windows capture plan exceeds 2 MiB.');
-  return plan.inputs.length || plan.tunSharing ? plan : undefined;
+  return { rules: updated, capture: plan.inputs.length || plan.tunSharing ? plan : undefined };
 }
 
 /** Choose an identity outside the complete set of valid process profiles. At
@@ -256,6 +263,7 @@ function ambiguousTunRules(
   config: Record<string, unknown>,
   plan: CapturePlan,
   mask: string,
+  initialRules: number,
 ) {
   const outbounds = requireRecords(config.outbounds);
   const blockTag = 'wr-a';
@@ -265,11 +273,8 @@ function ambiguousTunRules(
     protocol: 'blackhole',
     settings: { response: { type: 'none' } },
   });
-  const paths = routingPaths(
-    graph,
-    requireRecords(requireRecord(config.routing).rules ?? []).length,
-  );
-  const rules: Record<string, unknown>[] = [];
+  const paths = routingPaths(graph, initialRules);
+  const rules: CompiledRule[] = [];
   for (const input of plan.inputs) {
     const source = graph.nodes.find(
       (n) => n.data.kind === 'tun-inbound' && n.data.settings.tag === input.tag,
@@ -295,16 +300,14 @@ function ambiguousTunRules(
           }),
         );
       else
-        rules.push(
-          setRoutingInput(
-            {
-              type: 'field',
-              ...match,
-              ...(allowUnfiltered ? terminal(destination) : { outboundTag: blockTag }),
-            },
-            allowUnfiltered ? { nodeId: source.id, port } : undefined,
-          ),
-        );
+        rules.push({
+          fields: {
+            type: 'field',
+            ...match,
+            ...(allowUnfiltered ? terminal(destination) : { outboundTag: blockTag }),
+          },
+          input: allowUnfiltered ? { nodeId: source.id, port } : undefined,
+        });
     };
     const dataAllows =
       target.data.kind === 'routing-filter' &&

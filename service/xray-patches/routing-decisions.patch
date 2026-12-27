@@ -1,0 +1,184 @@
+diff --git a/app/dispatcher/default.go b/app/dispatcher/default.go
+--- a/app/dispatcher/default.go
++++ b/app/dispatcher/default.go
+@@ -443,6 +443,7 @@
+ 	ob := outbounds[len(outbounds)-1]
+ 
+ 	var handler outbound.Handler
++	var wayrillRule string
+ 
+ 	routingLink := routing_session.AsRoutingContext(ctx)
+ 	inTag := routingLink.GetInboundTag()
+@@ -464,6 +465,7 @@
+ 			outTag := route.GetOutboundTag()
+ 			if h := d.ohm.GetHandler(outTag); h != nil {
+ 				isPickRoute = 2
++				wayrillRule = route.GetRuleTag()
+ 				if route.GetRuleTag() == "" {
+ 					errors.LogInfo(ctx, "taking detour [", outTag, "] for [", destination, "]")
+ 				} else {
+@@ -496,6 +498,9 @@
+ 	}
+ 
+ 	ob.Tag = handler.Tag()
++	if isPickRoute == 0 || wayrillRule != "" {
++		reportDecision(ctx, wayrillRule, ob.Tag, destination)
++	}
+ 	if accessMessage := log.AccessMessageFromContext(ctx); accessMessage != nil {
+ 		if tag := handler.Tag(); tag != "" {
+ 			if inTag == "" {
+diff --git a/common/session/session.go b/common/session/session.go
+--- a/common/session/session.go
++++ b/common/session/session.go
+@@ -35,6 +35,8 @@
+ 
+ // Inbound is the metadata of an inbound connection.
+ type Inbound struct {
++	WayrillApplicationProof string
++	WayrillShared           bool
+ 	// Source address of the inbound connection.
+ 	Source net.Destination
+ 	// Local address of the inbound connection.
+diff --git a/app/dispatcher/wayrill_decisions.go b/app/dispatcher/wayrill_decisions.go
+new file mode 100644
+--- /dev/null
++++ b/app/dispatcher/wayrill_decisions.go
+@@ -0,0 +1,100 @@
++package dispatcher
++
++import (
++	"context"
++	"encoding/json"
++	"io"
++	"os"
++	"strconv"
++	"strings"
++	"sync/atomic"
++	"time"
++
++	c "github.com/xtls/xray-core/common/ctx"
++	"github.com/xtls/xray-core/common/net"
++	"github.com/xtls/xray-core/common/session"
++)
++
++// A handle inherited from the coordinator scopes the stream to one core
++// generation. The writer cannot request routes or hold up a dispatch.
++type routeDecision struct {
++	Version     int    `json:"v"`
++	Rule        string `json:"rule,omitempty"`
++	Outbound    string `json:"outbound,omitempty"`
++	Network     string `json:"network,omitempty"`
++	Destination string `json:"destination,omitempty"`
++	Connection  uint32 `json:"connection,omitempty"`
++	Shared      bool   `json:"shared,omitempty"`
++	Proof       string `json:"proof,omitempty"`
++	Dropped     uint64 `json:"dropped,omitempty"`
++}
++
++type decisionStream struct {
++	queue  chan routeDecision
++	lost   atomic.Uint64
++	closed atomic.Bool
++}
++
++var decisions *decisionStream
++
++func init() {
++	handle, err := strconv.ParseUint(os.Getenv("WAYRILL_DECISIONS"), 10, strconv.IntSize)
++	if err != nil || handle == 0 {
++		return
++	}
++	file := os.NewFile(uintptr(handle), "wayrill-decisions")
++	if file == nil {
++		return
++	}
++	decisions = &decisionStream{queue: make(chan routeDecision, 256)}
++	go decisions.write(file)
++}
++
++func (s *decisionStream) offer(record routeDecision) {
++	select {
++	case s.queue <- record:
++	default:
++		s.lost.Add(1)
++	}
++}
++
++func (s *decisionStream) write(out io.WriteCloser) {
++	defer out.Close()
++	defer s.closed.Store(true)
++	encoder := json.NewEncoder(out)
++	ticker := time.NewTicker(time.Second)
++	defer ticker.Stop()
++	for {
++		var record routeDecision
++		select {
++		case record = <-s.queue:
++		case <-ticker.C:
++			if s.lost.Load() == 0 {
++				continue
++			}
++		}
++		record.Version = 1
++		record.Dropped = s.lost.Swap(0)
++		if encoder.Encode(record) != nil {
++			return
++		}
++	}
++}
++
++func reportDecision(ctx context.Context, rule, outbound string, dest net.Destination) {
++	if decisions == nil || decisions.closed.Load() || (rule != "" && !strings.HasPrefix(rule, "wrr-")) {
++		return
++	}
++	r := routeDecision{Rule: rule, Outbound: outbound, Network: dest.Network.SystemString(), Destination: dest.NetAddr(), Connection: uint32(c.IDFromContext(ctx))}
++	if in := session.InboundFromContext(ctx); in != nil {
++		r.Shared = in.WayrillShared
++		if !r.Shared && len(in.WayrillApplicationProof) <= 4096 {
++			r.Proof = in.WayrillApplicationProof
++		}
++	}
++	if len(rule) > 128 || len(outbound) > 640 || len(r.Destination) > 4096 {
++		decisions.lost.Add(1)
++		return
++	}
++	decisions.offer(r)
++}
+diff --git a/app/dispatcher/wayrill_decisions_test.go b/app/dispatcher/wayrill_decisions_test.go
+new file mode 100644
+--- /dev/null
++++ b/app/dispatcher/wayrill_decisions_test.go
+@@ -0,0 +1,33 @@
++package dispatcher
++
++import (
++	"bytes"
++	"encoding/json"
++	"errors"
++	"testing"
++)
++
++type decisionBuffer struct{ bytes.Buffer }
++
++func (b *decisionBuffer) Close() error { return nil }
++func (b *decisionBuffer) Write(p []byte) (int, error) {
++	if b.Len() > 0 {
++		return 0, errors.New("sink closed")
++	}
++	return b.Buffer.Write(p)
++}
++func TestWayrillDecisionPressure(t *testing.T) {
++	s := decisionStream{queue: make(chan routeDecision, 2)}
++	first := routeDecision{Outbound: "tag ] for [ 🎯", Destination: "[::1]:443"}
++	s.offer(first)
++	s.offer(routeDecision{Outbound: "second"})
++	for i := 0; i < 10000; i++ {
++		s.offer(first)
++	}
++	var sink decisionBuffer
++	s.write(&sink)
++	var got routeDecision
++	if err := json.Unmarshal(sink.Bytes(), &got); err != nil || got.Outbound != first.Outbound || got.Destination != first.Destination || got.Version != 1 || got.Dropped != 10000 || !s.closed.Load() {
++		t.Fatalf("bad decision or stream state: %+v %v", got, err)
++	}
++}

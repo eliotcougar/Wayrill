@@ -43,35 +43,6 @@ index 879d922..5aad14e 100644
  		outbound.Reader = cReader
  		result, err := sniffer(ctx, cReader, sniffingRequest.MetadataOnly, destination.Network)
  		if err == nil {
-@@ -436,6 +449,7 @@ func (d *DefaultDispatcher) routedDispatch(ctx context.Context, link *transport.
- 	ob := outbounds[len(outbounds)-1]
- 
- 	var handler outbound.Handler
-+	var wayrillRule string
- 
- 	routingLink := routing_session.AsRoutingContext(ctx)
- 	inTag := routingLink.GetInboundTag()
-@@ -457,10 +471,19 @@ func (d *DefaultDispatcher) routedDispatch(ctx context.Context, link *transport.
- 			outTag := route.GetOutboundTag()
- 			if h := d.ohm.GetHandler(outTag); h != nil {
- 				isPickRoute = 2
-+				wayrillRule = route.GetRuleTag()
- 				if route.GetRuleTag() == "" {
- 					errors.LogInfo(ctx, "taking detour [", outTag, "] for [", destination, "]")
- 				} else {
--					errors.LogInfo(ctx, "Hit route rule: [", route.GetRuleTag(), "] so taking detour [", outTag, "] for [", destination, "]")
-+					var proof string
-+					if inbound := session.InboundFromContext(ctx); inbound != nil {
-+						if inbound.WayrillShared {
-+							proof = "\twayrill-ics"
-+						} else if inbound.WayrillApplicationProof != "" {
-+							proof = "\twayrill-app=" + inbound.WayrillApplicationProof
-+						}
-+					}
-+					errors.LogInfo(ctx, "Hit route rule: [", route.GetRuleTag(), "] so taking detour [", outTag, "] for [", destination, "]", proof)
- 				}
- 				handler = h
- 			} else {
 @@ -508,5 +531,31 @@ func (d *DefaultDispatcher) routedDispatch(ctx context.Context, link *transport.
  		log.Record(accessMessage)
  	}
@@ -173,12 +144,12 @@ diff --git a/common/session/session.go b/common/session/session.go
 index daffed6..cc1f103 100644
 --- a/common/session/session.go
 +++ b/common/session/session.go
-@@ -36,6 +36,8 @@ func ExportIDToError(ctx context.Context) errors.ExportOption {
+@@ -36,7 +36,8 @@ func ExportIDToError(ctx context.Context) errors.ExportOption {
  // Inbound is the metadata of an inbound connection.
  type Inbound struct {
  	WayrillApplicationProof string
 +	WayrillUDPOwner         WayrillUDPOwner
-+	WayrillShared           bool
+ 	WayrillShared           bool
  	// Source address of the inbound connection.
  	Source net.Destination
  	// Local address of the inbound connection.

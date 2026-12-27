@@ -539,7 +539,10 @@ impl ProxyManager {
     pub fn requests(&self) -> Result<Vec<crate::system_settings::Request>> {
         let mut requests = self.extras.requests()?;
         if let Some(lease) = storage::read::<Lease>(&self.journal)? {
-            if let Some(request) = lease.binding {
+            if let Some(mut request) = lease.binding {
+                // A resumed assignment must match the original state, even
+                // if the user edited this binding several times while owned.
+                request.expected_version = crate::system_settings::version(&lease.before);
                 requests.push(request);
             }
         }

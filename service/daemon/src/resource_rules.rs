@@ -3,8 +3,9 @@
 use crate::resources::{dat, valid_name, MAX};
 use serde::Serialize;
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use std::{
-    collections::{BTreeSet, VecDeque},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     fs::{self, File},
     io::Read,
     os::windows::fs::MetadataExt,
@@ -138,18 +139,22 @@ impl Report {
     }
 }
 pub struct Projection {
+    pub assets: PathBuf,
     pub config: Value,
     pub report: Report,
+    pub files: BTreeMap<String, String>,
+    pub missing: BTreeSet<(String, String)>,
 }
 #[derive(Clone, PartialEq, Eq)]
 struct Stamp {
-    file: String,
+    path: PathBuf,
     kind: &'static str,
     size: u64,
     modified: SystemTime,
     generation: u64,
 }
 struct Catalogue {
+    digest: String,
     stamp: Stamp,
     groups: BTreeSet<String>,
     charge: usize,
@@ -160,7 +165,7 @@ pub struct Catalogues(VecDeque<Catalogue>);
 fn invalid(message: &str) -> ApiError {
     ApiError::new("RESOURCE_INVALID", message)
 }
-fn stamp(path: &Path, file: &str, kind: &'static str, generation: u64) -> Result<Stamp> {
+fn stamp(path: &Path, kind: &'static str, generation: u64) -> Result<Stamp> {
     let metadata =
         fs::symlink_metadata(path).map_err(|e| ApiError::io("Inspect resource groups", e))?;
     if !metadata.is_file() || metadata.file_attributes() & 0x400 != 0 || metadata.len() > MAX as u64
@@ -170,7 +175,7 @@ fn stamp(path: &Path, file: &str, kind: &'static str, generation: u64) -> Result
         ));
     }
     Ok(Stamp {
-        file: file.to_owned(),
+        path: path.to_owned(),
         kind,
         generation,
         size: metadata.len(),
@@ -258,14 +263,17 @@ fn canonical_selector(text: &str) -> std::borrow::Cow<'_, str> {
     text.into()
 }
 impl Catalogues {
+    pub fn forget_directory(&mut self, root: &Path) {
+        self.0.retain(|c| !c.stamp.path.starts_with(root));
+    }
     pub fn project(&mut self, root: &Path, config: &Value, generation: u64) -> Result<Projection> {
-        self.project_from(config, generation, &|file| root.join(file))
+        self.project_from(config, generation, &|file| root.join(file), root)
     }
 
     pub fn validate_pool(config: &Value, locate: &dyn Fn(&str) -> PathBuf) -> Result<()> {
         // A staged selector must never populate the installed generation's cache.
         Self::default()
-            .project_from(config, 0, locate)?
+            .project_from(config, 0, locate, Path::new(""))?
             .report
             .require_pool_selectors()
     }
@@ -275,17 +283,22 @@ impl Catalogues {
         config: &Value,
         generation: u64,
         locate: &dyn Fn(&str) -> PathBuf,
+        root: &Path,
     ) -> Result<Projection> {
         Projector {
             cache: &mut self.0,
+            files: BTreeMap::new(),
+            missing: BTreeSet::new(),
             generation,
             locate,
         }
-        .project(config)
+        .project(config, root)
     }
 }
 
 struct Projector<'a> {
+    files: BTreeMap<String, String>,
+    missing: BTreeSet<(String, String)>,
     cache: &'a mut VecDeque<Catalogue>,
     generation: u64,
     locate: &'a dyn Fn(&str) -> PathBuf,
@@ -297,15 +310,25 @@ impl Projector<'_> {
             return Ok(false);
         };
         let path = (self.locate)(&file);
-        let key = stamp(&path, &file, kind, self.generation)?;
+        let missing = self.lookup(&path, &file, &group, kind)?;
+        if missing {
+            self.missing.insert((file, group));
+        }
+        Ok(missing)
+    }
+    fn lookup(&mut self, path: &Path, file: &str, group: &str, kind: &'static str) -> Result<bool> {
+        let key = stamp(path, kind, self.generation)?;
         if let Some(index) = self.cache.iter().position(|c| c.stamp == key) {
             let catalogue = self.cache.remove(index).unwrap();
-            let missing = !catalogue.groups.contains(&group);
+            let missing = !catalogue.groups.contains(group);
+            self.files
+                .entry(file.to_ascii_lowercase())
+                .or_insert_with(|| catalogue.digest.clone());
             self.cache.push_back(catalogue);
             return Ok(missing);
         }
         let mut bytes = Vec::new();
-        File::open(&path)
+        File::open(path)
             .and_then(|f| f.take(MAX as u64 + 1).read_to_end(&mut bytes))
             .map_err(|e| ApiError::io("Read resource groups", e))?;
         let mut groups = BTreeSet::new();
@@ -333,25 +356,28 @@ impl Projector<'_> {
                 Ok(())
             },
         )?;
-        if stamp(&path, &file, kind, self.generation)? != key {
+        if stamp(path, kind, self.generation)? != key {
             return Err(ApiError::new(
                 "RESOURCE_CHANGED",
                 "Resource changed while inspecting its groups. Retry.",
             ));
         }
-        let missing = !groups.contains(&group);
+        let missing = !groups.contains(group);
+        let digest = crate::system_native::hex(&Sha256::digest(&bytes));
+        self.files.insert(file.to_ascii_lowercase(), digest.clone());
         // Charge conservatively for owned strings and tree nodes. Large catalogues
         // can be used once without being retained in the bounded cache.
         let charge = groups.iter().map(|g| g.len() + 256).sum();
         if charge <= CACHE_BYTES {
             self.cache
-                .retain(|c| c.stamp.file != file || c.stamp.kind != kind);
+                .retain(|c| c.stamp.path != path || c.stamp.kind != kind);
             while self.cache.len() >= 8
                 || self.cache.iter().map(|c| c.charge).sum::<usize>() + charge > CACHE_BYTES
             {
                 self.cache.pop_front();
             }
             self.cache.push_back(Catalogue {
+                digest,
                 stamp: key,
                 groups,
                 charge,
@@ -417,7 +443,7 @@ impl Projector<'_> {
         });
         Ok(true)
     }
-    fn project(&mut self, config: &Value) -> Result<Projection> {
+    fn project(mut self, config: &Value, root: &Path) -> Result<Projection> {
         let mut config = config.clone();
         let mut report = Report::default();
         if let Some(rules) = config
@@ -586,7 +612,13 @@ impl Projector<'_> {
                 }
             }
         }
-        Ok(Projection { config, report })
+        Ok(Projection {
+            assets: root.to_owned(),
+            config,
+            report,
+            files: self.files,
+            missing: self.missing,
+        })
     }
 }
 

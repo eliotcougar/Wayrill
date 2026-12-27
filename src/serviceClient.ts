@@ -1,3 +1,4 @@
+import type { ServiceMethod, Contracts } from './serviceMethods';
 import { invoke, isTauri } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import type { TrafficSnapshot } from './traffic';
@@ -23,6 +24,23 @@ export type SubscriptionStatus = {
 export type ResourceWarningReport = {
   skippedSelectorCount: number;
   skippedSelectors: { selector: string; context: string }[];
+};
+export type ResourceStatus = {
+  generation: number;
+  busy: boolean;
+  skippedSelectorCount?: number;
+  skippedSelectors?: ResourceWarningReport['skippedSelectors'];
+  restartRequired?: boolean;
+  reloadPending?: boolean;
+  reloadError?: { message: string; retryable?: boolean } | null;
+  files: {
+    file: string;
+    id?: string;
+    present: boolean;
+    updatedAtMs?: number;
+    bytes?: number | null;
+    lastError?: string;
+  }[];
 };
 export type ResourceScheduleVersion = {
   instanceId: string;
@@ -166,8 +184,21 @@ export function errorText(error: unknown): string {
   if (error && typeof error === 'object' && 'message' in error) return String(error.message);
   return String(error);
 }
+type TypedMethod = ServiceMethod & keyof Contracts;
+export function serviceCall<T>(
+  method: Exclude<ServiceMethod, TypedMethod>,
+  params?: Record<string, unknown>,
+): Promise<T>;
+export function serviceCall<M extends ServiceMethod>(
+  method: M,
+  ...args: [M] extends [TypedMethod]
+    ? Record<string, never> extends Contracts[M][0]
+      ? [params?: Contracts[M][0]]
+      : [params: Contracts[M][0]]
+    : [params?: Record<string, unknown>]
+): Promise<M extends TypedMethod ? Contracts[M][1] : unknown>;
 export async function serviceCall<T>(
-  method: string,
+  method: ServiceMethod,
   params: Record<string, unknown> = {},
 ): Promise<T> {
   if (!desktopServiceAvailable())

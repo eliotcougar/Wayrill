@@ -637,6 +637,9 @@ impl CoreProcess {
     pub fn started(&self) -> bool {
         self.output.started.load(Ordering::Acquire)
     }
+    pub fn mark_started(&self) {
+        self.output.mark_started();
+    }
     pub fn exit_code(&self) -> Result<Option<u32>> {
         self.child.exit_code()
     }
@@ -781,24 +784,23 @@ impl CoreOutput {
         out.push(text);
     }
 
+    fn mark_started(&self) {
+        if !self.started.swap(true, Ordering::AcqRel) {
+            crate::diagnostics::process(self.source, self.origin);
+        }
+    }
     fn observe(&self, text: String, events: Option<&Events>, generation: u64) {
         if !matches!(self.mode, OutputMode::Core) {
             return self.remember(text);
         }
-        if ((text.contains("core: Xray ") && text.trim_end().ends_with(" started"))
-            || text.trim_end() == "Wayrill TUN adapter ready")
-            && !self.started.swap(true, Ordering::AcqRel)
+        if (text.contains("core: Xray ") && text.trim_end().ends_with(" started"))
+            || text.trim_end() == "Wayrill TUN adapter ready"
         {
-            crate::diagnostics::process(self.source, self.origin);
+            self.mark_started();
         }
         let level = wayrill_diagnostics::xray_level(&text);
         let failed_outbound = level == Some("info") && outbound_failure(&text);
-        if !failed_outbound
-            && events.is_some_and(|e| {
-                e.routing
-                    .ingest_from(generation, self.origin, self.source, &text)
-            })
-        {
+        if !failed_outbound && level == Some("info") && events.is_some() {
             return;
         }
         if failed_outbound
@@ -917,6 +919,7 @@ pub(crate) fn spawn_with_token(
     let directory = exe
         .parent()
         .ok_or_else(|| ApiError::new("PATH", "Missing executable directory."))?;
+    let routing = matches!(&role, Role::Routing { .. });
     let launch::Launch {
         arguments,
         mode,
@@ -946,7 +949,16 @@ pub(crate) fn spawn_with_token(
     let (stdin_read, stdin_write) = pipe_pair(0, true)?;
     let (stdout_read, stdout_write) = pipe_pair(0, true)?;
     let (stderr_read, stderr_write) = pipe_pair(0, true)?;
-    for handle in [&stdin_write, &stdout_read, &stderr_read] {
+    // Only the routing process receives the write end of a one-way observation pipe.
+    let decisions = if routing && events.is_some() {
+        pipe_pair(0, true).ok()
+    } else {
+        None
+    };
+    for handle in [&stdin_write, &stdout_read, &stderr_read]
+        .into_iter()
+        .chain(decisions.as_ref().map(|(read, _)| read))
+    {
         // SAFETY: Each borrowed service pipe end stays live while its inheritance bit changes.
         if unsafe { SetHandleInformation(handle.0, HANDLE_FLAG_INHERIT, 0) } == 0 {
             return Err(os_error("Restrict pipe inheritance"));
@@ -954,6 +966,10 @@ pub(crate) fn spawn_with_token(
     }
     let mut inherited = vec![stdin_read.0, stdout_write.0, stderr_write.0];
     let mut packet_environment = String::new();
+    if let Some((_, write)) = &decisions {
+        inherited.push(write.0);
+        packet_environment.push_str(&format!("WAYRILL_DECISIONS={}\0", write.0 as usize));
+    }
     // Only these short-lived copies can be inherited. Original pipe ends
     // may remain staged while the service starts other helpers.
     let mut packet_handles = Vec::new();
@@ -1110,6 +1126,15 @@ pub(crate) fn spawn_with_token(
         lines: output.lines.clone(),
         output: output.clone(),
     };
+    if let (Some((read, write)), Some(events)) = (decisions, events.clone()) {
+        drop(write);
+        let pid = core.pid;
+        let _ = std::thread::Builder::new()
+            .name("wayrill-decisions".into())
+            .spawn(move || {
+                events.routing.consume(generation, pid, file(read));
+            });
+    }
     if let OutputMode::Reply(limit) = output.mode {
         let stdout = file(stdout_read);
         let reader = output.clone();
@@ -1190,33 +1215,38 @@ pub(crate) struct PacketRouter {
     pub metadata: Option<String>,
 }
 
-pub fn spawn_core_with_dns(
+pub fn spawn_routing(
     exe: &Path,
     identity: CoreIdentity<'_>,
     config: &Value,
-    dns: DnsIpc<'_>,
-    events: Arc<Events>,
-    generation: u64,
-    router: Option<PacketRouter>,
+    role: Role<'_>,
 ) -> Result<CoreProcess> {
-    let assets = exe.parent().unwrap();
-    let role = Role::Routing {
-        assets,
-        dns,
-        router: router.as_ref(),
-        events,
-        generation,
-    };
-    if router.is_none() {
+    if !matches!(
+        role,
+        Role::Routing {
+            router: Some(_),
+            ..
+        }
+    ) {
         return CoreLauncher::new(exe).spawn(identity, config, role);
     }
     crate::sockets::validate_udp_buffers(config)?;
-    let binary = crate::tun::worker_executable(assets.parent().unwrap())?;
+    let binary = crate::tun::worker_executable(exe.parent().unwrap().parent().unwrap())?;
     spawn_with_token(&binary, identity.token()?, config, role)
 }
 
-pub fn validate_core(exe: &Path, identity: CoreIdentity<'_>, config: &Value) -> Result<()> {
-    let core = CoreLauncher::new(exe).spawn(identity, config, Role::Validate)?;
+pub fn validate_core(
+    exe: &Path,
+    identity: CoreIdentity<'_>,
+    projection: &crate::resource_rules::Projection,
+) -> Result<()> {
+    let core = CoreLauncher::new(exe).spawn(
+        identity,
+        &projection.config,
+        Role::Validate {
+            assets: &projection.assets,
+        },
+    )?;
     let deadline = Instant::now() + XRAY_CONFIG_LOAD_TIMEOUT;
     loop {
         if let Some(code) = core.exit_code()? {

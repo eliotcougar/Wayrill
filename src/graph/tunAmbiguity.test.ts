@@ -3,7 +3,6 @@ import { makeNode } from './catalog';
 import { factoryDefaults } from './defaults';
 import { readRuleTable, tableSettings, type RuleTable } from './rules';
 import { compileRuntimeGraph } from './runtime';
-import { getRoutingTrace } from './routingTrace';
 import { exportWayrillRules } from './trafficRuleExport';
 import { importTrafficRules, parseTrafficRules } from './trafficRuleImport';
 import { importXrayConfig } from './xrayImport';
@@ -83,7 +82,9 @@ describe('ambiguous TUN ownership policy', () => {
     filter.data.settings = tableSettings(replaced, filter.data.settings);
     expect(compileRuntimeGraph(graph).capture!.inputs[0].ambiguousMask).toBeUndefined();
     expect(
-      rulesOf(graph).some((rule) => getRoutingTrace(rule)?.[0].rule === 'Ambiguous TUN ownership'),
+      Object.values(compileRuntimeGraph(graph).displayNames!.routing ?? {}).some(
+        (trail) => trail[0].rule === 'Ambiguous TUN ownership',
+      ),
     ).toBe(false);
     const explicit = parseTrafficRules(exportWayrillRules(current, 'Custom policy'));
     const mapped = importTrafficRules(
@@ -94,7 +95,9 @@ describe('ambiguous TUN ownership policy', () => {
     );
     filter.data.settings = tableSettings(mapped, filter.data.settings);
     const first = rulesOf(graph)[0];
-    expect(getRoutingTrace(first)?.[0].rule).toBe('Ambiguous TUN ownership');
+    expect(compileRuntimeGraph(graph).displayNames!.routing?.[0][0].rule).toBe(
+      'Ambiguous TUN ownership',
+    );
     expect(first.outboundTag).toBe('block');
   });
 
@@ -112,7 +115,7 @@ describe('ambiguous TUN ownership policy', () => {
       outboundTag: 'direct',
     });
     expect(rules[0].domain).toBeUndefined();
-    expect(getRoutingTrace(rules[0])?.[0]).toMatchObject({
+    expect(c.displayNames!.routing?.[0][0]).toMatchObject({
       filterId: 'filter',
       rule: 'Ambiguous TUN ownership',
       outputId: 'default',

@@ -26,7 +26,10 @@ import {
 import type { RuntimeCompilation } from '../graph/runtime';
 
 type Tab = 'proxy' | 'environment' | 'winhttp' | 'loopback' | 'protection';
-type Run = (method: string, params?: Record<string, unknown>) => Promise<void>;
+type Run = (
+  method: Extract<import('../serviceMethods').ServiceMethod, `system.capture.${string}`>,
+  params?: Record<string, unknown>,
+) => Promise<void>;
 function ProxySection({
   channel,
   row,
@@ -423,14 +426,9 @@ export default function SystemCaptureSettings({
   const run: Run = (method, params = {}) =>
     change(async () => {
       await serviceCall(method, params);
-      switch (method) {
-        case 'system.capture.clear':
-          return 'Settings cleared.';
-        case 'system.capture.restore':
-          return 'Previous settings restored.';
-        default:
-          return 'Updated.';
-      }
+      if (method === 'system.capture.clear') return 'Settings cleared.';
+      if (method === 'system.capture.restore') return 'Previous settings restored.';
+      return 'Updated.';
     });
   const inputs = captureProxyInputs(compiled, snapshot?.inputs ?? []);
   const row = (channel: CaptureChannel) => snapshot?.rows.find((r) => r.channel === channel);

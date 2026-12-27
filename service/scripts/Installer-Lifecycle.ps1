@@ -76,7 +76,7 @@ function Start-WayrillInstalledService {
     } catch { throw (Get-WayrillStartupError) }
 }
 function Invoke-WayrillInstallerApi {
-    param([ValidateSet('service.status','service.activity','system.capture.get','core.stop','core.stopForUpgrade')][string]$Method,[string]$OwnerSid)
+    param([ValidateSet('service.status','service.activity','system.capture.get','core.stop','core.stopForUpgrade','core.prepareUpgrade')][string]$Method,[string]$OwnerSid)
     $taskCli=Join-Path $env:ProgramFiles 'Wayrill\Service\wayrillctl.exe'
     $taskSid=[Security.Principal.WindowsIdentity]::GetCurrent().User.Value
     if ($taskSid -eq $OwnerSid -or $taskSid -eq 'S-1-5-18') {
@@ -84,7 +84,7 @@ function Invoke-WayrillInstallerApi {
         $taskExit=$LASTEXITCODE
     } else {
         # Alternate UAC credentials remain unauthorized in the public API. Run
-        # just these three fixed installer operations as SYSTEM, in a private
+        # just these fixed installer operations as SYSTEM, in a private
         # work directory; no parameters, credentials or arbitrary command path.
         $taskId=[Guid]::NewGuid().ToString('N')
         $taskName='Wayrill-Installer-'+$taskId
@@ -100,7 +100,7 @@ function Invoke-WayrillInstallerApi {
         $taskScript=Join-Path $taskWork 'call.ps1'
         $taskOutput=Join-Path $taskWork 'result.json'
         $taskSource=@'
-param([ValidateSet('service.status','service.activity','system.capture.get','core.stop','core.stopForUpgrade')][string]$Method)
+param([ValidateSet('service.status','service.activity','system.capture.get','core.stop','core.stopForUpgrade','core.prepareUpgrade')][string]$Method)
 $ErrorActionPreference='Stop'
 $taskText=(& (Join-Path $env:ProgramFiles 'Wayrill\Service\wayrillctl.exe') call $Method | Out-String)
 $taskExit=$LASTEXITCODE
@@ -289,6 +289,74 @@ function Stop-WayrillRouting([string]$OwnerSid,[switch]$ForUpgrade) {
     }
     if (-not (Test-WayrillRetiredRuntime $taskState)) { throw 'Routing has not fully stopped. Installed files were preserved.' }
     Assert-WayrillRecoveryComplete
+}
+function Get-WayrillProfileHash {
+    $profilePath=Join-Path $env:ProgramData 'Wayrill\profile.json'
+    if(Test-Path -LiteralPath $profilePath) { (Get-FileHash -LiteralPath $profilePath -Algorithm SHA256).Hash.ToLowerInvariant() }
+}
+function Assert-WayrillProfileHash($Intent) {
+    if ($Intent.profileSha256 -cne (Get-WayrillProfileHash)) { throw 'The applied configuration changed during preparation. Retry the installer.' }
+}
+function Read-WayrillPendingUpgrade($taskResume,$taskOwner) {
+  if (Test-Path -LiteralPath $taskResume) {
+   # Retry a failed file-copy/install step without discarding the protected
+   # handoff. The new service still validates every field and settings version.
+   $taskPending=Get-Content -LiteralPath $taskResume -Raw -Encoding UTF8 | ConvertFrom-Json
+   if ($taskPending.phase -eq 'retrying') { $taskPending=$taskPending.intent }
+   if ($taskPending.phase -ne 'completed') {
+    Assert-WayrillProfileHash $taskPending
+    if ($taskPending.version -ne 1 -or $taskPending.ownerSid -ne $taskOwner -or $taskPending.transactionId -notmatch '^[a-f0-9]{32}$') { throw 'The pending upgrade handoff does not match this installation. Its profile and installed files were preserved.' }
+    return $taskPending
+   }
+  }
+}
+# Older services lack the atomic preparation command. Keep the compatibility
+# snapshot and old WinHTTP translation confined to this path.
+function Invoke-WayrillLegacyPreparation($taskBefore,$taskOwner,$taskResume,$InstallerPid) {
+    $taskCapture=Invoke-WayrillInstallerApi -Method system.capture.get -OwnerSid $taskOwner
+    if ($taskBefore.core.state -notin @('running','stopped','failed') -or $taskBefore.config.revision -ne $taskCapture.revision) { throw 'The runtime is not ready for an upgrade. Wait for its current operation to finish.' }
+    $taskBindings=@($taskCapture.rows | Where-Object { $_.managed -and $_.request } | ForEach-Object {
+     $taskBinding=$_.request
+     if ($_.restoreVersion) { $taskBinding.expectedVersion=$_.restoreVersion }
+     $taskBinding
+    })
+    $taskIntent=Read-WayrillPendingUpgrade $taskResume $taskOwner
+    $taskPendingBindings=@()
+    if ($taskIntent) {
+        if ($taskIntent.revision -ne $taskCapture.revision) { throw 'The pending upgrade belongs to another configuration.' }
+        $taskProfileHash=$taskIntent.profileSha256
+        $taskId=$taskIntent.transactionId
+        # Only held channels will be restored by Stop. Preserve the original
+        # comparison value of every channel that is still awaiting recovery.
+        $taskPendingBindings=@($taskIntent.settings | Where-Object { $_ -and $_.channel -notin $taskBindings.channel })
+    } else {
+        $taskProfileHash=Get-WayrillProfileHash
+        $taskId=[Guid]::NewGuid().ToString('N')
+    }
+    $taskRouting=Get-WayrillUpgradeRouting $taskBefore $taskIntent
+    $taskIntent=[ordered]@{version=1;transactionId=$taskId;ownerSid=$taskOwner;revision=$taskBefore.config.revision;profileSha256=$taskProfileHash;resumeRouting=$taskRouting.resume;settings=$taskBindings+$taskPendingBindings}
+    if ($taskRouting.bootPending) { $taskIntent.bootPending=$true }
+    # Write intent before retirement. A canceled installer must not lose the
+    # information needed to resume routing and its protected applications.
+    if ($InstallerPid) { Set-WayrillInstallerRecoveryPhase $InstallerPid $taskOwner 'replacing' }
+    Save-WayrillUpgradeHandoff $taskIntent $taskResume
+    Stop-WayrillRouting -OwnerSid $taskOwner -ForUpgrade
+    $taskAfter=Invoke-WayrillInstallerApi -Method system.capture.get -OwnerSid $taskOwner
+    if ($taskAfter.revision -ne $taskBefore.config.revision) { throw 'The applied configuration changed during preparation. Retry the installer.' }
+    foreach($taskBinding in $taskBindings) {
+     $taskRow=@($taskAfter.rows | Where-Object channel -EQ $taskBinding.channel)
+     if ($taskRow.Count -ne 1 -or -not $taskRow[0].supported -or $taskRow[0].managed -or $taskRow[0].conflict) { throw 'The previous proxy assignment cannot be safely resumed.' }
+     if ($taskBinding.expectedVersion -and $taskBinding.expectedVersion -cne $taskRow[0].version -and
+         @($taskCapture.rows | Where-Object { $_.channel -eq $taskBinding.channel -and $_.restoreVersion }).Count) {
+      throw 'A Windows proxy assignment changed during preparation. External changes were preserved.'
+     }
+     $taskBinding.expectedVersion=$taskRow[0].version
+     # Older services exposed classic WinHTTP as the machine scope on Windows 10.
+     if ($taskBinding.channel -eq 'winhttpMachine' -and -not $taskRow[0].advancedSupported) { $taskBinding.channel='winhttpLegacy' }
+    }
+    Assert-WayrillProfileHash $taskIntent
+    Save-WayrillUpgradeHandoff $taskIntent $taskResume
+    return $taskIntent
 }
 function Get-WayrillUpgradeRouting($Snapshot,$Pending) {
     if ($Snapshot.core.state -eq 'running' -or $Snapshot.recovery.desiredState -eq 'running') {

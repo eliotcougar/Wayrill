@@ -124,13 +124,17 @@ function Start-WayrillInstallerRecovery([int]$InstallerPid, [string]$OwnerSid, $
     }
 }
 
-function Set-WayrillInstallerRecoveryPhase([int]$InstallerPid,[string]$OwnerSid,[string]$Phase) {
+function Set-WayrillInstallerRecoveryPhase([int]$InstallerPid,[string]$OwnerSid,[string]$Phase,[string]$ServiceInstance,[string]$TransactionId) {
     $state = Read-WayrillInstallerRecovery
     if (-not $state -or $state.installerPid -ne $InstallerPid -or $state.ownerSid -ne $OwnerSid -or -not (Test-WayrillInstallerAlive $state)) {
         throw 'Installer recovery does not belong to this setup process.'
     }
     $expected = if ($Phase -eq 'ready') { 'replacing' } else { 'armed' }
     if ($state.phase -ne $expected) { throw 'Unexpected installer recovery phase.' }
+    if ($ServiceInstance) {
+        $state | Add-Member serviceInstance $ServiceInstance
+        $state | Add-Member transactionId $TransactionId
+    }
     $state.phase = $Phase
     Save-WayrillUpgradeHandoff $state $wayrillRecoveryState
 }

@@ -80,6 +80,33 @@ try {
     Assert ((Get-WayrillUpgradeResult $handoff $id '1.0').ok) 'Setup must still read completion after a restart'
     Assert (-not (Get-WayrillUpgradeResult $handoff $id '2.0')) 'Setup must reject receipts from other versions'
     Assert (-not (Get-WayrillUpgradeResult $handoff ('b'*32) '1.0')) 'Setup must reject receipts from other transactions'
+    # A previous installer reclaimed one channel. A different channel was
+    # edited externally before the retry and must retain its original guard.
+    & {
+        $before=@{core=@{state='stopped'};config=@{revision=4}}
+        $held=@{channel='envUser';managed=$true;restoreVersion='original';request=@{channel='envUser';expectedVersion='active'}}
+        $external=@{channel='envMachine';supported=$true;version='external'}
+        $snapshot=@{revision=4;rows=@($held,$external)}
+        function Get-WayrillProfileHash { $snapshot.hash }
+        function Invoke-WayrillInstallerApi { $snapshot }
+        function Stop-WayrillRouting([string]$OwnerSid,[switch]$ForUpgrade) {
+            $snapshot.rows=@(@{channel='envUser';supported=$true;version='original'},$external)
+        }
+        $snapshot.hash='saved'
+        $pending=@{version=1;transactionId=$id;revision=4;ownerSid='owner';profileSha256='saved';resumeRouting=$true
+            settings=@(@{channel='envUser';expectedVersion='original'},@{channel='envMachine';expectedVersion='untouched'})}
+        Save-WayrillUpgradeHandoff $pending $handoff
+        foreach ($attempt in 1,2) {
+            $null=Invoke-WayrillLegacyPreparation $before 'owner' $handoff 0
+            $saved=Read-WayrillPendingUpgrade $handoff 'owner'
+            Assert ($saved.settings.Count -eq 2 -and ($saved.settings | Where-Object channel -EQ 'envMachine').expectedVersion -eq 'untouched') 'Retry must retain unrestored proxy assignments without adopting external edits'
+        }
+        $snapshot.hash='different'
+        $caught=$false
+        try { $null=Invoke-WayrillLegacyPreparation $before 'owner' $handoff 0 }
+        catch { $caught=$_.Exception.Message -like 'The applied configuration changed*' }
+        Assert $caught 'A retry cannot authorize different profile bytes at the same revision'
+    }
 } finally {
     if (Test-Path -LiteralPath $handoff) { Remove-Item -LiteralPath $handoff }
     if (Test-Path -LiteralPath ($handoff+'.tmp')) { Remove-Item -LiteralPath ($handoff+'.tmp') }

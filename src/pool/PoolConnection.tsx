@@ -242,7 +242,10 @@ export default function PoolConnection({
     setSelection(next.selection);
   }
 
-  async function command(method: string, params?: Record<string, unknown>) {
+  async function command(
+    method: 'pool.refresh' | 'pool.bind' | 'pool.enroll' | 'pool.disconnect' | 'pool.setInterval',
+    params?: Record<string, unknown>,
+  ) {
     const { job } = await serviceCall<{ job: number }>(method, params);
     try {
       await waitSubscriptionJob(job);

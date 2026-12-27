@@ -50,6 +50,8 @@ it('waits for the saved workspace and resends its schedule after a lost reply or
   expect(serviceCall).not.toHaveBeenCalled();
 
   await act(() => root.render(<Fixture graph={graph} />));
+  await act(() => root.render(<Fixture graph={structuredClone(graph)} />));
+  expect(configure).toHaveBeenCalledTimes(1);
   await act(() => vi.advanceTimersByTimeAsync(250));
   instanceId = 'replacement';
   await act(() => root.render(<Fixture graph={graph} instanceId={instanceId} />));

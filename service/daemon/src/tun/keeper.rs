@@ -160,17 +160,18 @@ fn wait_completion(
     replies: &mpsc::Receiver<Result<Response>>,
     id: u64,
     duration: Duration,
+    deadline: Instant,
 ) -> Result<Completion> {
-    let mut until = Instant::now() + duration;
+    let timeout = || failure("Sharing operation timed out; its adapter and journal were retained.");
+    let mut until = deadline.min(Instant::now() + duration);
     loop {
-        let response = replies
-            .recv_timeout(until.saturating_duration_since(Instant::now()))
-            .map_err(|_| {
-                failure("Sharing operation timed out; its adapter and journal were retained.")
-            })??;
+        let remaining = until
+            .checked_duration_since(Instant::now())
+            .ok_or_else(timeout)?;
+        let response = replies.recv_timeout(remaining).map_err(|_| timeout())??;
         if let Some(activity) = response.activity(id) {
             crate::activity::report(activity.clone());
-            until = Instant::now() + duration;
+            until = deadline.min(Instant::now() + duration);
             continue;
         }
         if response.id == id {
@@ -181,11 +182,45 @@ fn wait_completion(
     }
 }
 type WriteRequest = (Vec<u8>, mpsc::Sender<Result<()>>);
+type Replies = mpsc::Receiver<Result<Response>>;
+
+/// Only the reply stream leaves the coordinator. The client still holds the
+/// child, adapter identity and last confirmed observation while a call runs.
+pub(crate) struct Exchange {
+    id: u64,
+    duration: Duration,
+    deadline: Instant,
+    written: mpsc::Receiver<Result<()>>,
+    replies: Replies,
+}
+pub(crate) struct Observation {
+    id: u64,
+    replies: Replies,
+    result: Result<Completion>,
+}
+impl Exchange {
+    pub(crate) fn wait(self) -> Observation {
+        let result = self
+            .written
+            .recv_timeout(
+                self.duration
+                    .min(self.deadline.saturating_duration_since(Instant::now())),
+            )
+            .map_err(|_| failure("Sharing request timed out; inspect before retrying."))
+            .and_then(|written| written)
+            .and_then(|()| wait_completion(&self.replies, self.id, self.duration, self.deadline));
+        Observation {
+            id: self.id,
+            replies: self.replies,
+            result,
+        }
+    }
+}
 
 pub(super) struct Client {
     child: Child,
     writes: Option<mpsc::Sender<WriteRequest>>,
-    replies: mpsc::Receiver<Result<Response>>,
+    replies: Option<Replies>,
     next_id: u64,
     in_flight: Option<u64>,
     draining: bool,
@@ -268,7 +303,7 @@ impl Client {
         Ok(Self {
             child,
             writes: Some(writes),
-            replies,
+            replies: Some(replies),
             next_id: 0,
             in_flight: None,
             draining: false,
@@ -284,6 +319,9 @@ impl Client {
     }
     pub(super) fn draining(&self) -> bool {
         self.draining
+    }
+    pub(super) fn awaiting_reply(&self) -> bool {
+        !self.draining && self.replies.is_none()
     }
     pub(super) fn prepare_stop(&mut self) -> Result<()> {
         if self.draining {
@@ -303,7 +341,7 @@ impl Client {
             // old response receiver also bounds queued progress during drain.
             self.draining = true;
             self.writes = None;
-            self.replies = mpsc::channel().1;
+            self.replies = None;
             self.uncertain = Some(error.clone());
         }
         result
@@ -341,24 +379,8 @@ impl Client {
         params: Value,
         packets: Option<native::PacketEnds>,
     ) -> Result<Value> {
-        if self.draining {
-            return Err(failure(
-                "The sharing owner is draining; no new command was submitted.",
-            ));
-        }
-        // A timeout is not cancellation. Observe the outstanding operation
-        // before submitting another request to this native owner.
-        self.observe_in_flight()?;
-        let completion = match self.exchange(method, params, packets) {
-            Ok(completion) => completion,
-            Err(error) => {
-                self.uncertain = Some(error.clone());
-                return Err(error);
-            }
-        };
-        self.state = Some(completion.state);
-        self.uncertain = None;
-        let value = completion.outcome?;
+        let exchange = self.begin(method, params, packets)?;
+        let value = self.finish(exchange.wait())?;
         if matches!(method, "stop" | "keep") {
             let deadline = Instant::now() + Duration::from_secs(5);
             while !self.exited()? {
@@ -372,12 +394,49 @@ impl Client {
         }
         Ok(value)
     }
+    pub(super) fn begin(
+        &mut self,
+        method: &str,
+        params: Value,
+        packets: Option<native::PacketEnds>,
+    ) -> Result<Exchange> {
+        if self.draining {
+            return Err(failure(
+                "The sharing owner is draining; no new command was submitted.",
+            ));
+        }
+        // A timeout is not cancellation. Observe the outstanding operation
+        // before submitting another request to this native owner.
+        self.observe_in_flight()?;
+        self.exchange(method, params, packets)
+            .inspect_err(|error| self.uncertain = Some(error.clone()))
+    }
+    pub(super) fn finish(&mut self, observation: Observation) -> Result<Value> {
+        if self.in_flight != Some(observation.id) || self.replies.is_some() || self.draining {
+            return Err(failure(
+                "The sharing operation no longer owns this channel.",
+            ));
+        }
+        self.replies = Some(observation.replies);
+        let completion = match observation.result {
+            Ok(completion) => completion,
+            Err(error) => {
+                self.uncertain = Some(error.clone());
+                return Err(error);
+            }
+        };
+        self.in_flight = None;
+        self.state = Some(completion.state);
+        self.uncertain = None;
+        completion.outcome
+    }
     fn observe_in_flight(&mut self) -> Result<()> {
         let Some(id) = self.in_flight else {
             return Ok(());
         };
+        let replies = self.replies.as_ref().ok_or_else(busy)?;
         for _ in 0..128 {
-            match self.replies.try_recv() {
+            match replies.try_recv() {
                 Ok(Ok(response)) => {
                     if let Some(activity) = response.activity(id) {
                         crate::activity::report(activity.clone());
@@ -402,7 +461,7 @@ impl Client {
         method: &str,
         mut params: Value,
         packets: Option<native::PacketEnds>,
-    ) -> Result<Completion> {
+    ) -> Result<Exchange> {
         if self.exited()? {
             return Err(failure(
                 "Sharing recovery component ended. Inspect recovery before restarting.",
@@ -427,13 +486,16 @@ impl Client {
             return Err(failure("Sharing request exceeds capacity."));
         }
         bytes.push(b'\n');
-        let duration = Duration::from_secs(match method {
+        // Progress can extend the idle budget, never the whole exchange.
+        // On expiry the original request stays in flight until reconciled.
+        const MAX_WAIT: Duration = Duration::from_secs(240);
+        let duration = match method {
             // Adapter reactivation, enumeration and worker startup can all
             // run before the first Windows sharing progress notification.
-            "start" | "replaceWorker" | "repair" => 240,
-            "stop" | "keep" => 90,
-            _ => 25,
-        });
+            "start" | "replaceWorker" | "repair" => MAX_WAIT,
+            "stop" | "keep" => Duration::from_secs(90),
+            _ => Duration::from_secs(25),
+        };
         let (done, written) = mpsc::channel();
         self.writes
             .as_ref()
@@ -441,12 +503,13 @@ impl Client {
             .send((bytes, done))
             .map_err(|_| failure("Sharing channel closed."))?;
         self.in_flight = Some(id);
-        written
-            .recv_timeout(duration)
-            .map_err(|_| failure("Sharing request timed out; inspect before retrying."))??;
-        let completion = wait_completion(&self.replies, id, duration)?;
-        self.in_flight = None;
-        Ok(completion)
+        Ok(Exchange {
+            id,
+            duration,
+            deadline: Instant::now() + MAX_WAIT,
+            written,
+            replies: self.replies.take().expect("idle keeper owns replies"),
+        })
     }
     pub(super) fn pid(&self) -> u32 {
         self.child.id()
@@ -1101,6 +1164,21 @@ pub(crate) fn run() -> Result<()> {
 mod tests {
     use super::*;
     #[test]
+    fn expired_repair_leaves_late_completion_for_reconciliation() {
+        let (send, replies) = mpsc::channel();
+        send.send(Ok(Response {
+            id: 7,
+            reply: Reply::Complete(Box::new(Completion {
+                state: test_state(false),
+                outcome: Ok(json!({})),
+            })),
+        }))
+        .unwrap();
+        let expired = Instant::now() - Duration::from_secs(1);
+        assert!(wait_completion(&replies, 7, Duration::from_secs(25), expired).is_err());
+        assert_eq!(replies.try_recv().unwrap().unwrap().id, 7);
+    }
+    #[test]
     fn queued_command_waits_through_native_maintenance_without_treating_it_as_completion() {
         let (send, replies) = mpsc::channel();
         let worker = std::thread::spawn(move || {
@@ -1133,7 +1211,14 @@ mod tests {
         let count = observed.clone();
         let result = crate::activity::observe(
             move |_| count.set(count.get() + 1),
-            || wait_completion(&replies, 7, Duration::from_millis(250)),
+            || {
+                wait_completion(
+                    &replies,
+                    7,
+                    Duration::from_millis(250),
+                    Instant::now() + Duration::from_secs(5),
+                )
+            },
         );
         drop(replies);
         worker.join().unwrap();
@@ -1155,7 +1240,7 @@ mod tests {
         let mut client = Client {
             child,
             writes: None,
-            replies,
+            replies: Some(replies),
             next_id: 0,
             in_flight: None,
             draining: false,
@@ -1195,7 +1280,7 @@ mod tests {
         let mut client = Client {
             child,
             writes: None,
-            replies,
+            replies: Some(replies),
             next_id: 0,
             in_flight: None,
             draining: false,
@@ -1271,7 +1356,7 @@ mod tests {
         let mut client = Client {
             child,
             writes: Some(writes),
-            replies: received,
+            replies: Some(received),
             next_id: 0,
             in_flight: None,
             draining: false,
@@ -1335,7 +1420,17 @@ mod tests {
                 })),
             }))
             .unwrap();
-        let preflight = client.call("preflight", json!({}));
+        let repair = client.begin("repair", json!({}), None).unwrap();
+        let waiting = std::thread::spawn(move || repair.wait());
+        // Even after the reader sees completion, the coordinator must consume
+        // its observation before any subsequent request can borrow the channel.
+        let reply = waiting.join().unwrap();
+        assert_eq!(
+            client.call("status", json!({})).unwrap_err().code,
+            "ICS_BUSY"
+        );
+        assert_eq!(client.next_id, 3);
+        let preflight = client.finish(reply);
         let recovered = client.sharing_status();
         let alive = !client.exited().unwrap();
         drop(client.child.stdin.take());
@@ -1444,7 +1539,7 @@ mod tests {
         let mut client = Client {
             child,
             writes: Some(writes),
-            replies,
+            replies: Some(replies),
             next_id: 1,
             in_flight: Some(1),
             draining: false,

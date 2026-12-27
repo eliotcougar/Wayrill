@@ -283,6 +283,79 @@
       "oneOf": [
         {
           "type": "object",
+          "x-result": "Preparation",
+          "properties": {
+            "apiVersion": { "const": 1 },
+            "id": { "type": "integer", "minimum": 0, "maximum": 18446744073709551615 },
+            "method": { "const": "core.prepareUpgrade" },
+            "params": { "type": "object", "additionalProperties": false }
+          },
+          "required": ["apiVersion", "id", "method"],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "x-result": "ServiceSnapshot",
+          "properties": {
+            "apiVersion": { "const": 1 },
+            "id": { "type": "integer", "minimum": 0, "maximum": 18446744073709551615 },
+            "method": { "const": "core.stopForUpgrade" },
+            "params": { "type": "object", "additionalProperties": false }
+          },
+          "required": ["apiVersion", "id", "method"],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "x-result": "ScheduleVersion",
+          "properties": {
+            "apiVersion": { "const": 1 },
+            "id": { "type": "integer", "minimum": 0, "maximum": 18446744073709551615 },
+            "method": { "const": "resources.scheduleVersion" },
+            "params": { "type": "object", "additionalProperties": false }
+          },
+          "required": ["apiVersion", "id", "method"],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "x-result": "Upload",
+          "properties": {
+            "apiVersion": { "const": 1 },
+            "id": { "type": "integer", "minimum": 0, "maximum": 18446744073709551615 },
+            "method": { "const": "resources.uploadPrepare" },
+            "params": { "type": "object", "additionalProperties": false }
+          },
+          "required": ["apiVersion", "id", "method"],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "x-result": "Ticket",
+          "properties": {
+            "apiVersion": { "const": 1 },
+            "id": { "type": "integer", "minimum": 0, "maximum": 18446744073709551615 },
+            "method": { "const": "routing.diagnosticPrepare" },
+            "params": { "type": "object", "additionalProperties": false }
+          },
+          "required": ["apiVersion", "id", "method"],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "x-result": "Job",
+          "properties": {
+            "apiVersion": { "const": 1 },
+            "id": { "type": "integer", "minimum": 0, "maximum": 18446744073709551615 },
+            "method": { "const": "subscriptions.prepareRun" },
+            "params": { "type": "object", "additionalProperties": false }
+          },
+          "required": ["apiVersion", "id", "method"],
+          "additionalProperties": false
+        },
+        {
+          "x-result": "Ticket",
+          "type": "object",
           "properties": {
             "apiVersion": { "const": 1 },
             "id": { "type": "integer", "minimum": 0, "maximum": 18446744073709551615 },
@@ -298,6 +371,7 @@
           "additionalProperties": false
         },
         {
+          "x-result": "Receipt",
           "type": "object",
           "properties": {
             "apiVersion": { "const": 1 },
@@ -497,6 +571,7 @@
           "additionalProperties": false
         },
         {
+          "x-result": "ServiceSnapshot",
           "type": "object",
           "properties": {
             "apiVersion": {
@@ -527,6 +602,7 @@
           "additionalProperties": false
         },
         {
+          "x-result": "Validation",
           "type": "object",
           "properties": {
             "apiVersion": {
@@ -566,6 +642,7 @@
           "additionalProperties": false
         },
         {
+          "x-result": "ServiceSnapshot",
           "type": "object",
           "properties": {
             "apiVersion": {
@@ -624,6 +701,7 @@
           "additionalProperties": false
         },
         {
+          "x-result": "ServiceSnapshot",
           "type": "object",
           "properties": {
             "apiVersion": {
@@ -850,6 +928,7 @@
           "additionalProperties": false
         },
         {
+          "x-result": "ResourceStatus",
           "type": "object",
           "properties": {
             "apiVersion": {
@@ -874,6 +953,7 @@
           "additionalProperties": false
         },
         {
+          "x-result": "ResourceStatus",
           "type": "object",
           "properties": {
             "apiVersion": {
@@ -890,18 +970,18 @@
             "params": {
               "type": "object",
               "properties": {
-                "files": {
-                  "type": "array",
-                  "maxItems": 256,
-                  "items": {
-                    "$ref": "#/$defs/resourcePlan"
-                  }
-                },
-                "reloadAfterAutoUpdates": {
-                  "type": "boolean"
+                "base": { "$ref": "#/$defs/resourceScheduleVersion" },
+                "schedule": {
+                  "type": "object",
+                  "properties": {
+                    "files": { "type": "array", "maxItems": 256, "items": { "$ref": "#/$defs/resourcePlan" } },
+                    "reloadAfterAutoUpdates": { "type": "boolean" }
+                  },
+                  "required": ["files"],
+                  "additionalProperties": false
                 }
               },
-              "required": ["files"],
+              "required": ["base", "schedule"],
               "additionalProperties": false
             }
           },
@@ -909,6 +989,7 @@
           "additionalProperties": false
         },
         {
+          "x-result": "ResourceStatus",
           "type": "object",
           "properties": {
             "apiVersion": {
@@ -942,6 +1023,7 @@
           "additionalProperties": false
         },
         {
+          "x-result": "Readiness",
           "type": "object",
           "properties": {
             "apiVersion": {
@@ -985,6 +1067,7 @@
           "additionalProperties": false
         },
         {
+          "x-result": "Upload",
           "type": "object",
           "properties": {
             "apiVersion": {
@@ -1001,6 +1084,7 @@
             "params": {
               "type": "object",
               "properties": {
+                "upload": { "type": "string" },
                 "id": {
                   "type": "string",
                   "maxLength": 80
@@ -1027,6 +1111,7 @@
           "additionalProperties": false
         },
         {
+          "x-result": "Received",
           "type": "object",
           "properties": {
             "apiVersion": {
@@ -1066,6 +1151,7 @@
           "additionalProperties": false
         },
         {
+          "x-result": "ResourceStatus",
           "type": "object",
           "properties": {
             "apiVersion": {
@@ -1095,6 +1181,7 @@
           "additionalProperties": false
         },
         {
+          "x-result": "ImportResult",
           "type": "object",
           "properties": {
             "apiVersion": {
@@ -1605,6 +1692,7 @@
           "additionalProperties": false
         },
         {
+          "x-result": "Health",
           "type": "object",
           "properties": {
             "apiVersion": {
@@ -1629,6 +1717,7 @@
           "additionalProperties": false
         },
         {
+          "x-result": "Health",
           "type": "object",
           "properties": {
             "apiVersion": {
@@ -1661,6 +1750,7 @@
           "additionalProperties": false
         },
         {
+          "x-result": "ServiceSnapshot",
           "type": "object",
           "properties": {
             "apiVersion": {
@@ -2927,6 +3017,14 @@
             "items": {
               "$ref": "#/$defs/routingHop"
             }
+          }
+        },
+        "routingPredicates": {
+          "type": "object", "maxProperties": 16384,
+          "propertyNames": { "pattern": "^(0|[1-9][0-9]*)$" },
+          "additionalProperties": {
+            "type": "array", "maxItems": 768,
+            "items": { "type": "integer", "minimum": 0, "maximum": 767 }
           }
         },
         "routingDefault": {
