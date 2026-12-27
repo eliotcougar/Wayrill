@@ -60,9 +60,11 @@ export default function useClosePersistence(
           const workspaceText = data.workspaceReady ? data.workspace() : null;
           const stashText = data.stashReady ? data.stash() : null;
           const base = data.stashBase?.();
-          if (workspaceText !== null) await protectedWrite('workspace', workspaceText);
-          if (!current()) return;
+          // On reopen links resolve from the library. Save definitions first so
+          // a crash between writes can't replace new credentials with old ones.
           if (stashText !== null) await protectedWrite('stash', stashText, base);
+          if (!current()) return;
+          if (workspaceText !== null) await protectedWrite('workspace', workspaceText);
           if (!current()) return;
           const unchanged = () => {
             const next = latest.current;

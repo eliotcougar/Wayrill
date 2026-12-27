@@ -79,38 +79,48 @@ export function entryLink(stash: Stash, entry: StashEntry): StashLink {
   if (!link) throw new Error('This Stash entry changed or disappeared. Select it again.');
   return link;
 }
+// The immutable definition is the edit revision. Health, stars and locks may
+// change independently without invalidating the editor.
+export type StashWrite =
+  | { target: 'new'; groupId: string; entry: StashEntry }
+  | { target: 'linked'; link: StashLink; base: StashEntry; entry: StashEntry };
+
 export function putStashEntry(
   stash: Stash,
   entry: StashEntry,
   destination?: StashLink | string,
   expected?: StashEntry,
 ): Stash {
-  return putStashEntries(stash, [{ entry, destination, expected }]);
+  if (!destination || typeof destination === 'string')
+    return putStashEntries(stash, [
+      { target: 'new', groupId: destination ?? DEFAULT_GROUP_ID, entry },
+    ]);
+  const base = expected ?? findStashEntry(stash, destination);
+  if (!base) throw new Error('This Stash entry no longer exists. Reopen it before saving.');
+  return putStashEntries(stash, [{ target: 'linked', link: destination, base, entry }]);
 }
 
 /** Validate against one snapshot and copy each edited group just once. */
-export function putStashEntries(
-  stash: Stash,
-  writes: readonly { entry: StashEntry; destination?: StashLink | string; expected?: StashEntry }[],
-): Stash {
+export function putStashEntries(stash: Stash, writes: readonly StashWrite[]): Stash {
   if (!writes.length) return stash;
   const groups = new Map(stash.groups.map((group) => [group.id, group]));
   const changes = new Map<
     string,
     { replacements: Map<string, StashEntry>; additions: StashEntry[] }
   >();
-  for (const { entry, destination, expected } of writes) {
-    const link = typeof destination === 'string' ? undefined : destination;
-    const groupId =
-      typeof destination === 'string' ? destination : (link?.groupId ?? DEFAULT_GROUP_ID);
-    const previous = link && findStashEntry(stash, link);
-    if (link && !previous)
-      throw new Error('This Stash entry no longer exists. Reopen it before saving.');
-    if (
-      expected &&
-      (!previous || definitionKeys.some((key) => !jsonEqual(previous[key], expected[key])))
-    )
-      throw new Error('This Stash entry changed while editing. Reopen it before saving.');
+  for (const write of writes) {
+    const { entry } = write;
+    const groupId = write.target === 'new' ? write.groupId : write.link.groupId;
+    const previous = write.target === 'linked' && findStashEntry(stash, write.link);
+    if (write.target === 'linked') {
+      if (!previous) throw new Error('This Stash entry no longer exists. Reopen it before saving.');
+      if (
+        entry.id !== previous.id ||
+        (previous !== write.base &&
+          definitionKeys.some((key) => !jsonEqual(previous[key], write.base[key])))
+      )
+        throw new Error('This Stash entry changed while editing. Reopen it before saving.');
+    }
     let change = changes.get(groupId);
     if (!change) {
       change = { replacements: new Map(), additions: [] };

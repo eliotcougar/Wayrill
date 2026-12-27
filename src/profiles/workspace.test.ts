@@ -134,6 +134,31 @@ describe('Shared outbound definitions', () => {
       ],
     });
     expect(parseStash(serializeStash(saved.stash))).toEqual(saved.stash);
+
+    const local = structuredClone(saved.graph);
+    const first = local.nodes.find((n) => n.id === 'test-first')!;
+    first.data.settings.tag = 'instance-only';
+    expect(syncGraphEdits(saved.graph, local, saved.stash).stash).toBe(saved.stash);
+    first.data.settings.redirect = '127.0.0.1:19501';
+    const rotated = syncGraphEdits(saved.graph, local, saved.stash);
+    // Simulate shutdown between the definition write and the workspace write.
+    const reopened = syncStashEdits(
+      parseGraph(serializeGraph(saved.graph)),
+      undefined,
+      parseStash(serializeStash(rotated.stash)),
+    );
+    expect(reopened.nodes.find((n) => n.id === 'test-first')!.data.settings.redirect).toBe(
+      '127.0.0.1:19501',
+    );
+    expect(reopened.nodes.find((n) => n.id === 'chain')!.data.settings.steps).toEqual(
+      chain.data.settings.steps,
+    );
+    expect(stashRows(rotated.stash, 'proxy-chain')[0].entry.profile!.settings.steps).toContain(
+      '127.0.0.1:19501',
+    );
+    expect(() => syncGraphEdits(saved.graph, local, rotated.stash, false, saved.stash)).toThrow(
+      /changed while editing/,
+    );
   });
   it('rejects stale library editor saves and does not mutate the prior snapshot', () => {
     const { stash, graph } = setup(),

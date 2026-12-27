@@ -23,12 +23,12 @@ import {
   entryIsPrepared,
   entryLink,
   findStashEntry,
-  putStashEntry,
   removeStashEntries,
   lockStashEntry,
   starStashEntry,
   type StashEntryEdit,
 } from '../profiles/stashModel';
+import { commitDefinitions } from '../profiles/workspace';
 import { exportFile } from '../exportFile';
 import PreparedOutboundLibrary from './PreparedOutboundLibrary';
 import { EditorTabs, EditorTabPanels, useEditorTabs } from './EditorTabs';
@@ -999,7 +999,13 @@ export default function ConfigurationStash({
                 onChoose={(entry) => setChosen(entryLink(store.stash, entry))}
                 onUse={onUse ? (entry) => chooseEntry(entry, false) : undefined}
                 onSave={(entry, edit) =>
-                  store.update((current) => putStashEntry(current, entry, edit?.link, edit?.entry))
+                  store.update((current) =>
+                    commitDefinitions(current, [
+                      edit
+                        ? { target: 'linked', link: edit.link, base: edit.entry, entry }
+                        : { target: 'new', groupId: DEFAULT_GROUP_ID, entry },
+                    ]),
+                  )
                 }
                 onDelete={(entry) =>
                   store.update((current) =>
@@ -1111,7 +1117,9 @@ export default function ConfigurationStash({
           graph={graph}
           onSave={(entry) => {
             const { group } = newOutbound;
-            const saved = store.update((current) => putStashEntry(current, entry, group));
+            const saved = store.update((current) =>
+              commitDefinitions(current, [{ target: 'new', groupId: group, entry }]),
+            );
             const count = stashRows(saved).filter((row) => row.group.id === group).length;
             setGroupId(group);
             setQuery('');
@@ -1128,7 +1136,14 @@ export default function ConfigurationStash({
           graph={graph}
           onSave={(next) =>
             store.update((current) =>
-              putStashEntry(current, next, editingEntry.link, editingEntry.entry),
+              commitDefinitions(current, [
+                {
+                  target: 'linked',
+                  link: editingEntry.link,
+                  base: editingEntry.entry,
+                  entry: next,
+                },
+              ]),
             )
           }
           onClose={() => setEditingEntry(undefined)}
@@ -1152,7 +1167,7 @@ export default function ConfigurationStash({
         <span>
           {busy
             ? 'Processing…'
-            : store.saving
+            : store.saveStatus === 'saving'
               ? 'Saving encrypted stash…'
               : layerMode
                 ? 'Pool layer draft'

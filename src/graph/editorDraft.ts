@@ -1,7 +1,8 @@
 import { jsonEqual, jsonRecord } from './xrayJson';
 import { resolveGraph } from './defaults';
 import { isOutboundKind } from '@wayrill/core/profileImport';
-import type { GraphState, RuleNodeData } from './types';
+import { readRuleTable, tableSettings } from './rules';
+import type { GraphState, RuleNode, RuleNodeData } from './types';
 
 /** Settings and native configuration together describe one endpoint and its credentials. */
 export function conflictingOutboundEdit(
@@ -51,7 +52,7 @@ function rows<T extends { id: string }>(
   before: T[],
   draft: T[],
   latest: T[],
-  check?: (before: T, draft: T, latest: T) => void,
+  merge: (before: T, draft: T, latest: T) => T = fields,
 ): T[] {
   const originals = new Map(before.map((row) => [row.id, row]));
   const edits = new Map(draft.map((row) => [row.id, row]));
@@ -66,10 +67,61 @@ function rows<T extends { id: string }>(
     const original = originals.get(id),
       edit = edits.get(id),
       now = current.get(id);
-    if (original && edit && now) check?.(original, edit, now);
-    const value = fields(original, edit, now);
+    const value =
+      original && edit && now ? merge(original, edit, now) : fields(original, edit, now);
     return value === undefined ? [] : [value];
   });
+}
+
+// First-match order is policy. If both editors changed it differently, merging
+// their arrays by appending the missing IDs could silently move a blocking rule.
+function orderedRows<T extends { id: string }>(before: T[], draft: T[], latest: T[]) {
+  const ids = (items: T[]) => items.map((item) => item.id);
+  fields(ids(before), ids(draft), ids(latest));
+  // The match and its destination are one decision. Combining two different
+  // edits to the same row could forward traffic neither author intended.
+  return rows(before, draft, latest, (original, edit, now) => {
+    if (jsonEqual(original, edit)) return now;
+    if (jsonEqual(original, now) || jsonEqual(edit, now)) return edit;
+    return conflict();
+  });
+}
+
+function filterDraft({ settings }: RuleNodeData) {
+  const extra = { ...settings };
+  for (const key of ['outputs', 'rules', 'defaultOutput', 'ruleSource', 'tunAmbiguity'])
+    delete extra[key];
+  const { outputs: ports, rules: entries, ...policy } = readRuleTable(settings);
+  return { ports, entries, policy, extra };
+}
+
+function mergeNode(before: RuleNode, draft: RuleNode, latest: RuleNode): RuleNode {
+  if (before.data.kind !== latest.data.kind && !jsonEqual(before.data, draft.data)) conflict();
+  if (conflictingOutboundEdit(before.data, draft.data, latest.data)) conflict();
+  if (
+    before.data.kind !== 'routing-filter' ||
+    draft.data.kind !== before.data.kind ||
+    latest.data.kind !== before.data.kind ||
+    jsonEqual(before.data.settings, draft.data.settings) ||
+    jsonEqual(before.data.settings, latest.data.settings)
+  )
+    return fields(before, draft, latest);
+
+  const base = filterDraft(before.data),
+    edit = filterDraft(draft.data),
+    now = filterDraft(latest.data);
+  const settings = tableSettings(
+    {
+      ...fields(base.policy, edit.policy, now.policy),
+      outputs: orderedRows(base.ports, edit.ports, now.ports),
+      rules: orderedRows(base.entries, edit.entries, now.entries),
+    },
+    fields(base.extra, edit.extra, now.extra),
+  );
+  // Independently valid edits can combine into a dangling output or source.
+  readRuleTable(settings);
+  const withTable = (node: RuleNode) => ({ ...node, data: { ...node.data, settings } });
+  return fields(withTable(before), withTable(draft), withTable(latest));
 }
 
 /** Commit an atomic modal draft without replacing changes made while it was open. */
@@ -90,10 +142,7 @@ export function commitEditorDraft(
       : graph.nodes;
   return {
     ...merged,
-    nodes: rows(nodes(before), nodes(draft), nodes(latest), (before, draft, latest) => {
-      if (before.data.kind !== latest.data.kind && !jsonEqual(before.data, draft.data)) conflict();
-      if (conflictingOutboundEdit(before.data, draft.data, latest.data)) conflict();
-    }),
+    nodes: rows(nodes(before), nodes(draft), nodes(latest), mergeNode),
     edges: rows(before.edges, draft.edges, latest.edges),
   };
 }

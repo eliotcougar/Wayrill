@@ -3,6 +3,8 @@ import { act, useCallback } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import useProtectedSlot from './useProtectedSlot';
+import useGraphEditor from './useGraphEditor';
+import useStash from './profiles/useStash';
 
 const mock = vi.hoisted(() => ({ available: true, read: vi.fn(), write: vi.fn() }));
 vi.mock('./protectedStorage', () => ({
@@ -42,6 +44,28 @@ afterEach(async () => {
 });
 
 describe('protected document lifecycle', () => {
+  it('keeps a graph behind a failed Stash save until the linked definitions are durable', async () => {
+    mock.read.mockResolvedValue(null);
+    mock.write.mockRejectedValueOnce(new Error('disk full'));
+    let editor!: ReturnType<typeof useGraphEditor>;
+    function LinkedEditor() {
+      const library = useStash();
+      editor = useGraphEditor(library.ready ? library.stash : undefined, library);
+      return null;
+    }
+    await act(() => root.render(<LinkedEditor />));
+    const tick = () => act(() => vi.advanceTimersByTimeAsync(500));
+    await tick();
+    await tick();
+    expect(editor.saveStatus).toBe('unavailable');
+    expect(mock.write.mock.calls.map(([slot]) => slot)).toEqual(['stash']);
+    await act(() => editor.addNode('socks-outbound', { x: 100, y: 200 }));
+    await tick();
+    await tick();
+    expect(editor.saveStatus).toBe('saved');
+    expect(mock.write.mock.calls.map(([slot]) => slot)).toEqual(['stash', 'stash', 'workspace']);
+  });
+
   it('never writes the initial example before protected data has loaded', async () => {
     const load = vi.fn(),
       pending = deferred<string | null>();

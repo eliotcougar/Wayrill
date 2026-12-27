@@ -84,10 +84,10 @@ it('flushes an edit made during a pending close write before destroying the wind
     await Promise.resolve();
   });
   expect(mock.write.mock.calls).toEqual([
+    ['stash', 'stash', 'stash-base'],
     ['workspace', 'old'],
     ['stash', 'stash', 'stash-base'],
     ['workspace', 'new'],
-    ['stash', 'stash', 'stash-base'],
   ]);
   expect(mock.invoke.mock.calls).toContainEqual(completion(1));
   expect(error).not.toHaveBeenCalled();

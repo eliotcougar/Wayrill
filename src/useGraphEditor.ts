@@ -60,7 +60,7 @@ function refreshFromLibrary(graph: GraphState, previous: Stash | undefined, late
 
 export default function useGraphEditor(
   stash?: Stash,
-  store?: Pick<ReturnType<typeof useStash>, 'get' | 'update'>,
+  store?: Pick<ReturnType<typeof useStash>, 'get' | 'update' | 'saveStatus'>,
   blocked = false,
   initial?: GraphState,
   drawDrag?: (nodes: RuleNode[]) => void,
@@ -94,16 +94,27 @@ export default function useGraphEditor(
         : serializeWorkspace(graph, base);
     };
   }, [history.present.graph, baseline]);
-  const storage = useProtectedSlot('workspace', workspace, async (text) => {
-    if (text !== null) {
-      const { graph, baseline } = await readWorkspace(text);
-      const next = initialWorkspaceHistory(graph);
-      poolBase.current = baseline;
-      current.current = next;
-      setHistory(next);
-    }
-    setLoadVersion((version) => version + 1);
-  });
+  // Linked definitions must be durable before the graph that references them.
+  // A failed Stash write must never unblock the workspace autosave.
+  const waitingForStash =
+    !!store && (store.saveStatus === 'saving' || history.present.stash !== stash);
+  const stashWriteFailed = store?.saveStatus === 'unavailable';
+  const storage = useProtectedSlot(
+    'workspace',
+    workspace,
+    async (text) => {
+      if (text !== null) {
+        const { graph, baseline } = await readWorkspace(text);
+        const next = initialWorkspaceHistory(graph);
+        poolBase.current = baseline;
+        current.current = next;
+        setHistory(next);
+      }
+      setLoadVersion((version) => version + 1);
+    },
+    undefined,
+    waitingForStash || stashWriteFailed,
+  );
 
   const publish = useCallback((next: WorkspaceHistory, persist = true) => {
     const store = libraryStore.current;
@@ -131,10 +142,11 @@ export default function useGraphEditor(
     }
     const base = library && libraryTransform ? libraryTransform(library) : library;
     const graphBefore = previous.present.graph;
-    const draft = normalizeMainOutbound(transform(graphBefore));
+    const transformed = normalizeMainOutbound(transform(graphBefore));
+    const draft = adopt && base ? refreshFromLibrary(transformed, undefined, base) : transformed;
     const synced =
       record && store && base
-        ? syncGraphEdits(graphBefore, draft, base, adopt)
+        ? syncGraphEdits(graphBefore, draft, base, adopt, library)
         : { graph: draft, stash: base };
     const graph = record
       ? syncXrayConnections(
@@ -490,7 +502,7 @@ export default function useGraphEditor(
     serialize,
     serializeForClose: closeSerializers.workspace,
     serializeStashForClose: closeSerializers.stash,
-    saveStatus: storage.status,
+    saveStatus: stashWriteFailed ? 'unavailable' : waitingForStash ? 'saving' : storage.status,
     storageError: storage.error || libraryError,
     storageReady: storage.ready,
     loading: storage.loading,

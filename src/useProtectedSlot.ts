@@ -27,6 +27,7 @@ export default function useProtectedSlot(
   serialize: () => string,
   onLoad: (text: string | null) => void | Promise<void>,
   base?: string,
+  deferSave = false,
 ) {
   const desktop = protectedStorageAvailable();
   const [ready, setReady] = useState(!desktop);
@@ -82,7 +83,7 @@ export default function useProtectedSlot(
   }, [desktop, slot]);
 
   useEffect(() => {
-    if (!desktop || !ready) return;
+    if (!desktop || !ready || deferSave) return;
     const lifetime = effectLifetime();
     setStatus('saving');
     const timer = setTimeout(() => {
@@ -105,7 +106,7 @@ export default function useProtectedSlot(
       lifetime.dispose();
       clearTimeout(timer);
     };
-  }, [base, desktop, ready, serialize, slot]);
+  }, [base, deferSave, desktop, ready, serialize, slot]);
 
   return { ready, loading, error, status };
 }

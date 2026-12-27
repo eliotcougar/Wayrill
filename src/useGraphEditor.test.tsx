@@ -64,6 +64,7 @@ it('flushes the latest library and linked graph when a refresh completes while e
   ).groups[0];
   let library: Stash = { format: 'wayrill.stash', version: 3, groups: [group] };
   const store = {
+    saveStatus: 'session' as const,
     get: () => library,
     update: vi.fn((transform: (s: Stash) => Stash) => (library = transform(library))),
   };
@@ -388,6 +389,7 @@ it('freezes edits, imports, keyboard node movement and history during a lifecycl
 it('restores graph and stash as one Undo/Redo transaction and rejects restoration while blocked', async () => {
   let library: Stash = { format: 'wayrill.stash', version: 3, groups: [] };
   const store = {
+    saveStatus: 'session' as const,
     get: () => library,
     update: vi.fn((transform: (s: Stash) => Stash) => (library = transform(library))),
   };
@@ -423,7 +425,7 @@ it('restores graph and stash as one Undo/Redo transaction and rejects restoratio
 
 it('follows the service’s Pool graph after a drag without writing back the Stash', async () => {
   const library: Stash = { format: 'wayrill.stash', version: 3, groups: [] };
-  const store = { get: () => library, update: vi.fn() };
+  const store = { saveStatus: 'session' as const, get: () => library, update: vi.fn() };
   await act(() => root.render(<Harness stash={library} store={store} />));
   const poolId = '0123456789abcdef0123456789abcdef';
   const original = {
@@ -459,6 +461,7 @@ it('follows the service’s Pool graph after a drag without writing back the Sta
 it('restores viewports only when Undo or Redo crosses a whole-graph replacement', async () => {
   let library: Stash = { format: 'wayrill.stash', version: 3, groups: [] };
   const store = {
+    saveStatus: 'session' as const,
     get: () => library,
     update: (transform: (s: Stash) => Stash) => (library = transform(library)),
   };

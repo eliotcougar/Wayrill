@@ -5,7 +5,8 @@ import { conflictingOutboundEdit } from '../graph/editorDraft';
 import { preparedEntry, profileNode, samePreparedDefinition } from '../graph/composites';
 import { jsonEqual } from '../graph/xrayJson';
 import { applyStashedEntry } from './graph';
-import { DEFAULT_GROUP_ID, findStashEntry, putStashEntries } from './stashModel';
+import { refreshStashComposites } from '../graph/policySources';
+import { DEFAULT_GROUP_ID, findStashEntry, putStashEntries, type StashWrite } from './stashModel';
 import { type Stash, type StashEntry } from './import';
 import type { GraphState, RuleNode, RuleNodeData, StashLink } from '../graph/types';
 
@@ -66,7 +67,8 @@ const content = (data: RuleNodeData) => ({
   kind: data.kind,
   label: data.label,
   description: data.description,
-  settings: data.settings,
+  // The routing tag belongs to this instance, even for a linked definition.
+  settings: { ...data.settings, tag: undefined },
   overrides: data.overrides ?? [],
   native: data.native,
 });
@@ -78,6 +80,7 @@ export function syncGraphEdits(
   after: GraphState,
   library: Stash,
   adopt = false,
+  base = library,
 ) {
   const oldNodes = new Map(before.nodes.map((n) => [n.id, n]));
   const edits = new Map<string, { node: RuleNode; link: StashLink; previous?: StashEntry }>();
@@ -86,10 +89,14 @@ export function syncGraphEdits(
   const nodes = after.nodes.map((node) => {
     if (!isOutboundKind(node.data.kind)) return node;
     const old = oldNodes.get(node.id);
-    const changed = !old || !jsonEqual(content(old.data), content(node.data));
+    const changed =
+      !old || (old.data !== node.data && !jsonEqual(content(old.data), content(node.data)));
     const link = node.data.stashLink;
-    const previous = link && findStashEntry(library, link);
-    if (previous && (!old?.data.stashLink || linkKey(old.data.stashLink) !== linkKey(link)))
+    const previous = link && findStashEntry(base, link);
+    if (
+      previous &&
+      (adopt || !old?.data.stashLink || linkKey(old.data.stashLink) !== linkKey(link))
+    )
       return node;
     if (!changed && (previous || !adopt)) return node;
     // All instances detached by one conflicting edit still share a definition.
@@ -103,13 +110,13 @@ export function syncGraphEdits(
   });
   if (!edits.size) return { graph: after, stash: library };
   let graph = { ...after, nodes };
-  const stash = putStashEntries(
-    library,
-    [...edits.values()].map(({ node, link, previous }) => ({
-      entry: snapshotGraphEntry(graph, node, link.entryId, previous),
-      destination: previous ? link : undefined,
-    })),
-  );
+  const writes = [...edits.values()].map(({ node, link, previous }): StashWrite => {
+    const entry = snapshotGraphEntry(graph, node, link.entryId, previous);
+    return previous
+      ? { target: 'linked', link, base: previous, entry }
+      : { target: 'new', groupId: link.groupId, entry };
+  });
+  const stash = commitDefinitions(library, writes);
   for (const node of nodes) {
     const link = node.data.stashLink;
     if (!link) continue;
@@ -118,6 +125,13 @@ export function syncGraphEdits(
       graph = applyStashedEntry(graph, findStashEntry(stash, link)!, node, link);
   }
   return { graph, stash };
+}
+
+/** Refresh portable references once, after the entire edit is accepted. */
+export function commitDefinitions(library: Stash, writes: readonly StashWrite[]) {
+  const next = putStashEntries(library, writes);
+  const edited = new Set(writes.flatMap((w) => (w.target === 'linked' ? [w.link.groupId] : [])));
+  return edited.size ? refreshStashComposites(next, edited) : next;
 }
 
 // A derived library snapshot must not replace graph-local references with
@@ -160,7 +174,13 @@ export function syncStashEdits(
       detached.add(node.id);
       continue;
     }
-    const previous = before && findStashEntry(before, link);
+    // On reopen a portable definition can be equal to its graph-local
+    // equivalent. Compare against the saved snapshot before replacing node IDs.
+    const previous = before
+      ? findStashEntry(before, link)
+      : ['policy-group', 'proxy-chain'].includes(node.data.kind)
+        ? snapshotGraphEntry(graph, node, link.entryId)
+        : undefined;
     if (
       entry === previous ||
       (previous && derivedPreparedChange(previous, entry)) ||

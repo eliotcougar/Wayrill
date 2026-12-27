@@ -169,7 +169,7 @@ export default function useStash(initial?: Stash, blocked = false) {
     ready: storage.ready,
     loading: storage.loading,
     error: serviceError || storage.error,
-    saving: storage.status === 'saving',
+    saveStatus: storage.status,
     importResult,
     importText,
     update,
