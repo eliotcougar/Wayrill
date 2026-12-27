@@ -10,7 +10,7 @@ import {
   type RestoredWorkspace,
   type RestoreSelection,
 } from '../backup/model';
-import { readPreferences } from '../backup/preferences';
+import { readPreferences, writePreferences } from '../backup/preferences';
 import { backupRestorePending } from '../protectedStorage';
 import { exportFile } from '../exportFile';
 import { readImportText } from '../importText';
@@ -153,6 +153,7 @@ export default function BackupDialog({
         onClose();
       }
     });
+  const restoreWorkspace = selection.graph || selection.filters || selection.stash;
   const restore = () =>
     run(async (signal) => {
       if (!content || blocked) return;
@@ -164,10 +165,7 @@ export default function BackupDialog({
             operation: 'restore',
             content,
             selection,
-            graph:
-              selection.graph || selection.filters || selection.stash
-                ? expected.graph
-                : { name: '', nodes: [], edges: [] },
+            graph: restoreWorkspace ? expected.graph : { name: '', nodes: [], edges: [] },
             stash:
               selection.graph || selection.stash
                 ? expected.stash
@@ -176,25 +174,45 @@ export default function BackupDialog({
           signal,
         ));
       signal.throwIfAborted();
-      commitStarted.current = true;
-      setCommitting(true);
-      try {
-        await onRestore(restored, expected, staged.current !== null);
-      } catch (error) {
-        if (backupRestorePending()) {
-          staged.current = { restored, expected };
-          setRetryCommit(true);
-        } else {
-          staged.current = null;
-          setRetryCommit(false);
+      const workspace = !!(restored.graph || restored.stash);
+      if (workspace) {
+        commitStarted.current = true;
+        setCommitting(true);
+        try {
+          await onRestore(restored, expected, staged.current !== null);
+        } catch (error) {
+          const pending = backupRestorePending();
+          staged.current = pending ? { restored, expected } : null;
+          setRetryCommit(pending);
+          throw error;
+        } finally {
+          commitStarted.current = false;
+          setCommitting(false);
         }
-        throw error;
-      } finally {
-        commitStarted.current = false;
-        setCommitting(false);
+        staged.current = null;
+        setRetryCommit(false);
+      }
+      if (restored.preferences) {
+        try {
+          writePreferences(restored.preferences);
+        } catch {
+          setSelection({
+            ...selection,
+            graph: false,
+            stash: false,
+            filters: false,
+            preferences: true,
+          });
+          setError(
+            workspace
+              ? 'Draft restored. Application preferences could not be saved. Retry to restore just the preferences.'
+              : 'Application preferences could not be saved. Check available storage and try again.',
+          );
+          return;
+        }
       }
       onSaved(
-        restored.graph || restored.stash
+        workspace
           ? 'Restored to the draft. Apply when ready. Undo restores the previous Graph and Stash.'
           : restored.preferences
             ? 'Application preferences restored.'
@@ -202,8 +220,7 @@ export default function BackupDialog({
       );
       onClose();
     });
-  const canRestore =
-    content && (selection.graph || selection.stash || selection.preferences || selection.filters);
+  const canRestore = content && (restoreWorkspace || selection.preferences);
   const selectedFilter =
     content?.filters &&
     (selection.filterIndex === undefined && content.filters.length === 1
@@ -243,7 +260,9 @@ export default function BackupDialog({
                   ? 'Preparing…'
                   : retryCommit
                     ? 'Retry save'
-                    : 'Restore to draft'}
+                    : selection.preferences && !restoreWorkspace
+                      ? 'Restore preferences'
+                      : 'Restore to draft'}
             </button>
           ) : encrypted && text ? (
             <button
@@ -419,6 +438,12 @@ export default function BackupDialog({
                 </p>
                 <fieldset className="editor-panel backup-components">
                   <legend>Restore</legend>
+                  {content.preferencesSkipped && (
+                    <p className="field-help" role="status">
+                      The backup contains invalid or unsupported application preferences. Your
+                      current preferences will be kept.
+                    </p>
+                  )}
                   {content.graph && (
                     <label className="check-control">
                       <input

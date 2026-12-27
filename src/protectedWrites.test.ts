@@ -159,6 +159,48 @@ it('resumes the same Stash commit after an interruption before the draft is save
   expect(files.has('restore')).toBe(false);
 });
 
+it('keeps all documents readable when a legacy preference restore cannot complete', async () => {
+  mock.checkpoint = true;
+  const files = new Map([
+    ['workspace', 'working graph'],
+    ['pool-base', 'current baseline'],
+    [
+      'restore',
+      JSON.stringify({
+        id: 'a'.repeat(32),
+        workspace: false,
+        stash: false,
+        preferences: { 'wayrill.appearance.theme': 'dark' },
+      }),
+    ],
+  ]);
+  mock.invoke.mockImplementation(async (name, args) => {
+    if (name === 'protected_read') return files.get(args.key) ?? null;
+    if (name === 'protected_finish_restore') files.delete('restore');
+    else files.set(args.key, args.text);
+    return undefined;
+  });
+  mock.read.mockResolvedValue('current library');
+  vi.stubGlobal('localStorage', {
+    getItem: () => 'light',
+    setItem: () => {
+      throw new DOMException('Full', 'QuotaExceededError');
+    },
+  });
+  try {
+    const storage = await import('./protectedStorage');
+    await expect(
+      Promise.all([protectedRead('workspace'), protectedRead('stash'), protectedRead('pool-base')]),
+    ).resolves.toEqual(['working graph', 'current library', 'current baseline']);
+    expect(storage.takeBackupRecoveryNotice()).toContain('preferences');
+    expect(files.has('restore')).toBe(false);
+    await protectedWrite('workspace', 'later edit');
+    expect(files.get('workspace')).toBe('later edit');
+  } finally {
+    vi.unstubAllGlobals();
+  }
+});
+
 it('discards a rejected restore on startup without overwriting the working graph', async () => {
   mock.checkpoint = true;
   const files = new Map([

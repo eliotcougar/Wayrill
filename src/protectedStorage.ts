@@ -5,14 +5,14 @@ import {
   restoreServiceStash,
   writeServiceStash,
 } from './profiles/serviceSubscriptions';
-import { validatePreferences, writePreferences, type Preferences } from './backup/preferences';
+import { writePreferences, type Preferences } from './backup/preferences';
 
 export const protectedStorageAvailable = () =>
   isTauri() && document.documentElement.dataset.app !== 'pool';
 export type StorageSlot = 'workspace' | 'stash' | 'pool-base' | 'pool-previous';
 const operations = new Map<StorageSlot, Promise<unknown>>();
 let savedWorkspace: string | null | undefined;
-type RestoreIntent = { id: string; workspace: boolean; stash: boolean; preferences?: Preferences };
+type RestoreIntent = { id: string; workspace: boolean; stash: boolean; preferences?: unknown };
 type RestoreDocuments = {
   workspace?: string;
   stash?: { base: string; document: string };
@@ -56,9 +56,7 @@ function readRestore(text: string): RestoreIntent {
     id: intent.id,
     workspace: intent.workspace,
     stash: intent.stash,
-    ...(intent.preferences === undefined
-      ? {}
-      : { preferences: validatePreferences(intent.preferences) }),
+    preferences: intent.preferences,
   };
 }
 async function replayRestore(intent: RestoreIntent) {
@@ -75,7 +73,6 @@ async function replayRestore(intent: RestoreIntent) {
     await writeSlot('workspace', workspace);
     savedWorkspace = workspace;
   }
-  if (intent.preferences) writePreferences(intent.preferences).commit();
   await finishRestore();
   return stash;
 }
@@ -86,7 +83,18 @@ function recoverRestore() {
     if (pending !== null) {
       restorePhase = 'committing';
       try {
-        await replayRestore(readRestore(pending));
+        const intent = readRestore(pending);
+        await replayRestore(intent);
+        // On a normal restore the dialog applies these after publishing the draft.
+        // An interrupted restore may carry preferences from an older version.
+        if (intent.preferences !== undefined) {
+          try {
+            writePreferences(intent.preferences);
+          } catch {
+            recoveryNotice =
+              'Application preferences could not be restored. Reopen the backup and select only Application preferences to retry.';
+          }
+        }
       } catch (error) {
         if (restoreInProgress()) {
           restorePhase = 'pending';

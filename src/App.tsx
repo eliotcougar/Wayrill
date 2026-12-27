@@ -1,7 +1,6 @@
 import RuntimeProgressOverlay from './components/RuntimeProgressOverlay';
 import BackupDialog, { type BackupRequestState } from './components/BackupDialog';
 import { isBackupFilter } from './backup/model';
-import { writePreferences } from './backup/preferences';
 import {
   backupRestorePending,
   protectedStorageAvailable,
@@ -1319,20 +1318,16 @@ function GraphEditor({ layer, simulation }: AppProps) {
                               throw new Error(
                                 'The Graph or Stash changed while preparing restoration. Review and try again.',
                               );
-                            const prepared =
-                              restored.graph || restored.stash
-                                ? editor.prepareWorkspaceRestore(
-                                    restored.graph ?? expected.graph,
-                                    restored.stash ?? expected.stash,
-                                    restored.resetViewport,
-                                  )
-                                : undefined;
-                            if (!prepared && !restored.preferences) return;
+                            const prepared = editor.prepareWorkspaceRestore(
+                              restored.graph ?? expected.graph,
+                              restored.stash ?? expected.stash,
+                              restored.resetViewport,
+                            );
                             setRestoringBackup(true);
                             try {
                               if (standalone && protectedStorageAvailable()) {
                                 const saved = await restoreProtectedWorkspace({
-                                  workspace: prepared?.serialize(),
+                                  workspace: prepared.serialize(),
                                   stash: restored.stash
                                     ? {
                                         base: stash.getBase(),
@@ -1341,20 +1336,11 @@ function GraphEditor({ layer, simulation }: AppProps) {
                                     : undefined,
                                   preferences: restored.preferences,
                                 });
-                                prepared?.publish(
+                                prepared.publish(
                                   saved === undefined ? undefined : stash.restoredBase(saved),
                                 );
                               } else {
-                                const preferences = restored.preferences
-                                  ? writePreferences(restored.preferences)
-                                  : undefined;
-                                try {
-                                  prepared?.publish();
-                                } catch (error) {
-                                  preferences?.rollback();
-                                  throw error;
-                                }
-                                preferences?.commit();
+                                prepared.publish();
                               }
                             } finally {
                               setRestoringBackup(false);

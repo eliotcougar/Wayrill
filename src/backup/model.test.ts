@@ -1,4 +1,5 @@
 import { graphDependencies } from '../profiles/workspaceDependencies';
+import { THEME_STORAGE_KEY } from '../theme';
 import { expect, it } from 'vitest';
 import { createContent, prepareRestore, validateContent, type RestoreSelection } from './model';
 import { makeNode, getOutputPorts } from '../graph/catalog';
@@ -446,6 +447,29 @@ it('rejects invalid filter contents and unsafe preferences before restoration', 
       preferences: { 'unrelated.key': 'overwrite' },
     }),
   ).toThrow('preferences');
+});
+
+it('keeps a usable workspace when an older installation cannot read the preferences', () => {
+  const full = createContent(
+    'full',
+    { ...graph(), name: 'Saved' },
+    library(provider('vpn')),
+    {},
+    [],
+  );
+  const preferences = { [THEME_STORAGE_KEY]: 'dark', 'unknown.key': 'value' };
+  expect(() => createContent('full', graph(), library(), preferences, [])).toThrow('preferences');
+  const content = validateContent({ ...full, preferences });
+  expect(content.preferencesSkipped).toBe(true);
+  const restored = prepareRestore(
+    content,
+    selection({ graph: true, stash: true, preferences: true, stashMode: 'replace' }),
+    graph(),
+    library(),
+  );
+  expect(restored.graph?.name).toBe('Saved');
+  expect(restored.stash?.groups.at(-1)?.id).toBe('vpn');
+  expect(restored.preferences).toBeUndefined();
 });
 
 it('preserves DNS source overrides through portable backup, in-place restore and subsequent refresh', () => {

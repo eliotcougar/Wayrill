@@ -41,6 +41,7 @@ export interface BackupContent {
   stash?: unknown;
   linkedStash?: { document: unknown; partialGroups: string[] };
   preferences?: Preferences;
+  preferencesSkipped?: boolean;
   filters?: RuleNodeData[];
 }
 export interface RestoreSelection {
@@ -79,7 +80,10 @@ function filterData(value: unknown): RuleNodeData {
   else readDnsFilter(data.settings);
   return data;
 }
-export function validateContent(value: unknown): BackupContent {
+export function validateContent(
+  value: unknown,
+  purpose: 'restore' | 'create' = 'restore',
+): BackupContent {
   if (
     !jsonRecord(value) ||
     typeof value.createdAt !== 'string' ||
@@ -109,7 +113,6 @@ export function validateContent(value: unknown): BackupContent {
       partialGroups,
     };
   }
-  if (value.preferences !== undefined) content.preferences = validatePreferences(value.preferences);
   if (value.filters !== undefined) {
     if (
       !jsonArray(value.filters) ||
@@ -119,6 +122,15 @@ export function validateContent(value: unknown): BackupContent {
     )
       throw new Error('Invalid filter backup.');
     content.filters = value.filters.map(filterData);
+  }
+  if (value.preferences !== undefined) {
+    try {
+      content.preferences = validatePreferences(value.preferences);
+    } catch (error) {
+      if (purpose === 'create' || (!content.graph && !content.stash && !content.filters))
+        throw error;
+      content.preferencesSkipped = true;
+    }
   }
   if (!content.graph && !content.stash && !content.preferences && !content.filters)
     throw new Error('The backup has no restorable configuration.');
@@ -140,7 +152,7 @@ export function createContent(
     content.filters = toDocument(graph)
       .nodes.filter((n) => filterIds.includes(n.id) && isBackupFilter(n.data.kind))
       .map((n) => n.data);
-  return validateContent(content);
+  return validateContent(content, 'create');
 }
 
 function dependencyBundle(graph: GraphState, stash: Stash) {

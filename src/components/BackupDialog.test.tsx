@@ -5,6 +5,7 @@ import { beforeEach, afterEach, expect, it, vi } from 'vitest';
 import BackupDialog from './BackupDialog';
 import { backupRequest } from '../backup/client';
 import { createContent, prepareRestore } from '../backup/model';
+import { THEME_STORAGE_KEY } from '../theme';
 import { factoryDefaults } from '../graph/defaults';
 import { defaultGroup } from '../profiles/stashModel';
 import { makeNode } from '../graph/catalog';
@@ -32,6 +33,8 @@ beforeEach(() => {
   vi.mocked(backupRequest).mockReset();
 });
 afterEach(async () => {
+  vi.restoreAllMocks();
+  localStorage.clear();
   await act(() => root.unmount());
   host.remove();
 });
@@ -85,6 +88,42 @@ it('reviews a backup, restores only chosen components and stages rather than act
     { graph, stash },
     false,
   );
+  expect(closed).toHaveBeenCalledOnce();
+});
+it('retries preferences without restoring the Graph or Stash a second time', async () => {
+  const content = createContent('full', graph, stash, { [THEME_STORAGE_KEY]: 'dark' }, []);
+  const restored = vi.fn(),
+    closed = vi.fn();
+  vi.mocked(backupRequest).mockImplementation(async (request: BackupRequest) =>
+    request.operation === 'restore'
+      ? prepareRestore(request.content, request.selection, request.graph, request.stash)
+      : { encrypted: false, content },
+  );
+  await act(() =>
+    root.render(
+      <BackupDialog
+        request={{ mode: 'restore' }}
+        graph={graph}
+        blocked={false}
+        getSnapshot={() => ({ graph, stash })}
+        onRestore={restored}
+        onClose={closed}
+        onSaved={vi.fn()}
+      />,
+    ),
+  );
+  await selectFile();
+  vi.spyOn(Storage.prototype, 'setItem').mockImplementationOnce(() => {
+    throw new DOMException('Full', 'QuotaExceededError');
+  });
+  const click = (label: string) =>
+    act(() => [...host.querySelectorAll('button')].find((b) => b.textContent === label)!.click());
+  await click('Restore to draft');
+  expect(host.querySelector('[role=alert]')?.textContent).toContain('Draft restored');
+  expect(closed).not.toHaveBeenCalled();
+  await click('Restore preferences');
+  expect(localStorage.getItem(THEME_STORAGE_KEY)).toBe('dark');
+  expect(restored).toHaveBeenCalledOnce();
   expect(closed).toHaveBeenCalledOnce();
 });
 it('does not modify a workspace on a wrong password and allows retry', async () => {

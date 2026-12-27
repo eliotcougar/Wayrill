@@ -94,9 +94,9 @@ export function readPreferences(): Preferences {
   );
 }
 
-/** Prepare local writes before publishing a workspace; notify observers only on commit. */
-export function writePreferences(preferences: Preferences) {
-  validatePreferences(preferences);
+/** Preferences have their own commit boundary, independent of protected documents. */
+export function writePreferences(value: unknown) {
+  const preferences = validatePreferences(value);
   const changes = Object.entries(preferences).map(([key, value]) => ({
     key,
     value,
@@ -104,26 +104,22 @@ export function writePreferences(preferences: Preferences) {
   }));
   const put = (key: string, value: string | null) =>
     value === null ? localStorage.removeItem(key) : localStorage.setItem(key, value);
-  const rollback = () => {
-    for (const change of changes) put(change.key, change.old);
-  };
+  let written = 0;
   try {
-    for (const change of changes) put(change.key, change.value);
+    for (const change of changes) {
+      put(change.key, change.value);
+      written++;
+    }
   } catch {
-    rollback();
+    for (const change of changes.slice(0, written).reverse()) put(change.key, change.old);
     throw new Error('Application preferences could not be saved.');
   }
-  return {
-    rollback,
-    commit: () =>
-      changes.forEach((change) =>
-        window.dispatchEvent(
-          new StorageEvent('storage', {
-            key: change.key,
-            oldValue: change.old,
-            newValue: change.value,
-          }),
-        ),
-      ),
-  };
+  for (const change of changes)
+    window.dispatchEvent(
+      new StorageEvent('storage', {
+        key: change.key,
+        oldValue: change.old,
+        newValue: change.value,
+      }),
+    );
 }

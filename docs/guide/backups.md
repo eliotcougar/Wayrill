@@ -54,6 +54,10 @@ Restoring does not activate the graph or blindly restore Windows settings.
 Undo can restore the previous Graph and Stash after restoration. An independent
 backup remains useful before replacing a whole workspace or library.
 
+If Wayrill restores the draft but cannot save application preferences, the
+dialog keeps only **Application preferences** selected. Choose **Restore
+preferences** to retry without replacing the draft again.
+
 ## Export rules for another app
 
 **Export rules…** on a Traffic filter provides Wayrill and Compatible v2rayN
