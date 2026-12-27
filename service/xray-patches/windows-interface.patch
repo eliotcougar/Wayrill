@@ -1,0 +1,149 @@
+diff --git a/transport/internet/direct_ipv6_windows.go b/transport/internet/direct_ipv6_windows.go
+--- a/transport/internet/direct_ipv6_windows.go
++++ b/transport/internet/direct_ipv6_windows.go
+@@ -54,11 +54,11 @@
+ func (r directIPv6Route) nativeRouteUsable() bool {
+ 	var index uint32
+ 	if r.iface != "" {
+-		iface, err := net.InterfaceByName(r.iface)
++		var err error
++		index, err = boundInterfaceIndex(r.iface)
+ 		if err != nil {
+ 			return true // Preserve the socket bind error for invalid adapters.
+ 		}
+-		index = uint32(iface.Index)
+ 	} else if err := windows.GetBestInterfaceEx(&windows.SockaddrInet6{Addr: r.destination.As16()}, &index); err != nil {
+ 		return !missingDirectIPv6Route(err)
+ 	}
+diff --git a/transport/internet/interface_index_windows.go b/transport/internet/interface_index_windows.go
+new file mode 100644
+--- /dev/null
++++ b/transport/internet/interface_index_windows.go
+@@ -0,0 +1,46 @@
++package internet
++
++import (
++	"net"
++	"unsafe"
++
++	"golang.org/x/sys/windows"
++	"golang.zx2c4.com/wireguard/windows/tunnel/winipcfg"
++)
++
++var (
++	ipHelper     = windows.NewLazySystemDLL("iphlpapi.dll")
++	aliasToLUID  = ipHelper.NewProc("ConvertInterfaceAliasToLuid")
++	getInterface = ipHelper.NewProc("GetIfEntry2Ex")
++)
++
++// Resolve the current interface on each dial. InterfaceByName enumerates all
++// adapters, addresses and gateways on Windows. A cached index can be reassigned.
++func boundInterfaceIndex(name string) (uint32, error) {
++	if getInterface.Find() != nil { // Windows 10 before version 1703.
++		iface, err := net.InterfaceByName(name)
++		if err != nil {
++			return 0, err
++		}
++		return uint32(iface.Index), nil
++	}
++	alias, err := windows.UTF16PtrFromString(name)
++	if err != nil {
++		return 0, err
++	}
++	var row winipcfg.MibIfRow2
++	code, _, _ := aliasToLUID.Call(uintptr(unsafe.Pointer(alias)), uintptr(unsafe.Pointer(&row.InterfaceLUID)))
++	if code != 0 {
++		return 0, windows.Errno(code)
++	}
++	code, _, _ = getInterface.Call(winipcfg.MibIfEntryNormalWithoutStatistics, uintptr(unsafe.Pointer(&row)))
++	if code != 0 {
++		return 0, windows.Errno(code)
++	}
++	// Windows accepts case variants. Match Go's exact name check and reject
++	// a rename between calls. Index zero would clear the socket binding.
++	if row.InterfaceIndex == 0 || row.Alias() != name {
++		return 0, windows.ERROR_NOT_FOUND
++	}
++	return row.InterfaceIndex, nil
++}
+diff --git a/transport/internet/interface_index_windows_test.go b/transport/internet/interface_index_windows_test.go
+new file mode 100644
+--- /dev/null
++++ b/transport/internet/interface_index_windows_test.go
+@@ -0,0 +1,31 @@
++package internet
++
++import (
++	"net"
++	"strings"
++	"testing"
++)
++
++func TestWayrillWindowsInterfaceBinding(t *testing.T) {
++	interfaces, err := net.Interfaces()
++	if err != nil || len(interfaces) == 0 {
++		t.Fatalf("cannot enumerate network interfaces: %v", err)
++	}
++	for _, iface := range interfaces {
++		if iface.Name == "" {
++			continue
++		}
++		if index, err := boundInterfaceIndex(iface.Name); err != nil || index != uint32(iface.Index) {
++			t.Fatalf("interface %q: got %d, %v, want %d", iface.Name, index, err, iface.Index)
++		}
++		invalid := []string{iface.Name + "\x00extra", strings.ToLower(iface.Name), strings.ToUpper(iface.Name)}
++		for _, name := range invalid {
++			if _, err := net.InterfaceByName(name); err == nil {
++				continue
++			}
++			if index, err := boundInterfaceIndex(name); err == nil || index != 0 {
++				t.Fatalf("invalid alias %q resolved to %d, %v", name, index, err)
++			}
++		}
++	}
++}
+diff --git a/transport/internet/sockopt_windows.go b/transport/internet/sockopt_windows.go
+--- a/transport/internet/sockopt_windows.go
++++ b/transport/internet/sockopt_windows.go
+@@ -8,7 +8,6 @@
+ 	"strconv"
+ 	"strings"
+ 	"syscall"
+-	"unsafe"
+ 
+ 	"github.com/xtls/xray-core/common/errors"
+ )
+@@ -33,7 +32,7 @@
+ 
+ func applyOutboundSocketOptions(network string, address string, fd uintptr, config *SocketConfig) error {
+ 	if config.Interface != "" {
+-		inf, err := net.InterfaceByName(config.Interface)
++		index, err := boundInterfaceIndex(config.Interface)
+ 		if err != nil {
+ 			return NewBindError(errors.New("failed to find the interface").Base(err))
+ 		}
+@@ -44,8 +43,8 @@
+ 		host, _, err := net.SplitHostPort(address)
+ 		if isV4 {
+ 			var bytes [4]byte
+-			binary.BigEndian.PutUint32(bytes[:], uint32(inf.Index))
+-			idx := *(*uint32)(unsafe.Pointer(&bytes[0]))
++			binary.BigEndian.PutUint32(bytes[:], index)
++			idx := binary.NativeEndian.Uint32(bytes[:])
+ 			if err := syscall.SetsockoptInt(syscall.Handle(fd), syscall.IPPROTO_IP, IP_UNICAST_IF, int(idx)); err != nil {
+ 				return NewBindError(errors.New("failed to set IP_UNICAST_IF").Base(err))
+ 			}
+@@ -55,11 +54,11 @@
+ 				}
+ 			}
+ 		} else {
+-			if err := syscall.SetsockoptInt(syscall.Handle(fd), syscall.IPPROTO_IPV6, IPV6_UNICAST_IF, inf.Index); err != nil {
++			if err := syscall.SetsockoptInt(syscall.Handle(fd), syscall.IPPROTO_IPV6, IPV6_UNICAST_IF, int(index)); err != nil {
+ 				return NewBindError(errors.New("failed to set IPV6_UNICAST_IF").Base(err))
+ 			}
+ 			if ip := net.ParseIP(host); ip != nil && ip.IsMulticast() && isUDPSocket(network) {
+-				if err := syscall.SetsockoptInt(syscall.Handle(fd), syscall.IPPROTO_IPV6, syscall.IPV6_MULTICAST_IF, inf.Index); err != nil {
++				if err := syscall.SetsockoptInt(syscall.Handle(fd), syscall.IPPROTO_IPV6, syscall.IPV6_MULTICAST_IF, int(index)); err != nil {
+ 					return NewBindError(errors.New("failed to set IPV6_MULTICAST_IF").Base(err))
+ 				}
+ 			}

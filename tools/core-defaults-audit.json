@@ -2,7 +2,7 @@
   "version": 1,
   "coreVersion": "26.11.9",
   "sourceCommit": "676eaf66f8f05d4d558ee7a74b4736623d3feeb9",
-  "executableSha256": "cef17d27090fcf3c0689ea3e16c16c7fa2cf6bb281b1a8bf1cc44b0aff5f961d",
+  "executableSha256": "7598568e06312bcc9e8026ad09c9eff9aadcd753ecb434277215f6c681776881",
   "platform": "windows/amd64",
   "auditedFiles": {
     "app/dispatcher/default.go": "55048347ef9ad6f87dacc4f52e225e18ac788208058ac85e96676db8103bf081",
@@ -187,7 +187,7 @@
     "transport/internet/masque/http2.go": "66583c5772607d40b7b957948b3e94ffb223aeaaefbb053c39018e2ffd56cfcc",
     "transport/internet/masque/hub.go": "092f46d1d5e96343a9b5e6bd6bce9f35dd00002c2bc1bc32582de3cffc740f9b",
     "transport/internet/masque/warp.go": "b52b94852ea176b10635e5d62d4a2ba46dd7c330d73a913e6aba7f80107290d0",
-    "transport/internet/sockopt_windows.go": "6c2813b63d01ccba52d74a9198d05c687e01f2042eaed2a7992910845b5c2289",
+    "transport/internet/sockopt_windows.go": "52c1f796d53189fb1dfd69ac38bbd4e884d27381e9ccbb47ac812a93990f3ab9",
     "transport/internet/splithttp/browser_client.go": "8f850375f0cb7c7876b6c29f73d9a318e12228c07110e031bdd9d345f1b7c551",
     "transport/internet/splithttp/client.go": "b528c116a72e77cb51e4fb1978a07d0e92d6b0587e0bafb3011d4891a63499dc",
     "transport/internet/splithttp/common.go": "7077da02786b29ea30a4c448092627fb8972ae0a38bdc9cf45dc7ba4396161fd",

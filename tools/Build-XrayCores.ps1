@@ -112,6 +112,7 @@ try {
         $taskPin.build.resolverActivityPatch=$taskPin.build.resolverActivityPatchSha256
         $taskPin.build.udpSafetyPatch=$taskPin.build.udpSafetyPatchSha256
         $taskPin.build.directIPv6RoutePatch=$taskPin.build.directIPv6RoutePatchSha256
+        $taskPin.build.windowsInterfacePatch=$taskPin.build.windowsInterfacePatchSha256
         $taskPin.build.routingFallbackPatch=$taskPin.build.routingFallbackPatchSha256
         $taskPin.build.routingDecisionsPatch=$taskPin.build.routingDecisionsPatchSha256
     }

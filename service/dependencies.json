@@ -2,7 +2,7 @@
   "xray": {
     "version": "26.11.9",
     "prerelease": false,
-    "executableSha256": "CEF17D27090FCF3C0689EA3E16C16C7FA2CF6BB281B1A8BF1CC44B0AFF5F961D",
+    "executableSha256": "7598568E06312BCC9E8026AD09C9EFF9AADCD753ECB434277215F6C681776881",
     "license": "MPL-2.0",
     "release": "https://github.com/XTLS/Xray-core/releases/tag/v26.11.9",
     "sourceCommit": "676eaf66f8f05d4d558ee7a74b4736623d3feeb9",
@@ -20,6 +20,8 @@
       "udpSafetyPatchSha256": "8BB06B0C5C3397E3A155FEFB22CA74907F8506031BDA3E40732B5930639143C7",
       "directIPv6RoutePatch": "service/xray-patches/direct-ipv6-route.patch",
       "directIPv6RoutePatchSha256": "74CA9F18BBDFD1BDD5CEFA6D4DE8DE07183BCDDE95B52E058F981FC8474F4E12",
+      "windowsInterfacePatch": "service/xray-patches/windows-interface.patch",
+      "windowsInterfacePatchSha256": "3032ABC851B7B3B5745852392E0ECC8CD4D98950140D25639E97D4E984ECF034",
       "routingFallbackPatch": "service/xray-patches/routing-fallback.patch",
       "routingFallbackPatchSha256": "C414F2817A930F4A0E14EE1C49B1867347E73442E2BB5F48C628601D33F40D1E",
       "routingDecisionsPatch": "service/xray-patches/routing-decisions.patch",

@@ -36,6 +36,7 @@ that a fix has landed in the bundled base.
 | X20 | Host and ICS packet transport and adapter helpers | Worker | One restricted routing instance, with Wintun ownership isolated in a separate job |
 | X21 | TCP dial lifetime | Worker | Stop abandoned dispatches and avoid redialing the same literal Direct peer |
 | X22 | TUN traffic priority | Worker | [Bounded admission](../../service/tun-core/wayrill_priority_windows.go) for host and shared connections, with [queue counters](../../service/xray-patches/tun-priority.patch) |
+| X23 | [Windows interface lookup](../../service/xray-patches/windows-interface.patch) | Shared | Resolve the selected adapter by its exact name for socket binding and Direct IPv6 route checks. Avoid enumerating every adapter per connection or caching a reusable interface index. |
 
 Each pipe belongs to one core generation. Version 1 carries the selected outbound,
 destination and rule tag. An empty rule denotes the implicit default. A decision
