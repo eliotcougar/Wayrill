@@ -166,6 +166,32 @@ impl Pending {
     }
 }
 
+impl Library {
+    // The delivery journal is also the protection transition journal. Until
+    // confirmation, retain old targets, cover additions and defer new exemptions.
+    pub(super) fn device_settings(&self) -> crate::pool_device::Settings {
+        let mut settings = self
+            .pool
+            .as_ref()
+            .map(|connection| connection.device_settings.clone())
+            .unwrap_or_default();
+        if let Some(pending) = &self.pool_pending {
+            let incoming = &pending.connection.device_settings.protection;
+            if incoming.enabled {
+                if settings.protection.enabled {
+                    settings
+                        .protection
+                        .applications
+                        .extend_from_slice(&incoming.applications);
+                } else {
+                    settings.protection = incoming.clone();
+                }
+            }
+        }
+        settings
+    }
+}
+
 #[derive(Clone, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(super) struct Enrollment {
@@ -584,8 +610,8 @@ impl Check<'_> {
         } else {
             Some(crate::kernel::ProtectedGraph::seal(&graph)?)
         };
-        let mut routing = controller(self.kernel)?;
-        worker::check(self.stop, self.shutdown)?;
+        let mut routing =
+            Kernel::for_subscription(self.kernel, || worker::check(self.stop, self.shutdown))?;
         let observed = routing.subscription_profile();
         snapshot.recheck(&observed, mode)?;
         pending.connection.verified_source = source
@@ -596,7 +622,15 @@ impl Check<'_> {
         worker::check(self.stop, self.shutdown)?;
         let mut next = self.current.clone();
         next.pool_pending = Some(pending);
-        manager.commit(next)?;
+        // Stage before writing a confirmable delivery. A protection-only
+        // update can already match the current graph, even after a crash.
+        if let Err(error) = routing
+            .set_pool_protection(next.device_settings().protection)
+            .and_then(|_| manager.commit(next))
+        {
+            routing.reconcile_pool_device(Instant::now());
+            return Err(error);
+        }
 
         // From here on, reconcile even on cancellation or failed activation.
         // A checkpoint still awaiting recovery leaves the journal in place.
@@ -749,6 +783,7 @@ pub(super) fn finish_pending(
     let mut routing = controller(kernel)?;
     let Some(applied) = routing.pool_source()?.filter(|a| pending.matches(a)) else {
         manager.commit(next)?;
+        routing.reconcile_pool_device(Instant::now());
         return Ok(false);
     };
     pending.connection.verified_source = Some(applied.source_hash.clone());
@@ -768,17 +803,18 @@ pub(super) fn finish_pending(
         next.pool = Some(pending.connection);
         next.applied = Some(applied);
         worker::accept(manager, next, stash, [])?;
-        return Ok(true);
+    } else {
+        next.applied = Some(applied);
+        next.pool = Some(pending.connection);
+        next.stash = Some(pending.stash);
+        next.catalog = pending.catalog;
+        next.version = next
+            .version
+            .checked_add(1)
+            .ok_or_else(|| error("Stash version exhausted."))?;
+        manager.commit(next)?;
     }
-    next.applied = Some(applied);
-    next.pool = Some(pending.connection);
-    next.stash = Some(pending.stash);
-    next.catalog = pending.catalog;
-    next.version = next
-        .version
-        .checked_add(1)
-        .ok_or_else(|| error("Stash version exhausted."))?;
-    manager.commit(next)?;
+    routing.reconcile_pool_device(Instant::now());
     Ok(true)
 }
 
@@ -836,6 +872,45 @@ pub(super) fn next_check(state: &State) -> Instant {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pending_delivery_protects_both_selections_but_never_grants_unconfirmed_exemptions() {
+        use crate::app_protection::Target;
+        let delivery = |family: &str| {
+            serde_json::from_value::<Pending>(json!({
+                "connection": {"source":{"kind":"folder","address":"C:\\Pool","invite":"fixture"},
+                    "name":"Test","digest":"delivery","checkedAt":1,
+                    "deviceSettings":{"loopback":[family],"protection":{"enabled":true,
+                        "applications":[{"kind":"package","value":family}]}}},
+                "sourceDigest":"graph","configHash":"config","stash":"{}","catalog":[]
+            }))
+            .unwrap()
+        };
+        let previous = delivery("Old_123456789abcd").connection;
+        let mut library = Library::empty("owner".into());
+        library.pool = Some(previous.clone());
+        library.pool_pending = Some(delivery("New_123456789abcd"));
+        let mut reopened: Library =
+            serde_json::from_slice(&serde_json::to_vec(&library).unwrap()).unwrap();
+        let transition = reopened.device_settings();
+        assert_eq!(transition.loopback, previous.device_settings.loopback);
+        assert_eq!(
+            transition.protection.applications,
+            ["Old_123456789abcd", "New_123456789abcd"].map(|family| Target::Package {
+                value: family.into()
+            })
+        );
+        let next = reopened.pool_pending.take().unwrap().connection;
+        assert_eq!(
+            reopened.device_settings().protection,
+            previous.device_settings.protection
+        );
+        reopened.pool = Some(next.clone());
+        assert_eq!(
+            reopened.device_settings().protection,
+            next.device_settings.protection
+        );
+    }
 
     #[test]
     fn reenrollment_cannot_be_confirmed_by_identical_routes_before_start_or_after_rollback() {

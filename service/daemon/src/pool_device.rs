@@ -1,5 +1,5 @@
-//! Windows settings from explicitly selected Pool layers. Routing acceptance
-//! precedes reconciliation of these independently managed native settings.
+//! Windows settings from explicitly selected Pool layers. Protection spans
+//! activation, while Loopback permissions follow the confirmed delivery.
 use crate::{app_protection, capture, storage};
 use serde::{Deserialize, Serialize};
 use serde_json::json;

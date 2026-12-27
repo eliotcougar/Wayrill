@@ -424,12 +424,7 @@ impl Manager {
         if let Some(error) = &state.error {
             return Err(error.clone());
         }
-        Ok(state
-            .library
-            .pool
-            .as_ref()
-            .map(|connection| connection.device_settings.clone())
-            .unwrap_or_default())
+        Ok(state.library.device_settings())
     }
     pub(crate) fn timezone_choices(&self, input: Value) -> Result<Value> {
         let query: wayrill_protocol::companion::TimezoneChoices = params(input)?;

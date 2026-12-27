@@ -17,6 +17,7 @@ use std::{
 use wayrill_protocol::{ApiError, Result};
 
 const MAX_TARGETS: usize = 1024;
+const MAX_APPLICATIONS: usize = 256;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "camelCase", deny_unknown_fields)]
@@ -39,8 +40,18 @@ pub struct Config {
 }
 impl Config {
     pub(crate) fn validate(&mut self) -> Result<()> {
-        if self.applications.len() > 256 || self.enabled && self.applications.is_empty() {
-            return Err(invalid("Choose between 1 and 256 applications to protect."));
+        self.validate_limit(MAX_APPLICATIONS)
+    }
+    // Two individually validated Pool selections can coexist until the
+    // applied graph proves which delivery won. Keep the input limit unchanged.
+    fn validate_pool(&mut self) -> Result<()> {
+        self.validate_limit(2 * MAX_APPLICATIONS)
+    }
+    fn validate_limit(&mut self, limit: usize) -> Result<()> {
+        if self.applications.len() > limit || self.enabled && self.applications.is_empty() {
+            return Err(invalid(&format!(
+                "Choose between 1 and {limit} applications to protect."
+            )));
         }
         for target in &self.applications {
             let value = target.value();
@@ -220,7 +231,7 @@ impl<B: Backend> Manager<B> {
             ));
         }
         state.config.validate()?;
-        state.pool.validate()?;
+        state.pool.validate_pool()?;
         // Upgrade pause belongs only to the retiring service. A new instance
         // adopts the same durable barrier while its normal recovery runs.
         // A crashed service can leave a scoped rule in WFP even in Idle.
@@ -287,8 +298,13 @@ impl<B: Backend> Manager<B> {
         Ok(self.snapshot())
     }
     pub fn set_pool(&mut self, mut config: Config, base: &Path) -> Result<bool> {
-        config.validate()?;
+        config.validate_pool()?;
         if self.state.pool == config {
+            // Durable intent can be ahead of WFP. Leave retries to reconcile()
+            // and don't confirm an enabled selection until it succeeds.
+            if let Some(error) = self.error.as_ref().filter(|_| config.enabled) {
+                return Err(error.clone());
+            }
             return Ok(false);
         }
         if self.armed() {
@@ -559,7 +575,7 @@ pub fn prepare_installed_upgrade() -> Result<()> {
             .ok_or_else(|| invalid("Windows ProgramData is unavailable."))?,
     )
     .join("Wayrill/app-protection.json");
-    let state = storage::read::<State>(&path)?
+    let mut state = storage::read::<State>(&path)?
         .ok_or_else(|| invalid("App-protection settings are missing."))?;
     if state.phase != Phase::Upgrade || !state.enabled() {
         return Err(invalid(
@@ -567,8 +583,9 @@ pub fn prepare_installed_upgrade() -> Result<()> {
         ));
     }
     let mut targets = state.targets;
-    for mut config in [state.config, state.pool] {
-        config.validate()?;
+    state.config.validate()?;
+    state.pool.validate_pool()?;
+    for config in [state.config, state.pool] {
         if config.enabled {
             targets.extend(resolve(&Windows, &config.applications)?.targets);
         }
@@ -686,6 +703,35 @@ mod tests {
         assert!(manager.blocked());
         assert_eq!(native.0.borrow().0.len(), 1);
         manager.ready(None).unwrap();
+        assert!(native.0.borrow().0.is_empty());
+        storage::remove(&path).unwrap();
+    }
+    #[test]
+    fn pending_pool_protection_survives_restart_and_waits_for_native_recovery() {
+        let path = path();
+        let native = Fake::default();
+        let base = Path::new("C:\\Wayrill");
+        let mut manager = configured(&path, native.clone());
+        let pool = Config {
+            enabled: true,
+            applications: (0..2 * MAX_APPLICATIONS)
+                .map(|i| Target::Package {
+                    value: format!("App{i}_123456789abcd"),
+                })
+                .collect(),
+        };
+        assert!(pool.clone().validate().is_err());
+        manager.set_pool(pool.clone(), base).unwrap();
+        manager.arm(Phase::Restart).unwrap();
+        drop(manager);
+        let mut manager = Manager::open_with("owner", path.clone(), native.clone()).unwrap();
+        assert_eq!(native.0.borrow().0.len(), 2 * MAX_APPLICATIONS + 1);
+        native.0.borrow_mut().1 = true;
+        assert!(manager.ready(None).is_err());
+        assert!(manager.set_pool(pool.clone(), base).is_err());
+        assert_eq!(native.0.borrow().0.len(), 2 * MAX_APPLICATIONS + 1);
+        assert!(manager.reconcile(manager.retry_at.unwrap()));
+        assert!(!manager.set_pool(pool, base).unwrap());
         assert!(native.0.borrow().0.is_empty());
         storage::remove(&path).unwrap();
     }

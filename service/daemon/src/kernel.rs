@@ -2985,7 +2985,20 @@ impl Kernel {
         self.reload_resource_filters();
         self.retry_routing();
     }
-    fn reconcile_pool_device(&mut self, now: Instant) {
+    pub(crate) fn set_pool_protection(
+        &mut self,
+        config: crate::app_protection::Config,
+    ) -> Result<()> {
+        self.pool_protection_retry = None;
+        if self.protection.set_pool(
+            config,
+            self.exe.parent().and_then(std::path::Path::parent).unwrap(),
+        )? {
+            self.changed("appProtection.changed");
+        }
+        Ok(())
+    }
+    pub(crate) fn reconcile_pool_device(&mut self, now: Instant) {
         if self.protection.upgrading() {
             return;
         }
@@ -3007,17 +3020,11 @@ impl Kernel {
         {
             return;
         }
-        let result = self.protection.set_pool(
-            desired.protection.clone(),
-            self.exe.parent().and_then(std::path::Path::parent).unwrap(),
-        );
+        let result = self.set_pool_protection(desired.protection.clone());
         self.pool_protection_retry = result
             .as_ref()
             .err()
             .map(|_| (desired.protection, now + Duration::from_secs(30)));
-        if matches!(result, Ok(true)) {
-            self.changed("appProtection.changed");
-        }
         self.report_pool_device(1, "App protection", result.err());
     }
     fn report_pool_device(&mut self, index: usize, setting: &str, error: Option<ApiError>) {
