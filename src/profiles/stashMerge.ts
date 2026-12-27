@@ -132,6 +132,10 @@ function mergeMaintenance(
   });
 }
 
+// A concurrent save must never pair one scan's identifier with another scan's
+// start time, including a refresh in the same millisecond as a completed scan.
+const testCycle = ({ testCycleAt, testCycleId }: StashGroup) => ({ testCycleAt, testCycleId });
+
 function mergeGroup(
   base: StashGroup,
   local: StashGroup,
@@ -151,7 +155,9 @@ function mergeGroup(
       maintenance: mergeMaintenance(base.maintenance, local.maintenance, remote.maintenance),
       maintenancePaused: field('maintenancePaused'),
       lastTestAt: field('lastTestAt', () => remote.lastTestAt),
-      testCycleAt: field('testCycleAt', () => remote.testCycleAt),
+      ...choose(testCycle(base), testCycle(local), testCycle(remote), () =>
+        testCycle(remote.testCycleId ? remote : local),
+      ),
       updatedAt: field('updatedAt'),
       entries,
     },
@@ -172,7 +178,10 @@ function mergeStash(original: Stash, edited: Stash, current: Stash, copyId: () =
     const stopScan =
       changed?.maintenance?.removeUnreachable === false &&
       (previous?.maintenance ?? maintenanceDefaults).removeUnreachable;
-    if (stopScan) delete group.testCycleAt;
+    if (stopScan) {
+      delete group.testCycleAt;
+      delete group.testCycleId;
+    }
     for (const entry of group.entries)
       if (
         entry.health &&

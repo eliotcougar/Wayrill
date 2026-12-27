@@ -86,10 +86,11 @@ error instead of starting overlapping downloads when a run is still active.
 
 ### Remove unreachable servers
 
-With **Remove unreachable servers** enabled, a downloaded set is tested before
-unreachable entries are removed. **Max retries after the first attempt** adds
-retries: zero means one attempt. Each subsequent refresh downloads and tests the
-provider's set again, so a previously unreachable server can return.
+**Remove unreachable servers** is optional and off for new subscriptions. Wayrill
+retries missing responses according to **Max retries after the first attempt**.
+It keeps entries when the test site returns an HTTP error or redirect, the scan
+is interrupted, or fewer than half the targets in the batch reach the test site.
+Each refresh loads the provider's set again, so a removed server can return.
 
 The service protects deliberate dependencies:
 

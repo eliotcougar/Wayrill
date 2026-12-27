@@ -11,6 +11,7 @@ export interface SubscriptionMaintenance {
 export interface SubscriptionHealth {
   status: 'alive' | 'dead' | 'unavailable';
   checkedAt: number;
+  cycleId?: string;
   profileId: string;
   latencyMs: number | null;
 }
@@ -40,11 +41,19 @@ export function validMaintenance(value: unknown): value is SubscriptionMaintenan
     validRefreshMinutes(value.refreshMinutes)
   );
 }
+export const validCycleId = (id: unknown) => typeof id === 'string' && /^[a-f0-9]{32}$/.test(id);
+
+export const newTestCycle = () => ({
+  testCycleAt: Date.now(),
+  testCycleId: crypto.randomUUID().replaceAll('-', ''),
+});
+
 export function validHealth(value: unknown): value is SubscriptionHealth {
   if (!jsonRecord(value)) return false;
   const v = value;
   return (
     oneOf(['alive', 'dead', 'unavailable'], v.status) &&
+    (v.cycleId === undefined || validCycleId(v.cycleId)) &&
     typeof v.checkedAt === 'number' &&
     Number.isSafeInteger(v.checkedAt) &&
     v.checkedAt >= 0 &&
@@ -77,7 +86,9 @@ export function setGroupMaintenance(group: StashGroup, value: SubscriptionMainte
     ...group,
     maintenance: value,
     ...(retest ? { lastTestAt: undefined } : {}),
-    ...(retest || !value.removeUnreachable ? { testCycleAt: undefined } : {}),
+    ...(retest || !value.removeUnreachable
+      ? { testCycleAt: undefined, testCycleId: undefined }
+      : {}),
   };
 }
 
@@ -86,7 +97,7 @@ export function normalizeMaintenance(value: unknown): unknown {
   if (!value || typeof value !== 'object' || !('testMode' in value)) return value;
   if (!['off', 'disable', 'delete'].includes(String(value.testMode))) return value;
   const settings = { ...value } as Record<string, unknown>;
-  settings.removeUnreachable = settings.testMode !== 'off';
+  settings.removeUnreachable = settings.testMode === 'delete';
   delete settings.testMode;
   delete settings.retestMinutes;
   return settings;

@@ -1,7 +1,7 @@
 import { mapChanged } from '@wayrill/core/collections';
 import { policyProfileId } from '../graph/profileIdentity';
 import { protectedSubscriptionEntries, stashLinkKey } from './subscriptionReferences';
-import type { HealthObservation } from './subscriptionState';
+import { newTestCycle, type HealthObservation } from './subscriptionState';
 import type { GraphState } from '../graph/types';
 import type { Stash } from './import';
 import { reusePolicyMembership } from '../graph/policySources';
@@ -18,6 +18,10 @@ export function applySubscriptionHealth(
   const protectedIds = removeDead ? protectedSubscriptionEntries(stash, graph) : new Set<string>();
   const groups = mapChanged(stash.groups, (group) => {
     if (group.id !== groupId) return group;
+    // A legacy scan has a start time but no identity. Resume with a fresh pass.
+    const testCycleId =
+      group.testCycleId ??
+      (group.testCycleAt !== undefined ? newTestCycle().testCycleId : undefined);
     const entries: typeof group.entries = [];
     let changed = false;
     for (const entry of group.entries) {
@@ -35,10 +39,10 @@ export function applySubscriptionHealth(
         !protectedIds.has(stashLinkKey({ groupId, entryId: entry.id }))
       )
         continue;
-      entries.push({ ...entry, health });
+      entries.push({ ...entry, health: { ...health, cycleId: testCycleId } });
     }
     if (!changed) return group;
-    const next = { ...group, entries };
+    const next = { ...group, testCycleId, entries };
     if (entries.length === group.entries.length) reusePolicyMembership(group, next);
     return next;
   });

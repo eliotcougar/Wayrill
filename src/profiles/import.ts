@@ -1,6 +1,12 @@
 import { isSettings } from '@wayrill/core/settings';
 import { encodeStashGroup, decodeStashGroups } from './stashEncoding';
-import { validHealth, normalizeMaintenance, validMaintenance } from './subscriptionState';
+import {
+  validCycleId,
+  newTestCycle,
+  validHealth,
+  normalizeMaintenance,
+  validMaintenance,
+} from './subscriptionState';
 import {
   stringArray,
   recordOrEmpty as record,
@@ -56,6 +62,7 @@ export interface StashGroup extends ImportedGroup<StashEntry> {
   maintenance?: import('./subscriptionState').SubscriptionMaintenance;
   lastTestAt?: number;
   testCycleAt?: number;
+  testCycleId?: string;
 }
 export interface Stash {
   format: 'wayrill.stash';
@@ -184,6 +191,8 @@ export function validateStash(
     if (
       (g.maintenance !== undefined && !validMaintenance(g.maintenance)) ||
       (g.maintenancePaused !== undefined && typeof g.maintenancePaused !== 'boolean') ||
+      (g.testCycleId !== undefined &&
+        (g.testCycleAt === undefined || !validCycleId(g.testCycleId))) ||
       ['lastTestAt', 'testCycleAt'].some(
         (key) => g[key] !== undefined && (!Number.isSafeInteger(g[key]) || Number(g[key]) < 0),
       )
@@ -420,7 +429,7 @@ export function mergeImport(
             ...g,
             entries,
             updatedAt: Date.now(),
-            ...(g.maintenance?.removeUnreachable ? { testCycleAt: Date.now() } : {}),
+            ...(g.maintenance?.removeUnreachable ? newTestCycle() : {}),
           }
         : g,
     );

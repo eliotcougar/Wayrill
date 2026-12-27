@@ -1,5 +1,7 @@
 use super::*;
 use crate::native::{spawn_with_token, CoreIdentity};
+use crate::operation_gate::Background;
+use crate::outbound_tests::Health;
 use std::thread;
 
 pub(super) fn cancelled() -> ApiError {
@@ -63,10 +65,9 @@ fn engine(
 ) -> Result<Value> {
     let mut input = json!({"operation":operation,"trusted":true,"stash":library.stash.as_deref().unwrap_or(""),
         "graph":library.draft,"appliedGraph":library.applied.as_ref().map(|a|&a.graph),"publications":library.publications});
-    input
-        .as_object_mut()
-        .unwrap()
-        .extend(extra.as_object().unwrap().clone());
+    if let Value::Object(extra) = extra {
+        input.as_object_mut().unwrap().extend(extra);
+    }
     helper(&input, stop, shutdown)
 }
 pub(super) fn accept(
@@ -314,10 +315,8 @@ fn upload(
 fn cleanup_pending(group: &Group) -> bool {
     group.maintenance.remove_unreachable
         && (group.test_cycle_at.is_some()
-            || group
-                .updated_at
-                .is_some_and(|loaded| loaded > group.last_test_at.unwrap_or(0))
-            || !group.entries.is_empty() && group.last_test_at.is_none())
+            || group.last_test_at.is_none()
+                && (!group.entries.is_empty() || group.updated_at.is_some()))
 }
 fn publication_ready(library: &Library, group: &str) -> bool {
     library.pending.contains(group)
@@ -328,11 +327,20 @@ fn publication_ready(library: &Library, group: &str) -> bool {
             .is_some_and(|g| !cleanup_pending(g))
 }
 
-fn next_task(library: &Library, time: u64) -> Option<(Group, &'static str)> {
+#[cfg(test)]
+fn next_task(library: &Library, time: u64) -> Option<(&Group, &'static str)> {
+    next_after(library, time, &library.last_group)
+}
+
+fn next_after<'a>(
+    library: &'a Library,
+    time: u64,
+    last_group: &str,
+) -> Option<(&'a Group, &'static str)> {
     let index = library
         .catalog
         .iter()
-        .position(|g| g.id == library.last_group)
+        .position(|g| g.id == last_group)
         .map_or(0, |i| i + 1);
     for g in library.catalog[index..]
         .iter()
@@ -345,13 +353,13 @@ fn next_task(library: &Library, time: u64) -> Option<(Group, &'static str)> {
         // Finish the current load before downloading the next one. A short
         // refresh interval must not endlessly reset a large subscription scan.
         if cleanup_pending(g) {
-            return Some((g.clone(), "test"));
+            return Some((g, "test"));
         }
         if m.auto_refresh
             && !g.url.is_empty()
             && time.saturating_sub(g.updated_at.unwrap_or(0)) >= m.refresh_minutes * 60000
         {
-            return Some((g.clone(), "refresh"));
+            return Some((g, "refresh"));
         }
     }
     None
@@ -397,9 +405,10 @@ fn refresh(
     manager: &Manager,
     group: &Group,
     trigger: Trigger,
-    stop: &AtomicBool,
+    reservation: &Background,
     shutdown: &AtomicBool,
 ) -> Result<()> {
+    let stop = &reservation.stop;
     manager.status(&group.id, "refreshing", "Downloading subscriptionвЂ¦");
     let proxy_port = if group.maintenance.via_proxy {
         Some(
@@ -411,12 +420,18 @@ fn refresh(
     } else {
         None
     };
-    let download = helper(
-        &json!({"operation":"download","url":group.url,"allowHttp":group.allow_http,
-        "userAgent":group.user_agent,"headers":group.headers,"proxyPort":proxy_port}),
-        stop,
-        shutdown,
-    )?;
+    let download = reservation
+        .network(|| {
+            helper(
+                &json!({
+                    "operation":"download","url":group.url,"allowHttp":group.allow_http,
+                    "userAgent":group.user_agent,"headers":group.headers,"proxyPort":proxy_port
+                }),
+                stop,
+                shutdown,
+            )
+        })
+        .ok_or_else(cancelled)??;
     let current = library(manager);
     let value = engine(
         &current,
@@ -438,7 +453,15 @@ fn refresh(
             .find(|g| g.id == group.id)
             .filter(|g| cleanup_pending(g))
         {
-            test(kernel, manager, loaded, None, trigger, stop, shutdown)?;
+            test(
+                kernel,
+                manager,
+                loaded,
+                None,
+                trigger,
+                reservation,
+                shutdown,
+            )?;
         }
     }
     manager.status(&group.id, "idle", "Subscription updated.");
@@ -454,7 +477,7 @@ struct HealthBatch {
 #[derive(Deserialize)]
 struct Measurement {
     id: String,
-    error: Option<String>,
+    health: Health,
 }
 
 fn probe(
@@ -516,7 +539,7 @@ fn probe(
 fn probe_rounds(
     targets: &[Value],
     retries: usize,
-    outcomes: &mut BTreeMap<String, bool>,
+    outcomes: &mut BTreeMap<String, Health>,
     mut probe: impl FnMut(&[&Value], usize, usize) -> Result<HealthBatch>,
 ) -> Result<()> {
     let mut pending: Vec<_> = targets.iter().collect();
@@ -534,10 +557,10 @@ fn probe_rounds(
             }
             issue = issue.or(measured.error);
             for result in measured.results {
-                if result.error.is_some() && attempt < retries {
+                if result.health == Health::NoResponse && attempt < retries {
                     retry.insert(result.id);
                 } else {
-                    outcomes.insert(result.id, result.error.is_none());
+                    outcomes.insert(result.id, result.health);
                 }
             }
         }
@@ -555,32 +578,45 @@ fn probe_rounds(
     Ok(())
 }
 
-fn health_observations(plan: &Value, outcomes: &BTreeMap<String, bool>) -> Result<Vec<Value>> {
+fn health_observations(
+    plan: &Value,
+    outcomes: &BTreeMap<String, Health>,
+    complete: bool,
+) -> Result<Vec<Value>> {
     let rows = plan["plan"]["rows"]
         .as_array()
         .ok_or_else(|| invalid("Missing subscription test rows."))?;
     let checked_at = now();
+    // A missing response is evidence against an individual route only when
+    // peers confirm the same endpoint works. Keep the set on a shared outage.
+    let reachable = outcomes
+        .values()
+        .filter(|&&v| v == Health::Reachable)
+        .count();
+    let corroborated = reachable > 0 && reachable * 2 >= outcomes.len();
     Ok(rows
         .iter()
         .filter_map(|row| {
+            if row["hidden"] == true {
+                return None;
+            }
             let key = row["key"].as_str()?.strip_prefix("stash:")?;
             let link: Value = serde_json::from_str(key).ok()?;
             let id = link["entryId"].as_str()?;
             let targets = row["targets"].as_array()?;
+            let mut results = targets
+                .iter()
+                .map(|t| t.as_str().and_then(|id| outcomes.get(id)).copied());
             let status = if row["error"].is_string() || targets.is_empty() {
                 "unavailable"
-            } else if targets
-                .iter()
-                .any(|t| t.as_str().and_then(|id| outcomes.get(id)) == Some(&true))
-            {
+            } else if results.clone().any(|v| v == Some(Health::Reachable)) {
                 "alive"
-            } else if targets
-                .iter()
-                .all(|t| t.as_str().and_then(|id| outcomes.get(id)) == Some(&false))
-            {
+            } else if !complete || results.clone().any(|v| v.is_none()) {
+                return None;
+            } else if corroborated && results.all(|v| v == Some(Health::NoResponse)) {
                 "dead"
             } else {
-                return None;
+                "unavailable"
             };
             Some(json!({
                 "entryId": id,
@@ -594,147 +630,164 @@ fn health_observations(plan: &Value, outcomes: &BTreeMap<String, bool>) -> Resul
         })
         .collect())
 }
-fn publish_health(
-    manager: &Manager,
-    group: &Group,
-    observations: Vec<Value>,
-    stop: &AtomicBool,
-    shutdown: &AtomicBool,
-) -> Result<()> {
-    if observations.is_empty() {
-        return Ok(());
-    }
-    let current = library(manager);
-    let value = engine(
-        &current,
-        "health",
-        json!({"groupId":group.id,"observations":observations,"removeDead":group.maintenance.remove_unreachable}),
-        stop,
-        shutdown,
-    )?;
-    accept(manager, (*current).clone(), value, [group.id.clone()])
-}
 fn test(
     kernel: &Arc<Mutex<Kernel>>,
     manager: &Manager,
     group: &Group,
     ids: Option<&[String]>,
     trigger: Trigger,
-    stop: &AtomicBool,
+    reservation: &Background,
     shutdown: &AtomicBool,
 ) -> Result<()> {
+    reservation.bookkeeping();
+    let stop = &reservation.stop;
     let automatic = trigger == Trigger::Scheduled;
-    let current = library(manager);
-    let cycle = if automatic {
-        group.test_cycle_at.unwrap_or_else(now)
-    } else {
-        now()
-    };
-    let requested = ids.map(|ids| ids.iter().cloned().collect::<BTreeSet<_>>());
-    let candidates: Vec<_> = group
-        .entries
-        .iter()
-        .filter(|e| {
-            e.kind.is_some()
-                && e.kind.as_deref() != Some("block-outbound")
-                && requested
-                    .as_ref()
-                    .map_or(!e.retained, |ids| ids.contains(&e.id))
-        })
-        .collect();
-    let eligible: Vec<_> = candidates
-        .iter()
-        .filter(|e| !automatic || e.checked_at.is_none_or(|t| t < cycle))
-        .map(|e| e.id.clone())
-        .collect();
-    let entries: Vec<_> = eligible
-        .iter()
-        .take(if automatic { 128 } else { 50000 })
-        .cloned()
-        .collect();
     if automatic && group.test_cycle_at.is_none() {
+        let current = library(manager);
         let stamped = engine(
             &current,
             "cycle",
-            json!({"groupId":group.id,"cycleAt":cycle}),
+            json!({"groupId":group.id}),
             stop,
             shutdown,
         )?;
         accept(manager, (*current).clone(), stamped, [])?;
     }
-    let mut completed = candidates.len() - eligible.len();
-    for entries in entries.chunks(128) {
+    let requested = ids.map(|ids| ids.iter().collect::<BTreeSet<_>>());
+    let mut manual_done = BTreeSet::new();
+    loop {
         let current = library(manager);
-        let plan = engine(
-            &current,
-            "plan",
-            json!({"groupId":group.id,"entryIds":entries}),
-            stop,
-            shutdown,
-        )?;
-        let targets = plan["targets"]
-            .as_array()
-            .ok_or_else(|| invalid("Invalid subscription test plan."))?;
-        let mut outcomes = BTreeMap::new();
-        let scan = probe_rounds(
-            targets,
-            group.maintenance.max_retries,
-            &mut outcomes,
-            |batch, attempt, done| {
-                manager.status(
-                    &group.id,
-                    "testing",
-                    format!(
-                        "{}/{} checked · {}/{} targets · attempt {}",
-                        completed,
-                        candidates.len(),
-                        done,
-                        targets.len(),
-                        attempt + 1
-                    ),
+        let group = current
+            .catalog
+            .iter()
+            .find(|g| g.id == group.id)
+            .ok_or_else(|| invalid("Subscription no longer exists."))?;
+        let mut progress = scan::Progress::open(&manager.path, &current, group);
+        let measured: BTreeSet<_> = progress
+            .rows
+            .iter()
+            .filter_map(|row| row["entryId"].as_str())
+            .collect();
+        let mut total = 0;
+        let mut pending = Vec::new();
+        for (position, entry) in group.entries.iter().enumerate() {
+            if entry.kind.is_none()
+                || entry.kind.as_deref() == Some("block-outbound")
+                || !requested
+                    .as_ref()
+                    .map_or(!entry.retained, |ids| ids.contains(&entry.id))
+            {
+                continue;
+            }
+            total += 1;
+            let tested = if automatic {
+                entry.tested || measured.contains(entry.id.as_str())
+            } else {
+                manual_done.contains(&entry.id)
+            };
+            if !tested {
+                pending.push(position);
+            }
+        }
+        let mut completed = total - pending.len();
+        let mut more = false;
+        let mut rebuild_catalog = false;
+        let scan = (|| {
+            for batch in pending.chunks(scan::BATCH) {
+                let plan = helper(
+                    &scan::plan(&current, group, batch, automatic),
+                    stop,
+                    shutdown,
+                )?;
+                let targets = plan["targets"]
+                    .as_array()
+                    .ok_or_else(|| invalid("Invalid subscription test plan."))?;
+                let mut outcomes = BTreeMap::new();
+                let result = probe_rounds(
+                    targets,
+                    group.maintenance.max_retries,
+                    &mut outcomes,
+                    |batch, attempt, done| {
+                        manager.status(
+                            &group.id,
+                            "testing",
+                            format!(
+                                "{completed}/{total} checked · {done}/{} targets · attempt {}",
+                                targets.len(),
+                                attempt + 1
+                            ),
+                        );
+                        reservation
+                            .network(|| probe(kernel, batch, &current.test_url, stop, shutdown))
+                            .ok_or_else(cancelled)?
+                    },
                 );
-                probe(kernel, batch, &current.test_url, stop, shutdown)
-            },
-        );
-        // A local failure or foreground operation can interrupt a scan. Commit
-        // definitive rows once, leaving every unproven failure due for retry.
-        let observations = health_observations(&plan, &outcomes)?;
-        completed += observations.len();
-        publish_health(
-            manager,
-            group,
-            observations,
-            &AtomicBool::new(false),
-            shutdown,
-        )?;
+                let complete = result.is_ok() && !stop.load(Ordering::Acquire);
+                let observations = health_observations(&plan, &outcomes, complete)?;
+                if complete
+                    && observations.len()
+                        != plan["identities"].as_object().map_or(0, |ids| ids.len())
+                {
+                    return Err(invalid("Incomplete subscription observations."));
+                }
+                let fresh = !observations.is_empty();
+                // After restart the catalogue has no transient "tested" hints.
+                // If the engine recognized saved results, fold this batch in
+                // once instead of re-planning the same prefix on every turn.
+                rebuild_catalog |= observations.len() < batch.len();
+                progress.rows.extend(observations);
+                result?;
+                check(stop, shutdown)?;
+                completed += batch.len();
+                if !automatic {
+                    manual_done.extend(batch.iter().map(|&i| group.entries[i].id.clone()));
+                }
+                more = completed < total;
+                if more && fresh && (automatic || progress.rows.len() >= scan::WINDOW) {
+                    break;
+                }
+            }
+            check(stop, shutdown)
+        })();
+        // A manual scan may have repeated a checkpointed row. The engine
+        // accepts only the newest observation for the exact connection.
+        let finish = scan.is_ok() && !more && ids.is_none();
+        if !Arc::ptr_eq(&current, &library(manager)) {
+            return Err(cancelled());
+        }
+        if scan.is_err() {
+            progress.retain_non_destructive();
+        } else if automatic
+            && more
+            && !rebuild_catalog
+            && progress.checkpoint(&manager.path, group)?
+        {
+            // Yield to other providers without rewriting the stable library.
+            manager.status(&group.id, "idle", format!("{completed}/{total} checked"));
+            return Ok(());
+        }
+        if !progress.rows.is_empty() || finish {
+            let mut update =
+                json!({"groupId":group.id, "removeDead":group.maintenance.remove_unreachable});
+            update["observations"] = Value::Array(progress.rows);
+            if finish {
+                update["lastTestAt"] = json!(now());
+            }
+            // On interruption save only completed evidence. A failed scan
+            // never advances lastTestAt or approves a partial deletion.
+            let cancel = if scan.is_ok() { stop } else { shutdown };
+            let value = engine(&current, "health", update, cancel, shutdown)?;
+            let next = prepare_library((*current).clone(), value, [group.id.clone()])?;
+            check(cancel, shutdown)?;
+            trigger.commit(manager, group, next)?;
+            scan::clear(&manager.path, &group.id);
+        }
         scan?;
+        if automatic || !more {
+            manager.status(&group.id, "idle", format!("{completed}/{total} checked"));
+            return Ok(());
+        }
     }
-    check(stop, shutdown)?;
-    if ids.is_none() && entries.len() == eligible.len() {
-        let current = library(manager);
-        let value = engine(
-            &current,
-            "cycle",
-            json!({"groupId":group.id,"cycleAt":null,"lastTestAt":now()}),
-            stop,
-            shutdown,
-        )?;
-        let next = prepare_library((*current).clone(), value, [])?;
-        trigger.commit(manager, group, next)?;
-    } else if automatic {
-        // Yield to the next provider between 128-entry scan batches.
-        trigger.commit(manager, group, (*library(manager)).clone())?;
-    }
-    manager.status(
-        &group.id,
-        "idle",
-        format!(
-            "{}/{} checked",
-            candidates.len() - eligible.len() + entries.len(),
-            candidates.len()
-        ),
-    );
-    Ok(())
 }
 
 fn apply_pending(
@@ -830,10 +883,7 @@ fn commit_runtime(
 ) -> Result<()> {
     check(stop, shutdown)?;
     let observed = {
-        let mut routing = kernel
-            .lock()
-            .map_err(|_| invalid("Routing controller unavailable."))?;
-        check(stop, shutdown)?;
+        let mut routing = Kernel::for_subscription(kernel, || check(stop, shutdown))?;
         let source = routing.subscription_profile();
         if !source.wants_running {
             return Err(cancelled());
@@ -909,6 +959,7 @@ fn next_pending<'a>(
 pub(super) fn run(kernel: Arc<Mutex<Kernel>>, manager: Manager, shutdown: Arc<AtomicBool>) {
     let mut runtime_retry_after = BTreeMap::new();
     let mut last_runtime_group = String::new();
+    let mut last_provider = library(&manager).last_group.clone();
     let mut next_source = Instant::now();
     let mut next_pool = Instant::now();
     let mut next_pool_recovery = Instant::now();
@@ -953,7 +1004,7 @@ pub(super) fn run(kernel: Arc<Mutex<Kernel>>, manager: Manager, shutdown: Arc<At
         }
         if let Some(Dispatch {
             work,
-            _reservation,
+            reservation,
             stop,
         }) = manager.next_work()
         {
@@ -997,11 +1048,19 @@ pub(super) fn run(kernel: Arc<Mutex<Kernel>>, manager: Manager, shutdown: Arc<At
                     entries,
                     ..
                 } => {
+                    let reservation = reservation.as_ref().expect("reserved subscription run");
                     let library = library(&manager);
                     match library.catalog.iter().find(|g| g.id == group) {
                         Some(group) => {
                             if operation == "refresh" {
-                                refresh(&kernel, &manager, group, Trigger::Manual, &stop, &shutdown)
+                                refresh(
+                                    &kernel,
+                                    &manager,
+                                    group,
+                                    Trigger::Manual,
+                                    reservation,
+                                    &shutdown,
+                                )
                             } else {
                                 test(
                                     &kernel,
@@ -1009,7 +1068,7 @@ pub(super) fn run(kernel: Arc<Mutex<Kernel>>, manager: Manager, shutdown: Arc<At
                                     group,
                                     entries.as_deref(),
                                     Trigger::Manual,
-                                    &stop,
+                                    reservation,
                                     &shutdown,
                                 )
                             }
@@ -1031,6 +1090,7 @@ pub(super) fn run(kernel: Arc<Mutex<Kernel>>, manager: Manager, shutdown: Arc<At
                 }
             }
             if let (Some(group), Err(error)) = (group, &result) {
+                drop(reservation);
                 if manager.user_cancelled() {
                     let mut next = (*library(&manager)).clone();
                     let minutes = next
@@ -1156,33 +1216,35 @@ pub(super) fn run(kernel: Arc<Mutex<Kernel>>, manager: Manager, shutdown: Arc<At
                 manager.finish(0, None);
             }
             let current = library(&manager);
-            if let Some((group, operation)) =
-                next_task(&current, now()).filter(|_| check(&stop, &shutdown).is_ok())
+            if let Some((group, operation)) = next_after(&current, now(), &last_provider)
+                .filter(|_| check(&stop, &shutdown).is_ok())
             {
+                last_provider.clone_from(&group.id);
                 let job = run_id().unwrap_or_default();
                 manager.begin(job, Some(group.id.clone()), true, stop.clone());
                 let result = if operation == "refresh" {
                     refresh(
                         &kernel,
                         &manager,
-                        &group,
+                        group,
                         Trigger::Scheduled,
-                        &stop,
+                        &reservation,
                         &shutdown,
                     )
                 } else {
                     test(
                         &kernel,
                         &manager,
-                        &group,
+                        group,
                         None,
                         Trigger::Scheduled,
-                        &stop,
+                        &reservation,
                         &shutdown,
                     )
                 };
+                drop(reservation);
                 if let Err(error) = result {
-                    schedule_retry(&manager, &group, error);
+                    schedule_retry(&manager, group, error);
                 }
                 manager.finish(0, None);
             }
@@ -1463,14 +1525,46 @@ mod tests {
         library.catalog.push(group.clone());
         assert_eq!(next_task(&library, 100).unwrap().1, "test");
         assert!(!publication_ready(&library, "g"));
-        group.last_test_at = Some(200);
+        group.last_test_at = Some(50); // clock corrected backwards during the scan
         library.catalog[0] = group.clone();
         assert!(next_task(&library, 99_999_999).is_none());
         assert!(publication_ready(&library, "g"));
-        group.test_cycle_at = Some(200); // even two loads in the same millisecond
+        group.test_cycle_at = Some(50); // even two loads in the same millisecond
         library.catalog[0] = group;
         assert_eq!(next_task(&library, 200).unwrap().1, "test");
         assert!(!publication_ready(&library, "g"));
+    }
+    #[test]
+    fn cleanup_requires_working_peers_and_a_definitive_failure_for_every_path() {
+        use Health::{Inconclusive, NoResponse, Reachable};
+        let row = |id: &str, targets: &[&str]| json!({"key": format!("stash:{}", json!({"entryId":id})), "targets":targets});
+        let plan = json!({"plan":{"rows":[
+            row("one", &["a"]), row("two", &["b"]), row("mixed", &["a","b"])
+        ]}});
+        let statuses = |measurements: &[Health]| {
+            let outcomes = ["a", "b", "c", "d"]
+                .into_iter()
+                .zip(measurements)
+                .map(|(id, &status)| (id.to_owned(), status))
+                .collect();
+            health_observations(&plan, &outcomes, true)
+                .unwrap()
+                .into_iter()
+                .map(|row| row["health"]["status"].as_str().unwrap().to_owned())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            statuses(&[NoResponse, NoResponse, Reachable]),
+            ["unavailable"; 3]
+        );
+        assert_eq!(
+            statuses(&[NoResponse, Inconclusive, Reachable, Reachable]),
+            ["dead", "unavailable", "unavailable"]
+        );
+        assert_eq!(
+            statuses(&[NoResponse, Reachable]),
+            ["dead", "alive", "alive"]
+        );
     }
     #[test]
     fn final_retry_and_interruption_only_decide_completed_targets() {
@@ -1498,18 +1592,24 @@ mod tests {
                             .iter()
                             .map(|t| Measurement {
                                 id: t["id"].as_str().unwrap().into(),
-                                error: (attempt < 2 || t["id"] == "0").then(|| "offline".into()),
+                                health: if attempt < 2 || t["id"] == "0" {
+                                    Health::NoResponse
+                                } else {
+                                    Health::Reachable
+                                },
                             })
                             .collect(),
                         error: None,
                     })
                 });
-                let rows = health_observations(&plan, &outcomes).unwrap();
+                let rows = health_observations(&plan, &outcomes, scan.is_ok()).unwrap();
                 let interrupted = interrupt && count > 8;
                 assert_eq!(scan.is_err(), interrupted);
-                assert_eq!(rows.len(), if interrupted { 8 } else { count + 1 });
-                assert_eq!(rows[0]["health"]["status"], "dead");
-                assert!(rows[1..]
+                assert_eq!(rows.len(), if interrupted { 7 } else { count + 1 });
+                if !interrupted {
+                    assert_eq!(rows[0]["health"]["status"], "dead");
+                }
+                assert!(rows[usize::from(!interrupted)..]
                     .iter()
                     .all(|row| row["health"]["status"] == "alive"));
             }
@@ -1530,11 +1630,11 @@ mod tests {
                     results: vec![
                         Measurement {
                             id: "up".into(),
-                            error: None,
+                            health: Health::Reachable,
                         },
                         Measurement {
                             id: "down".into(),
-                            error: Some("offline".into()),
+                            health: Health::NoResponse,
                         },
                     ],
                 })
@@ -1544,7 +1644,7 @@ mod tests {
                     error: None,
                     results: vec![Measurement {
                         id: "down".into(),
-                        error: Some("offline".into()),
+                        health: Health::NoResponse,
                     }],
                 })
             }
@@ -1552,7 +1652,10 @@ mod tests {
         assert_eq!(scan.unwrap_err().code, "HEALTH_PROBE");
         assert_eq!(
             outcomes,
-            BTreeMap::from([("up".into(), true), ("down".into(), false)])
+            BTreeMap::from([
+                ("up".into(), Health::Reachable),
+                ("down".into(), Health::NoResponse)
+            ])
         );
     }
 }

@@ -31,6 +31,19 @@ const refresh = (stash: Stash, text: string, g?: GraphState) =>
   );
 
 describe('subscription reconciliation', () => {
+  it('only migrates explicit deletion consent when reading old subscriptions', () => {
+    for (const testMode of ['off', 'disable', 'delete']) {
+      const stash = fixture();
+      const legacy = { ...maintenanceDefaults, testMode, retestMinutes: 30 };
+      const group = { ...stash.groups[0], maintenance: legacy };
+      const parsed = parseStash(JSON.stringify({ ...stash, groups: [group] }));
+      expect(parsed.groups[0].maintenance).toEqual({
+        ...maintenanceDefaults,
+        removeUnreachable: testMode === 'delete',
+      });
+    }
+  });
+
   it('preserves exact matches and refuses to guess among changed entries with the same name', () => {
     const stash: Stash = {
       format: 'wayrill.stash',

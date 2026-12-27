@@ -3,19 +3,27 @@
 use super::Library;
 use std::{fs, path::Path};
 use wayrill_protocol::{ApiError, Result};
-fn crypt(bytes: &[u8], encrypt: bool) -> Result<Vec<u8>> {
-    if bytes.len() > 256 * 1024 * 1024 {
+const MAX_BYTES: u64 = 256 * 1024 * 1024;
+
+fn check_size(size: u64) -> Result<()> {
+    if size > MAX_BYTES {
         return Err(ApiError::new(
             "SUBSCRIPTION_STORAGE",
             "Subscription storage is oversized.",
         ));
     }
-    crate::storage::dpapi(bytes, encrypt).map_err(|_| {
+    Ok(())
+}
+pub(super) fn crypt(bytes: &[u8], encrypt: bool) -> Result<Vec<u8>> {
+    check_size(bytes.len() as u64)?;
+    let output = crate::storage::dpapi(bytes, encrypt).map_err(|_| {
         ApiError::new(
             "SUBSCRIPTION_STORAGE",
             "Windows could not unlock subscription storage. The existing file was preserved.",
         )
-    })
+    })?;
+    check_size(output.len() as u64)?;
+    Ok(output)
 }
 pub(crate) fn protect_graph(text: &str) -> Result<String> {
     use base64::Engine;
@@ -49,12 +57,7 @@ pub(super) fn read(path: &Path) -> Result<Option<Library>> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(ApiError::io("Inspect subscription storage", e)),
     };
-    if metadata.len() > 256 * 1024 * 1024 {
-        return Err(ApiError::new(
-            "SUBSCRIPTION_STORAGE",
-            "Subscription storage is oversized; it was preserved.",
-        ));
-    }
+    check_size(metadata.len())?;
     let bytes = fs::read(path).map_err(|e| ApiError::io("Read subscription storage", e))?;
     let mut document: serde_json::Value =
         serde_json::from_slice(&crypt(&bytes, false)?).map_err(|_| {
@@ -67,7 +70,10 @@ pub(super) fn read(path: &Path) -> Result<Option<Library>> {
     for group in document["catalog"].as_array_mut().into_iter().flatten() {
         if let Some(settings) = group["maintenance"].as_object_mut() {
             if let Some(mode) = settings.remove("testMode") {
-                settings.insert("removeUnreachable".into(), serde_json::json!(mode != "off"));
+                settings.insert(
+                    "removeUnreachable".into(),
+                    serde_json::json!(mode == "delete"),
+                );
             }
             settings.remove("retestMinutes");
         }
@@ -89,7 +95,7 @@ pub(super) fn write(path: &Path, library: &Library) -> Result<()> {
 mod tests {
     use super::*;
     #[test]
-    fn opens_the_preceding_catalogue_without_preserving_disabled_modes() {
+    fn migrating_disable_never_authorizes_deletion() {
         let path = std::env::temp_dir().join(format!(
             "wayrill-policy-upgrade-{}.dpapi",
             crate::tun::random_id().unwrap()
@@ -107,13 +113,13 @@ mod tests {
         )
         .unwrap();
         let current = read(&path).unwrap().unwrap();
-        assert!(current.catalog[0].maintenance.remove_unreachable);
+        assert!(!current.catalog[0].maintenance.remove_unreachable);
         let settings = serde_json::to_value(&current.catalog[0].maintenance).unwrap();
         assert!(settings.get("testMode").is_none());
         assert!(settings.get("retestMinutes").is_none());
         write(&path, &current).unwrap();
         assert!(
-            read(&path).unwrap().unwrap().catalog[0]
+            !read(&path).unwrap().unwrap().catalog[0]
                 .maintenance
                 .remove_unreachable
         );

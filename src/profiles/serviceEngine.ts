@@ -1,6 +1,13 @@
 // Fixed application code, bundled for the restricted subscription helper.
 // No subscription can supply executable code or a module path.
-import { validateStash, parseStash, serializeStash, type Stash } from './import';
+import {
+  validateStash,
+  parseStash,
+  serializeStash,
+  type Stash,
+  type StashGroup,
+  type StashEntry,
+} from './import';
 import { prepareRefresh, materializeRefresh } from './refreshPreparation';
 import { parseGraph, serializeGraph } from '../graph/model';
 import { refreshAppliedSubscriptions } from './subscriptionRuntime';
@@ -22,7 +29,7 @@ import { defaultGroup, findStashEntry } from './stashModel';
 import { applyStashedProfile } from './graph';
 import type { GraphState, StashLink } from '../graph/types';
 import type { HealthObservation } from './subscriptionState';
-import { maintenanceDefaults, entryAvailable } from './subscriptionState';
+import { newTestCycle, maintenanceDefaults, entryAvailable } from './subscriptionState';
 import { protectedSubscriptionEntries } from './subscriptionReferences';
 import {
   inspectPoolEntries,
@@ -82,7 +89,8 @@ interface Request {
   nodeIds?: string[];
   entries?: StashLink[];
   selection?: TestSelection;
-  cycleAt?: number | null;
+  batchSize?: number;
+  skipTested?: boolean;
   lastTestAt?: number;
   trusted?: boolean;
   groupSnapshot?: string;
@@ -252,12 +260,19 @@ export function subscriptionEngine(request: Request) {
       );
       break;
     case 'plan': {
-      const ids = new Set(request.entryIds);
-      const entries =
-        stash.groups
-          .find((g) => g.id === request.groupId)
-          ?.entries.filter((entry) => ids.has(entry.id)) ?? [];
+      const group = stash.groups.find((g) => g.id === request.groupId);
+      if (!group) throw new Error('Subscription no longer exists.');
+      const ids = request.entryIds && new Set(request.entryIds);
+      const eligible = group.entries.filter((entry) => {
+        if (ids && !ids.has(entry.id)) return false;
+        if (ids && !request.skipTested) return true;
+        if (!entry.profile || entry.retained || entry.profile.kind === 'block-outbound')
+          return false;
+        return !testedInCycle(group, entry);
+      });
+      const entries = eligible.slice(0, request.batchSize);
       return {
+        remaining: eligible.length,
         ...createTestPlan({ graph, stash, entries, mode: request.mode }),
         identities: Object.fromEntries(
           entries.filter((e) => e.profile).map((e) => [e.id, policyProfileId(e.profile!)]),
@@ -317,23 +332,27 @@ export function subscriptionEngine(request: Request) {
       return { graph: serializeGraph(next), ...analysis.compilation };
     }
     case 'cycle':
-      stash = {
-        ...stash,
-        groups: stash.groups.map((g) =>
-          g.id !== request.groupId
-            ? g
-            : {
-                ...g,
-                testCycleAt: request.cycleAt ?? undefined,
-                ...(request.lastTestAt === undefined ? {} : { lastTestAt: request.lastTestAt }),
-              },
-        ),
-      };
-      break;
     case 'validate':
       break;
     default:
       throw new Error('Unknown subscription operation.');
+  }
+  if (
+    request.operation === 'cycle' ||
+    (request.operation === 'health' && request.lastTestAt !== undefined)
+  ) {
+    const cycle =
+      request.lastTestAt === undefined
+        ? newTestCycle()
+        : {
+            testCycleAt: undefined,
+            testCycleId: undefined,
+            lastTestAt: request.lastTestAt,
+          };
+    stash = {
+      ...stash,
+      groups: stash.groups.map((g) => (g.id === request.groupId ? { ...g, ...cycle } : g)),
+    };
   }
   const previousGroups = new Map(previous.groups.map((g) => [g.id, g]));
   const changedGroups = stash.groups.filter(
@@ -363,6 +382,15 @@ export function subscriptionEngine(request: Request) {
   };
 }
 
+function testedInCycle(group: StashGroup, entry: StashEntry) {
+  return (
+    !!group.testCycleId &&
+    entry.health?.cycleId === group.testCycleId &&
+    !!entry.profile &&
+    entry.health.profileId === policyProfileId(entry.profile)
+  );
+}
+
 function libraryCatalog(stash: Stash) {
   return stash.groups.map((g) => ({
     id: g.id,
@@ -381,6 +409,7 @@ function libraryCatalog(stash: Stash) {
       kind: e.profile?.kind ?? null,
       retained: !!e.retained,
       checkedAt: e.health?.checkedAt ?? null,
+      ...(testedInCycle(g, e) && { tested: true }),
     })),
   }));
 }

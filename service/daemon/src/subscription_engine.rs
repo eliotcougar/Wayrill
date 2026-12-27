@@ -129,6 +129,46 @@ pub fn execute(input: &Value) -> Result<Value> {
 mod tests {
     use super::*;
     #[test]
+    fn legacy_scan_resumes_across_fresh_helper_contexts_without_wall_clock_ordering() {
+        let provider = "wayrill:default";
+        let loaded = execute(
+            &json!({"operation":"refresh", "groupId":provider, "stash":"",
+            "text":"socks://first.example:1080#First\nsocks://second.example:1080#Second"}),
+        )
+        .unwrap();
+        let mut legacy: Value = serde_json::from_str(loaded["stash"].as_str().unwrap()).unwrap();
+        legacy["groups"][0]["testCycleAt"] = json!(1000);
+        let batch = |stash: &str| {
+            execute(&json!({"operation":"plan","trusted":true,
+            "groupId":provider, "stash":stash, "batchSize":1}))
+            .unwrap()
+        };
+        let first = batch(&legacy.to_string());
+        let (id, profile) = first["identities"]
+            .as_object()
+            .unwrap()
+            .iter()
+            .next()
+            .unwrap();
+        let saved = execute(
+            &json!({"operation":"health","trusted":true,"groupId":provider,
+            "stash":legacy.to_string(), "observations":[{"entryId":id, "health":{
+                "profileId":profile, "checkedAt":500, "status":"alive", "latencyMs":null
+            }}]}),
+        )
+        .unwrap();
+        let next = batch(saved["stash"].as_str().unwrap());
+        assert_eq!(next["remaining"], 1);
+        assert!(next["identities"].get(id).is_none());
+        let manual = execute(
+            &json!({"operation":"plan","trusted":true,"groupId":provider,
+            "stash":saved["stash"],"entryIds":[id]}),
+        )
+        .unwrap();
+        assert_eq!(manual["identities"], first["identities"]);
+    }
+
+    #[test]
     fn browser_base64_semantics_accept_unpadded_reality_keys() {
         use base64::Engine;
         let key = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode([1u8; 32]);

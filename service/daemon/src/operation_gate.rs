@@ -13,7 +13,11 @@ use wayrill_protocol::{ApiError, CommandKind, Result};
 #[derive(Default)]
 struct State {
     foreground: usize,
-    background: Option<Arc<AtomicBool>>,
+    background: Option<Activity>,
+}
+struct Activity {
+    stop: Arc<AtomicBool>,
+    routing: bool,
 }
 #[derive(Clone, Default)]
 pub(crate) struct Gate(Arc<Inner>);
@@ -32,10 +36,12 @@ impl Gate {
         let mut state = self.0.state.lock().unwrap();
         state.foreground += 1;
         let reservation = Foreground(self.0.clone());
-        if let Some(stop) = &state.background {
-            stop.store(true, Ordering::Release);
+        if let Some(active) = &state.background {
+            active.stop.store(true, Ordering::Release);
         }
-        while state.background.is_some() && !shutdown.load(Ordering::Acquire) {
+        while state.background.as_ref().is_some_and(|a| a.routing)
+            && !shutdown.load(Ordering::Acquire)
+        {
             state = self
                 .0
                 .wake
@@ -58,11 +64,42 @@ impl Gate {
             return None;
         }
         let stop = Arc::new(AtomicBool::new(false));
-        state.background = Some(stop.clone());
+        state.background = Some(Activity {
+            stop: stop.clone(),
+            routing: true,
+        });
         Some(Background {
             inner: self.0.clone(),
             stop,
         })
+    }
+}
+impl Background {
+    // Retain cancellation across batches, even if a foreground command starts
+    // and finishes entirely while the subscription actor is saving results.
+    pub(crate) fn bookkeeping(&self) {
+        self.inner
+            .state
+            .lock()
+            .unwrap()
+            .background
+            .as_mut()
+            .unwrap()
+            .routing = false;
+        self.inner.wake.notify_all();
+    }
+
+    pub(crate) fn network<T>(&self, run: impl FnOnce() -> T) -> Option<T> {
+        {
+            let mut state = self.inner.state.lock().unwrap();
+            if state.foreground != 0 || self.stop.load(Ordering::Acquire) {
+                return None;
+            }
+            state.background.as_mut().unwrap().routing = true;
+        }
+        let result = run();
+        self.bookkeeping();
+        Some(result)
     }
 }
 impl Drop for Foreground {
@@ -209,6 +246,34 @@ mod tests {
         assert!(gate.background().is_none());
         release.send(()).unwrap();
         command.join().unwrap();
+        assert!(gate.background().is_some());
+    }
+    #[test]
+    fn foreground_drains_the_network_but_not_subscription_bookkeeping() {
+        let gate = Gate::default();
+        let work = gate.background().unwrap();
+        work.bookkeeping();
+        let (admitted, ready) = mpsc::channel();
+        let waiter = work
+            .network(|| {
+                let gate = gate.clone();
+                let waiter = thread::spawn(move || {
+                    let _command = gate.foreground(&AtomicBool::new(false)).unwrap();
+                    admitted.send(()).unwrap();
+                });
+                let deadline = std::time::Instant::now() + Duration::from_secs(2);
+                while !work.stop.load(Ordering::Acquire) {
+                    assert!(std::time::Instant::now() < deadline);
+                    thread::yield_now();
+                }
+                assert!(ready.try_recv().is_err());
+                waiter
+            })
+            .unwrap();
+        ready.recv_timeout(Duration::from_secs(2)).unwrap();
+        waiter.join().unwrap();
+        assert!(work.network(|| ()).is_none(), "cancelled scan resumed");
+        drop(work);
         assert!(gate.background().is_some());
     }
     #[test]

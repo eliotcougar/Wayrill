@@ -1,5 +1,6 @@
 //! Isolated, bounded outbound checks. Never modify the applied runtime or system settings.
 use crate::native::{CoreIdentity, CoreLauncher, Role, XRAY_CONFIG_LOAD_TIMEOUT};
+use crate::tun::ProbeEgress;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
@@ -33,6 +34,14 @@ enum Mode {
     Timezone,
     #[serde(skip)]
     Health,
+}
+
+/// Only subscription maintenance interprets a missing response across peers.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub(crate) enum Health {
+    Reachable,
+    NoResponse,
+    Inconclusive,
 }
 #[derive(Clone, Copy)]
 enum ProbeProxy {
@@ -165,6 +174,8 @@ struct JobInput {
 #[serde(rename_all = "camelCase")]
 struct TestResult {
     id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    health: Option<Health>,
     latency_ms: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     delay_unavailable: Option<bool>,
@@ -218,7 +229,7 @@ impl State {
         let mut result = match result {
             Ok(result) => result,
             Err(error) if error.code == TEST_CANCELLED => return,
-            // Health probes return completed HTTP failures as measurements.
+            // Health probes return completed observations separately.
             // A local setup failure cannot authorize deleting a Stash entry.
             Err(error) if mode == Mode::Health => {
                 self.error.get_or_insert_with(|| {
@@ -338,7 +349,7 @@ impl Manager {
         subscriptions: &crate::subscriptions::Manager,
         exe: PathBuf,
         owner: String,
-        egress: Option<crate::tun::OutboundEgress>,
+        egress: ProbeEgress,
         active: Option<ActivePolicy>,
     ) -> Result<Value> {
         let request: PlannedInput = params(value)?;
@@ -366,18 +377,25 @@ impl Manager {
         &mut self,
         value: Value,
         exe: PathBuf,
-        egress: Option<crate::tun::OutboundEgress>,
+        egress: crate::tun::OutboundEgress,
     ) -> Result<Value> {
         let mut input: Input = params(value)?;
         input.mode = Mode::Health;
-        self.start(input, None, exe, String::new(), egress, None)
+        self.start(
+            input,
+            None,
+            exe,
+            String::new(),
+            ProbeEgress::Selected(egress),
+            None,
+        )
     }
     pub(crate) fn stash_timezone(
         &mut self,
         preparation: Value,
         exe: PathBuf,
         owner: String,
-        egress: Option<crate::tun::OutboundEgress>,
+        egress: ProbeEgress,
         active: Option<ActivePolicy>,
     ) -> Result<Value> {
         self.start(
@@ -402,7 +420,7 @@ impl Manager {
         preparation: Option<Preparation>,
         exe: PathBuf,
         owner: String,
-        egress: Option<crate::tun::OutboundEgress>,
+        egress: ProbeEgress,
         active: Option<ActivePolicy>,
     ) -> Result<Value> {
         if preparation.is_none() {
@@ -535,7 +553,7 @@ impl Manager {
                         let mode = input.mode;
                         let udp_url = &input.udp_url;
                         let active = active.as_ref();
-                        let egress = egress.as_ref();
+                        let egress = &egress;
                         let name = name.as_ref();
                         let fragments = &fragments;
                         let work = move || loop {
@@ -609,7 +627,7 @@ impl Manager {
         value: Value,
         exe: PathBuf,
         owner: String,
-        egress: Option<crate::tun::OutboundEgress>,
+        egress: ProbeEgress,
         active: Option<ActivePolicy>,
     ) -> Result<Value> {
         self.start(params(value)?, None, exe, owner, egress, active)
@@ -685,6 +703,7 @@ impl Drop for Manager {
 fn failed(id: String, message: &str) -> TestResult {
     TestResult {
         id,
+        health: None,
         latency_ms: None,
         delay_unavailable: None,
         ip: None,
@@ -852,15 +871,6 @@ fn test_config(target: &Target, port: u16, password: &str, proxy: ProbeProxy) ->
         );
     normalize_config(config)
 }
-fn bind_probe(config: &mut Value, egress: Option<&crate::tun::OutboundEgress>) -> Result<()> {
-    if let Some(selection) = egress {
-        selection.bind(config)
-    } else if crate::tun::needs_direct_binding(config) {
-        Err(ApiError::new("OUTBOUND_INTERFACE", "No active upstream interface is available for automatic Direct. Select a network interface or reconnect the uplink."))
-    } else {
-        Ok(())
-    }
-}
 #[derive(Clone, Copy)]
 struct Probe<'a> {
     test: &'a str,
@@ -868,7 +878,7 @@ struct Probe<'a> {
     exe: &'a std::path::Path,
     owner: &'a str,
     stop: &'a AtomicBool,
-    egress: Option<&'a crate::tun::OutboundEgress>,
+    egress: &'a ProbeEgress,
     mode: Mode,
     speed_url: &'a str,
     active: Option<&'a ActivePolicy>,
@@ -949,11 +959,7 @@ fn run(target: &Target, probe: &Probe<'_>, preview: impl Fn(&TestResult)) -> Res
             .as_array()
             .is_some_and(|groups| !groups.is_empty()))
     .then(|| config.clone());
-    bind_probe(&mut config, egress)?;
-    let loopback = match egress {
-        Some(selection) => selection.loopback.clone(),
-        None => crate::tun::loopback_interface()?,
-    };
+    let loopback = egress.bind(&mut config)?;
     // The authored fragment was validated before bounded runtime expansion.
     crate::loopback::Policy::apply(&mut config, &loopback)?;
     let policy = policy_source
@@ -1023,21 +1029,15 @@ fn run(target: &Target, probe: &Probe<'_>, preview: impl Fn(&TestResult)) -> Res
         }
         Mode::Health => {
             let client = Client::new(port, &password)?;
-            let response = client.run(
-                stop,
-                client.initial_response(test, Instant::now() + HTTP_RESPONSE_TIMEOUT),
-            );
-            return match response {
-                Ok(_) => Ok(TestResult {
-                    error: None,
-                    ..failed(target.id.clone(), "")
-                }),
-                Err(error) if error.code == TEST_CANCELLED => Err(error),
-                Err(_) if core.exit_code()?.is_some() => {
-                    Err(invalid("The local test core exited during the probe."))
-                }
-                Err(error) => Ok(failed(target.id.clone(), &error.message)),
-            };
+            let health = client.run(stop, client.health(test))?;
+            if core.exit_code()?.is_some() {
+                return Err(invalid("The local test core exited during the probe."));
+            }
+            return Ok(TestResult {
+                health: Some(health),
+                error: None,
+                ..failed(target.id.clone(), "")
+            });
         }
         Mode::Latency => {}
     }
@@ -1217,6 +1217,17 @@ impl Client {
             self.fetch_before(text, Instant::now() + HTTP_RESPONSE_TIMEOUT),
         )
     }
+    async fn health(&self, text: &str) -> Result<Health> {
+        // A redirect, rate limit or server error cannot condemn the outbound.
+        // The maintenance worker owns retries and checks for a shared outage.
+        Ok(
+            match self.get(text)?.timeout(HTTP_RESPONSE_TIMEOUT).send().await {
+                Ok(response) if response.status().is_success() => Health::Reachable,
+                Ok(_) => Health::Inconclusive,
+                Err(_) => Health::NoResponse,
+            },
+        )
+    }
     async fn response(&self, text: &str) -> Result<reqwest::Response> {
         let response = self.get(text)?.send().await.map_err(|error| {
             invalid(if error.is_connect() {
@@ -1285,7 +1296,17 @@ mod tests {
         let missing = std::env::temp_dir()
             .join(crate::tun::random_id().unwrap())
             .join("xray.exe");
-        let job = manager.start_health(input, missing, None).unwrap();
+        let job = manager
+            .start_health(
+                input,
+                missing,
+                crate::tun::OutboundEgress {
+                    uplink: "Ethernet".into(),
+                    loopback: "Loopback".into(),
+                    captured: true,
+                },
+            )
+            .unwrap();
         manager.worker.take().unwrap().join().unwrap();
         let result = manager
             .status("outbounds.testGet", json!({"job":job["job"]}), None)
@@ -1699,7 +1720,7 @@ mod tests {
             loopback: "Loopback".into(),
             captured: true,
         };
-        bind_probe(&mut config, Some(&selection)).unwrap();
+        ProbeEgress::Selected(selection).bind(&mut config).unwrap();
         let outbounds = config["outbounds"].as_array().unwrap();
         assert_eq!(
             outbounds.iter().find(|o| o["tag"] == "peer").unwrap()["streamSettings"]["sockopt"]
@@ -1728,13 +1749,14 @@ mod tests {
     }
     #[test]
     fn automatic_direct_probes_fail_closed_without_an_upstream() {
+        let system = ProbeEgress::System(ApiError::new("OUTBOUND_INTERFACE", "Unavailable"));
         let mut automatic = json!({"outbounds":[{"protocol":"freedom"}]});
         assert_eq!(
-            bind_probe(&mut automatic, None).unwrap_err().code,
+            system.bind(&mut automatic).unwrap_err().code,
             "OUTBOUND_INTERFACE"
         );
         let mut explicit = json!({"outbounds":[{"protocol":"freedom","streamSettings":{"sockopt":{"interface":"OpenVPN"}}}]});
-        bind_probe(&mut explicit, None).unwrap();
+        system.bind(&mut explicit).unwrap();
         assert_eq!(
             explicit["outbounds"][0]["streamSettings"]["sockopt"]["interface"],
             "OpenVPN"
@@ -1795,7 +1817,7 @@ mod tests {
             &subscriptions,
             PathBuf::new(),
             "test-owner".into(),
-            None,
+            ProbeEgress::System(ApiError::new("OUTBOUND_INTERFACE", "Unavailable")),
             None,
         );
         assert!(start.unwrap_err().message.contains("draft expired"));

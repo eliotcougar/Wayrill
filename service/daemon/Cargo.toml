@@ -12,7 +12,7 @@ wayrill-diagnostics = { path = "../diagnostics" }
 wayrill-protocol = { path = "../protocol" }
 wayrill-ipc = { path = "../ipc" }
 serde.workspace = true
-serde_json.workspace = true
+serde_json = { workspace = true, features = ["raw_value"] }
 tokio.workspace = true
 windows-sys = { workspace = true, features = [
     "Win32_Devices_DeviceAndDriverInstallation",

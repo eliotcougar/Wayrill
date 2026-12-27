@@ -56,6 +56,22 @@ it('merges independent metadata without transferring stale health to a new defin
   expect(merge(base, local, sameEdit)).toEqual(sameEdit);
 });
 
+it('keeps a new scan intact when the previous scan finishes during a refresh', () => {
+  const base = example();
+  base.groups[0].testCycleAt = 100;
+  base.groups[0].testCycleId = 'a'.repeat(32);
+  const local = structuredClone(base);
+  local.groups[0].testCycleId = 'b'.repeat(32);
+  const remote = structuredClone(base);
+  delete remote.groups[0].testCycleAt;
+  delete remote.groups[0].testCycleId;
+  remote.groups[0].lastTestAt = 90;
+  const saved = merge(base, local, remote).groups[0];
+  expect(saved.testCycleId).toBe(local.groups[0].testCycleId);
+  expect(saved.testCycleAt).toBe(100);
+  expect(saved.lastTestAt).toBe(90);
+});
+
 it('keeps the subscription URL together with its request headers', () => {
   const base = example();
   base.groups[0].url = 'https://original.example/';

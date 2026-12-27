@@ -12,6 +12,7 @@ mod bootstrap;
 mod clients;
 mod configuration;
 mod egress;
+pub(crate) use egress::ProbeEgress;
 mod forwarding;
 mod inventory;
 use inventory::{alias_luid, interface_error, luid_id, Adapters, Interface};

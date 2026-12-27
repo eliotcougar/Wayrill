@@ -12,6 +12,84 @@ import { refreshAppliedSubscriptions } from './subscriptionRuntime';
 import { preparedEntry } from '../graph/composites';
 import { applyStashedProfile } from './graph';
 import { policyProfile } from '../graph/policySources';
+import { maintenanceDefaults } from './subscriptionState';
+
+it('resumes a scheduled scan across a clock rollback and rechecks changed profiles', () => {
+  const { stash } = runtimeFixture();
+  const group = stash.groups[0];
+  const links = Array.from(
+    { length: 129 },
+    (_, i) => `socks://edge${i}.example:1080#Edge-${i}`,
+  ).join('\n');
+  group.entries = importProfiles(links).groups[0].entries;
+  group.maintenance = { ...maintenanceDefaults, removeUnreachable: true };
+  const groupId = group.id;
+  const start = subscriptionEngine({
+    operation: 'cycle',
+    groupId,
+    stash: serializeStash(stash),
+  }).stash!;
+  const batch = (text: string) => {
+    const plan = subscriptionEngine({ operation: 'plan', groupId, stash: text, batchSize: 128 });
+    if (!('identities' in plan)) throw new Error('Expected a subscription test plan');
+    return plan;
+  };
+  const first = batch(start);
+  expect(first.remaining).toBe(129);
+  const observations = Object.entries(first.identities).map(([entryId, profileId]) => ({
+    entryId,
+    health: { status: 'alive' as const, checkedAt: 1, latencyMs: null, profileId },
+  }));
+  expect(observations).toHaveLength(128);
+  const saved = subscriptionEngine({
+    operation: 'health',
+    groupId,
+    stash: start,
+    observations,
+  }).stash!;
+  const resumed = batch(saved);
+  expect(Object.keys(resumed.identities)).toEqual([group.entries[128].id]);
+  const window = subscriptionEngine({
+    operation: 'plan',
+    stash: saved,
+    groupId,
+    skipTested: true,
+    entryIds: [group.entries[0].id, group.entries[128].id],
+  });
+  expect(window).toMatchObject({ identities: resumed.identities, remaining: 1 });
+  const final = subscriptionEngine({
+    operation: 'health',
+    stash: saved,
+    groupId,
+    lastTestAt: 2,
+    observations: [
+      {
+        entryId: group.entries[128].id,
+        health: {
+          ...observations[0].health,
+          profileId: resumed.identities[group.entries[128].id],
+        },
+      },
+    ],
+  });
+  const completed = parseStash(final.stash!).groups[0];
+  expect(completed.entries.every((entry) => entry.health?.status === 'alive')).toBe(true);
+  expect(completed.testCycleId).toBeUndefined();
+  expect(completed.lastTestAt).toBe(2);
+  const edited = parseStash(saved);
+  edited.groups[0].entries[0].profile = group.entries[1].profile;
+  expect(Object.keys(batch(serializeStash(edited)).identities)).toEqual([
+    group.entries[0].id,
+    group.entries[128].id,
+  ]);
+  const refreshed = subscriptionEngine({
+    operation: 'refresh',
+    groupId,
+    stash: saved,
+    text: links,
+  }).stash!;
+  expect(batch(refreshed).remaining).toBe(129);
+});
 
 it('keeps SIP008 links and locks when a provider renames and reorders servers with new credentials', () => {
   const servers = [

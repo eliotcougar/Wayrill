@@ -643,7 +643,7 @@ impl Kernel {
     pub(crate) fn subscription_test(&mut self, method: &str, input: Value) -> Result<Value> {
         if method == "outbounds.testStart" {
             self.resources.require_idle()?;
-            let egress = self.outbound_egress().ok();
+            let egress = self.outbound_egress()?;
             return self
                 .outbound_tests
                 .start_health(input, self.exe.clone(), egress);
@@ -938,6 +938,9 @@ impl Kernel {
         self.tun
             .worker_egress(self.core.as_ref().and(self.direct_egress.as_ref()))
     }
+    fn probe_egress(&self) -> Result<crate::tun::ProbeEgress> {
+        crate::tun::ProbeEgress::resolve(self.tun.has_capture(), self.outbound_egress())
+    }
     pub fn handle(&mut self, method: &str, input: Value) -> Result<Value> {
         // Subscription maintenance already holds the background reservation.
         self.handle_command(method.into(), input, None)
@@ -1070,7 +1073,7 @@ impl Kernel {
                 ));
             }
             request.config = projection.config;
-            let egress = self.outbound_egress().ok();
+            let egress = self.probe_egress();
             return self.routing_diagnostics.start(
                 request,
                 self.exe.clone(),
@@ -1089,7 +1092,7 @@ impl Kernel {
         }
         if matches!(method, "outbounds.testStart" | "outbounds.testPlanStart") {
             self.resources.require_idle()?;
-            let egress = self.outbound_egress().ok();
+            let egress = self.probe_egress()?;
             let active = if (input["mode"] == "speed" || input["settings"]["mode"] == "speed")
                 && self.core_state == CoreState::Running
             {
@@ -1252,7 +1255,7 @@ impl Kernel {
                 let _: Empty = params(input)?;
                 let selection = self.outbound_egress();
                 Ok(
-                    json!({"adapters":self.tun.outbound_interfaces()?, "automatic":selection.as_ref().ok().map(|s| &s.uplink), "captured":selection.as_ref().ok().is_some_and(|s| s.captured), "loopback":selection.as_ref().ok().map(|s| &s.loopback),
+                    json!({"adapters":self.tun.outbound_interfaces()?, "automatic":selection.as_ref().ok().map(|s| &s.uplink), "captured":self.tun.has_capture(), "loopback":selection.as_ref().ok().map(|s| &s.loopback),
                     "error":selection.err().map(|e| e.message)}),
                 )
             }
@@ -1396,13 +1399,13 @@ impl Kernel {
                         control: control.clone(),
                         config: Arc::new(profile.config.clone()),
                     });
-                let egress = self.outbound_egress()?;
+                let egress = crate::tun::ProbeEgress::Selected(self.outbound_egress()?);
                 let mut result = if let Some(preparation) = preparation {
                     self.outbound_tests.stash_timezone(
                         preparation,
                         self.exe.clone(),
                         self.owner.clone(),
-                        Some(egress),
+                        egress,
                         active,
                     )?
                 } else {
@@ -1410,7 +1413,7 @@ impl Kernel {
                         main.as_ref().unwrap().0.clone(),
                         self.exe.clone(),
                         self.owner.clone(),
-                        Some(egress),
+                        egress,
                         active,
                     )?
                 };

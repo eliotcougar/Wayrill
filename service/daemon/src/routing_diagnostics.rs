@@ -1,5 +1,6 @@
 //! Bounded, isolated Xray diagnostics. No active-core commands or Windows mutations.
 use crate::native::{self, CoreIdentity};
+use crate::tun::ProbeEgress;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::{
@@ -172,7 +173,7 @@ impl Manager {
         input: Input,
         exe: PathBuf,
         owner: String,
-        egress: Option<crate::tun::OutboundEgress>,
+        egress: Result<ProbeEgress>,
         cancel: Option<Arc<Cancellation>>,
     ) -> Result<Value> {
         if self.busy() {
@@ -210,7 +211,7 @@ impl Manager {
                 .name("wayrill-routing-diagnostic".into())
                 .spawn(move || {
                     let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        run(input, &exe, &owner, egress.as_ref(), &cancellation)
+                        run(input, &exe, &owner, egress, &cancellation)
                     }));
                     worker_job.lock().unwrap().finish(
                         outcome.unwrap_or_else(|_| Err(invalid("Diagnostic worker failed."))),
@@ -282,12 +283,7 @@ fn process_context(input: &mut Input, root: &std::path::Path) -> Result<Vec<Stri
     Ok(warnings)
 }
 
-fn dns_config(
-    config: &Value,
-    handler: &str,
-    server: &str,
-    egress: Option<&crate::tun::OutboundEgress>,
-) -> Result<Value> {
+fn dns_config(config: &Value, handler: &str, server: &str, egress: &ProbeEgress) -> Result<Value> {
     let mut config = config.clone();
     let root = config
         .as_object_mut()
@@ -322,16 +318,7 @@ fn dns_config(
         return Err(invalid("DNS tests cannot start virtual network outbounds."));
     }
     isolate_dns_routes(&mut config);
-    if let Some(egress) = egress {
-        egress.bind(&mut config)?;
-    } else if crate::tun::needs_direct_binding(&config) {
-        return Err(invalid(
-            "No upstream interface is available for the DNS test.",
-        ));
-    }
-    let loopback = egress
-        .map(|e| Ok(e.loopback.clone()))
-        .unwrap_or_else(crate::tun::loopback_interface)?;
+    let loopback = egress.bind(&mut config)?;
     // Unlike DNS-client queries dispatched through routing, a DNS outbound's
     // Direct request policy dials its original/rewritten server itself.
     let dns = config["outbounds"]
@@ -358,7 +345,7 @@ fn dns_config(
 fn bind_dns_forward(
     outbound: &mut Value,
     server: &str,
-    egress: Option<&crate::tun::OutboundEgress>,
+    egress: &ProbeEgress,
     loopback: &str,
 ) -> Result<()> {
     let server: std::net::SocketAddr = server
@@ -379,13 +366,7 @@ fn bind_dns_forward(
     }
     let options = &mut outbound["streamSettings"]["sockopt"];
     if local || options["interface"].as_str().unwrap_or("").is_empty() {
-        let interface = if local {
-            loopback
-        } else {
-            &egress
-                .ok_or_else(|| invalid("No upstream interface is available for the DNS test."))?
-                .uplink
-        };
+        let interface = if local { loopback } else { egress.uplink()? };
         options["interface"] = json!(interface);
     }
     Ok(())
@@ -457,7 +438,7 @@ fn run(
     mut input: Input,
     exe: &std::path::Path,
     owner: &str,
-    egress: Option<&crate::tun::OutboundEgress>,
+    egress: Result<ProbeEgress>,
     cancellation: &Cancellation,
 ) -> Result<Value> {
     cancellation.check()?;
@@ -484,7 +465,7 @@ fn run(
     }
     cancellation.check()?;
     if input.mode == "dns" {
-        input.config = dns_config(&input.config, &input.handler, &input.server, egress)?;
+        input.config = dns_config(&input.config, &input.handler, &input.server, &egress?)?;
         if input.config["observatory"].is_object() || input.config["burstObservatory"].is_object() {
             warnings.push("Policy observations start fresh in this isolated test; a group may use its fallback before probes finish.".into());
         }
@@ -632,7 +613,13 @@ mod tests {
             loopback: "Loopback".into(),
             captured: true,
         };
-        let prepared = dns_config(&original, "handler", "8.8.8.8:53", Some(&egress)).unwrap();
+        let prepared = dns_config(
+            &original,
+            "handler",
+            "8.8.8.8:53",
+            &ProbeEgress::Selected(egress),
+        )
+        .unwrap();
         assert!(prepared["routing"]["rules"]
             .as_array()
             .unwrap()
@@ -747,7 +734,13 @@ mod tests {
             ),
         ] {
             let mut outbound = json!({"protocol":"dns","settings":settings,"streamSettings":{"sockopt":options},"proxySettings":{"tag":"hop"}});
-            bind_dns_forward(&mut outbound, server, Some(&egress), &egress.loopback).unwrap();
+            bind_dns_forward(
+                &mut outbound,
+                server,
+                &ProbeEgress::Selected(egress.clone()),
+                &egress.loopback,
+            )
+            .unwrap();
             assert_eq!(outbound["streamSettings"]["sockopt"]["interface"], expected);
             assert_eq!(outbound["settings"], settings);
             assert_eq!(outbound["proxySettings"]["tag"], "hop");

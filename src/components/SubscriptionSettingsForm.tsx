@@ -68,9 +68,7 @@ export default function SubscriptionSettingsForm({
   const [content, setContent] = useState('');
   const [maintenance, setMaintenance] = useState(
     group?.maintenance ??
-      (group
-        ? maintenanceDefaults
-        : { ...maintenanceDefaults, autoRefresh: true, removeUnreachable: true }),
+      (group ? maintenanceDefaults : { ...maintenanceDefaults, autoRefresh: true }),
   );
   const [error, setError] = useState('');
   const advanced = useRef<HTMLDetailsElement>(null);

@@ -1,6 +1,7 @@
 //! Service-owned library and a single background maintenance actor.
 //! Slow parsing, downloads and probes never hold the routing mutex.
 pub(crate) mod pool;
+mod scan;
 mod timezone_choices;
 pub(crate) mod vault;
 mod worker;
@@ -63,6 +64,10 @@ struct Entry {
     kind: Option<String>,
     retained: bool,
     checked_at: Option<u64>,
+    // A hint from the engine. After a vault reopen the planner rechecks the
+    // cycle itself, so older vaults need no migration.
+    #[serde(default, skip_serializing)]
+    tested: bool,
 }
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -107,6 +112,8 @@ impl Applied {
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Library {
+    #[serde(skip)]
+    scan_index: OnceLock<Option<Arc<scan::Index>>>,
     owner_sid: String,
     version: u64,
     stash: Option<String>,
@@ -133,6 +140,7 @@ struct Library {
 impl Library {
     fn empty(owner: String) -> Self {
         Self {
+            scan_index: OnceLock::new(),
             owner_sid: owner,
             version: 0,
             stash: None,
@@ -254,7 +262,7 @@ struct Active {
 }
 struct Dispatch {
     work: Work,
-    _reservation: Option<crate::operation_gate::Background>,
+    reservation: Option<crate::operation_gate::Background>,
     stop: Arc<AtomicBool>,
 }
 struct State {
@@ -958,6 +966,7 @@ impl Manager {
         }
     }
     fn commit(&self, mut library: Library) -> Result<()> {
+        library.scan_index.take();
         {
             let state = self.state.lock().unwrap();
             if state.library.applied.as_ref().map(|a| &a.graph)
@@ -984,6 +993,13 @@ impl Manager {
         self.notify(&state, "subscriptions.changed");
         // A large Stash can take longer to destroy than to publish.
         drop(state);
+        for removed in old_library
+            .catalog
+            .iter()
+            .filter(|group| !ids.contains(&group.id))
+        {
+            scan::clear(&self.path, &removed.id);
+        }
         drop((old_library, old_catalog));
         Ok(())
     }
@@ -1096,7 +1112,7 @@ impl Manager {
         self.notify(&state, "subscriptions.progress");
         Some(Dispatch {
             work,
-            _reservation: reservation,
+            reservation,
             stop,
         })
     }
