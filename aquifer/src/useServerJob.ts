@@ -11,8 +11,6 @@ type JobLane = 'server' | 'deployment';
 const key = (session: string, lane: JobLane) =>
   (lane === 'deployment' ? 'wayrill.remote.deployment.' : 'wayrill.remote.job.') + session;
 const RESULT_LIFETIME = 60 * 60 * 1000;
-const resultExpiresAt = (job: ServerJob) =>
-  Math.min(Date.now(), job.updatedAt * 1000) + RESULT_LIFETIME;
 
 function persist(
   slot: string,
@@ -76,7 +74,15 @@ function restore(session: string, lane: JobLane): JobState {
       } else {
         return {
           phase: accepted === true || typeof expiresAt === 'number' ? 'observing' : 'checking',
-          attempt: { session, request },
+          attempt: {
+            session,
+            request,
+            restoredUntil:
+              performance.now() +
+              (typeof expiresAt === 'number' && !legacy
+                ? Math.min(RESULT_LIFETIME, expiresAt - Date.now())
+                : RESULT_LIFETIME),
+          },
         };
       }
     }
@@ -86,7 +92,7 @@ function restore(session: string, lane: JobLane): JobState {
   return { phase: 'idle' };
 }
 
-type Attempt = { session: string; request: ActionRequest };
+type Attempt = { session: string; request: ActionRequest; restoredUntil?: number };
 type Monitoring = {
   phase: 'checking' | 'observing';
   attempt: Attempt;
@@ -99,7 +105,7 @@ type JobState =
   | Monitoring
   | { phase: 'paused'; attempt: Attempt; resume: Monitoring; error: string }
   | { phase: 'rejected'; attempt: Attempt; error: string; retry: boolean }
-  | { phase: 'completed'; attempt: Attempt; job: ServerJob; expiresAt?: number };
+  | { phase: 'completed'; attempt: Attempt; job: ServerJob; deadline?: number };
 
 function monitoring(state: JobState): state is Monitoring {
   return state.phase === 'checking' || state.phase === 'observing';
@@ -172,27 +178,39 @@ export function useServerJob(
           persist(slot, request, true);
         return;
       }
-      // The editor may still be based on the pre-deployment configuration.
-      const expiresAt =
-        lane === 'deployment' && result.state === 'succeeded' && result.configResult
-          ? undefined
-          : resultExpiresAt(result);
-      // Older app versions saved only a request ID. Read its status once, but do
-      // not redisplay an already expired result or repeat the action.
-      if (expiresAt !== undefined && expiresAt <= Date.now()) {
-        clear(expected);
-        return;
+      // Only a restored receipt can already be stale. A live completion must
+      // reach the editor even if the server's clock changed while running.
+      const now = performance.now();
+      let deadline: number | undefined;
+      if (!(lane === 'deployment' && result.state === 'succeeded' && result.configResult)) {
+        deadline = now + RESULT_LIFETIME;
+        if (
+          attempt.restoredUntil !== undefined &&
+          expected.phase !== 'submitting' &&
+          !expected.job
+        ) {
+          deadline = Math.min(attempt.restoredUntil, deadline - (result.ageSeconds ?? 0) * 1000);
+          if (deadline <= now) {
+            clear(expected);
+            return;
+          }
+        }
       }
-      if (transition(expected, { phase: 'completed', attempt, job: result, expiresAt })) {
-        persist(slot, request, true, expiresAt);
+      if (transition(expected, { phase: 'completed', attempt, job: result, deadline })) {
+        persist(
+          slot,
+          request,
+          true,
+          deadline === undefined ? undefined : Date.now() + (deadline - now),
+        );
         finished.current();
       }
     },
     [clear, lane, slot, transition],
   );
   useEffect(() => {
-    if (state.phase !== 'completed' || state.expiresAt === undefined) return;
-    const timer = setTimeout(() => clear(state), Math.max(0, state.expiresAt - Date.now()));
+    if (state.phase !== 'completed' || state.deadline === undefined) return;
+    const timer = setTimeout(() => clear(state), Math.max(0, state.deadline - performance.now()));
     return () => clearTimeout(timer);
   }, [clear, state]);
   const submit = async (request: ActionRequest, expected: JobState) => {
@@ -251,13 +269,13 @@ export function useServerJob(
       if (
         expected.phase !== 'completed' ||
         expected.job.id !== jobId ||
-        expected.expiresAt !== undefined
+        expected.deadline !== undefined
       )
         return;
       // Keep the result visible but release the saved reference once the
       // matching editor baseline has accepted it.
       persist(slot, null);
-      transition(expected, { ...expected, expiresAt: Date.now() + RESULT_LIFETIME });
+      transition(expected, { ...expected, deadline: performance.now() + RESULT_LIFETIME });
     },
     [slot, transition],
   );

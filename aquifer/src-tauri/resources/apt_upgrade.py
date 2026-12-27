@@ -95,10 +95,10 @@ def preview_upgrade():
     secure_dir(BASE)
     secure_dir(BASE + '/plans')
     now = int(time.time())
-    plan.update(version=1, id=uuid.uuid4().hex, createdAt=now, expiresAt=now + 900,
+    plan.update(version=1, id=uuid.uuid4().hex, createdAt=now, expiresAt=now + PLAN_SECONDS,
                 bootId=boot_id(), hostname=os.uname().nodename)
     plan['fingerprint'] = upgrade_fingerprint(plan)
-    save(BASE + '/plans/' + plan['id'] + '.json', plan)
+    save(BASE + '/plans/' + plan['id'] + '.json', dict(plan, bootDeadline=boot_seconds() + PLAN_SECONDS))
     for path in glob.glob(BASE + '/plans/*.json'):
         if re.fullmatch(r'[a-f0-9]{32}\.json', os.path.basename(path)) and os.lstat(path).st_mtime < now - 86400:
             os.unlink(path)
@@ -110,7 +110,7 @@ def approved_upgrade(identifier):
         plan = load(BASE + '/plans/' + identifier + '.json', limit=2 * 1024 * 1024)
     except FileNotFoundError:
         raise ActionError('PLAN_EXPIRED', 'The full-upgrade preview is no longer available. Preview it again.')
-    if plan['expiresAt'] < time.time() or plan['bootId'] != boot_id():
+    if plan_expired(plan):
         raise ActionError('PLAN_EXPIRED', 'The full-upgrade preview expired or the server rebooted. Preview it again.')
     if plan['fingerprint'] != upgrade_fingerprint(simulate_upgrade()):
         raise ActionError('PLAN_CHANGED', 'The proposed package changes have changed. Preview the full upgrade again. No packages were changed.')

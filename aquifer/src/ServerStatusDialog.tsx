@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import { Download, Power, RefreshCw, RotateCw, Search, X } from 'lucide-react';
 import {
   errorMessage,
+  planDeadline,
   type ActionRequest,
   type RemoteClient,
   type ServerStatus,
@@ -52,7 +53,7 @@ export default function ServerStatusDialog({
     title: string;
     detail: string;
     request: Omit<ActionRequest, 'id'>;
-    plan?: UpgradePlan;
+    plan?: UpgradePlan & { deadline: number };
   } | null>(null);
   const [previewing, setPreviewing] = useState(false);
   const [previewError, setPreviewError] = useState('');
@@ -84,7 +85,7 @@ export default function ServerStatusDialog({
           detail:
             'Install the reviewed package changes. Listed removals will be performed. Package scripts may restart services.',
           request: { action: 'distUpgrade', planId: plan.id },
-          plan,
+          plan: { ...plan, deadline: planDeadline(plan.createdAt, plan.expiresAt) },
         });
     } catch (reason) {
       if (previewRequest.current === controller) setPreviewError(errorMessage(reason));
@@ -95,6 +96,18 @@ export default function ServerStatusDialog({
       }
     }
   };
+  useEffect(() => {
+    const plan = confirmation?.plan;
+    if (!plan) return;
+    const timer = setTimeout(
+      () => {
+        setConfirmation(null);
+        setPreviewError('The upgrade preview expired. Preview it again before installing.');
+      },
+      Math.max(0, plan.deadline - performance.now()),
+    );
+    return () => clearTimeout(timer);
+  }, [confirmation]);
   const close = () => {
     if (previewRequest.current) cancelPreview();
     onClose();
@@ -239,6 +252,7 @@ export default function ServerStatusDialog({
                     !confirmation.plan.removals.length)
                 }
                 onClick={() => {
+                  if (confirmation.plan && performance.now() >= confirmation.plan.deadline) return;
                   void operation.start(confirmation.request);
                   setConfirmation(null);
                 }}

@@ -84,7 +84,7 @@ export default function UpgradePlanPreview({ plan }: { plan: UpgradePlan }) {
   return (
     <div className="upgrade-plan">
       <p className="muted">
-        {plan.hostname} · Preview expires {new Date(plan.expiresAt * 1000).toLocaleTimeString()}
+        {plan.hostname} · Preview valid for {(plan.expiresAt - plan.createdAt) / 60} minutes
       </p>
       <div className="search-control">
         <Search size={15} />

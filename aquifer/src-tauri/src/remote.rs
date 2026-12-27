@@ -387,6 +387,8 @@ pub struct ServerJob {
     logs: Vec<String>,
     created_at: u64,
     updated_at: u64,
+    #[serde(default)]
+    age_seconds: u64,
     boot_id: String,
     error_code: Option<String>,
     config_result: Option<ConfigApplyResult>,

@@ -24,7 +24,8 @@ function progress(state: ServerJob['state'], age = 0): ServerJob {
     message: '',
     logs: ['Package output'],
     createdAt: (Date.now() - 2 * hour) / 1000,
-    updatedAt: (Date.now() - age) / 1000,
+    updatedAt: (Date.now() - age - 4 * hour) / 1000,
+    ageSeconds: age / 1000,
     bootId: 'boot',
   };
 }
@@ -118,7 +119,25 @@ it('retains a recent result only for the remaining hour after server completion'
   await mount();
   await act(async () => vi.advanceTimersByTimeAsync(1000));
   expect(operation.job?.state).toBe('failed');
-  await act(async () => vi.advanceTimersByTimeAsync(hour / 2 - 1000));
+  await act(async () => vi.advanceTimersByTimeAsync(hour / 2));
+  expect(operation.request).toBeNull();
+  expect(client.startAction).not.toHaveBeenCalled();
+});
+
+it('delivers a live completion even if the server clock jumped during polling', async () => {
+  localStorage.setItem(storageKey, JSON.stringify(request));
+  vi.mocked(client.pollAction)
+    .mockResolvedValueOnce(progress('running'))
+    .mockResolvedValueOnce(progress('succeeded', 2 * hour));
+  await mount();
+  await act(() => vi.advanceTimersByTimeAsync(4000));
+  expect(operation.job?.state).toBe('succeeded');
+  expect(onFinished).toHaveBeenCalledTimes(1);
+  await act(() => root.render(<Harness key="reopen" />));
+  vi.mocked(client.pollAction).mockResolvedValue(progress('succeeded', 0));
+  await act(() => vi.advanceTimersByTimeAsync(1000));
+  expect(operation.job?.state).toBe('succeeded');
+  await act(() => vi.advanceTimersByTimeAsync(hour - 1000));
   expect(operation.request).toBeNull();
   expect(client.startAction).not.toHaveBeenCalled();
 });

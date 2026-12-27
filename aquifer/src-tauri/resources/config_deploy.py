@@ -18,7 +18,6 @@ import time
 import uuid
 
 CONFIG_LIMIT = 16 * 1024 * 1024
-CONFIG_PLAN_SECONDS = 15 * 60
 RESTORE_RETRY_DELAYS = (2, 5)
 BOOT_UNITS = '/etc/systemd/system'
 DEPLOY_PRIVILEGED_ENVIRONMENT = {
@@ -488,7 +487,7 @@ def validate_config(request):
     now = int(time.time())
     plan = dict(version=1, id=None, valid=valid, path=path, service=service,
                 configSha256=deploy_digest(data), sourceSha256=deploy_digest(original),
-                coreVersion=core_version, checkedAt=now, expiresAt=now + CONFIG_PLAN_SECONDS,
+                coreVersion=core_version, checkedAt=now, expiresAt=now + PLAN_SECONDS,
                 logs=lines, message='Validated as the running service user.' if valid else 'Xray rejected the draft. The server configuration is unchanged.')
     if valid and request.get('stage', True):
         secure_dir(BASE)
@@ -501,7 +500,8 @@ def validate_config(request):
             deploy_write_private(directory + '/candidate.wayrill.json', companion_data)
         plan['id'] = identifier
         deploy_save(directory + '/plan.json', dict(plan, contextHash=context['fingerprint'],
-                                                  sourceStamp=stamp, target=context['target'], bootId=boot_id(), **companion_plan))
+                                                  sourceStamp=stamp, target=context['target'], bootId=boot_id(),
+                                                  bootDeadline=boot_seconds() + PLAN_SECONDS, **companion_plan))
         for entry in os.scandir(BASE + '/config-plans'):
             if re.fullmatch(r'[a-f0-9]{32}', entry.name) and not entry.is_symlink() and entry.stat().st_mtime < time.time() - 86400:
                 shutil.rmtree(entry.path)
@@ -704,7 +704,7 @@ def _apply_config(request, state, write):
     directory = BASE + '/' + request['id']
     plan_dir = BASE + '/config-plans/' + request['planId']
     plan = load(plan_dir + '/plan.json')
-    if plan.get('bootId') != boot_id() or plan['expiresAt'] <= time.time():
+    if plan_expired(plan):
         raise ActionError('CONFIG_EXPIRED', 'The configuration validation expired or the server rebooted. Validate again.')
     context = deploy_target(plan['service'], plan['path'])
     original, stamp = deploy_read(context['target'])

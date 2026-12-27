@@ -413,6 +413,23 @@ it('previews installations, upgrades and removals before confirming dist-upgrade
     expect.objectContaining({ action: 'distUpgrade', planId: upgradePlan.id }),
   );
 });
+it('expires a package preview on elapsed time even if the desktop clock changes', async () => {
+  await act(async () => button('Server status').click());
+  vi.useFakeTimers();
+  try {
+    await act(async () => button('Full upgrade…').click());
+    vi.setSystemTime(Date.now() - 86400000);
+    await act(() => vi.advanceTimersByTimeAsync(899000));
+    expect(button('Install full upgrade').disabled).toBe(false);
+    await act(() => vi.advanceTimersByTimeAsync(1000));
+    expect(host.querySelector('[role="alertdialog"]')).toBeNull();
+    expect(host.textContent).toContain('upgrade preview expired');
+    expect(client.startAction).not.toHaveBeenCalled();
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
 it('reports failed previews and does not enable a full upgrade', async () => {
   vi.mocked(client.previewUpgrade).mockRejectedValue({
     code: 'APT_PLAN',

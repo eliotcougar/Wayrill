@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import { CheckCheck, Upload, X } from 'lucide-react';
 import {
   errorMessage,
+  planDeadline,
   type ConfigSnapshot,
   type ConfigValidation,
   type RemoteClient,
@@ -54,7 +55,9 @@ export default function ConfigDeploymentDialog({
   const [service, setService] = useState(
     services.includes('xray.service') ? 'xray.service' : (services[0] ?? 'xray.service'),
   );
-  const [validation, setValidation] = useState<ConfigValidation | null>(null);
+  const [validation, setValidation] = useState<(ConfigValidation & { deadline: number }) | null>(
+    null,
+  );
   const [validating, setValidating] = useState(false);
   const [error, setError] = useState('');
   const [confirming, setConfirming] = useState(false);
@@ -95,13 +98,13 @@ export default function ConfigDeploymentDialog({
   }, []);
   useEffect(() => {
     setExpired(false);
-    if (!validation) return;
+    if (!validation?.id || !validation.valid) return;
     const timer = setTimeout(
       () => {
         setExpired(true);
         setConfirming(false);
       },
-      Math.max(0, validation.expiresAt * 1000 - Date.now()),
+      Math.max(0, validation.deadline - performance.now()),
     );
     return () => clearTimeout(timer);
   }, [validation]);
@@ -200,7 +203,8 @@ export default function ConfigDeploymentDialog({
         },
         controller.signal,
       );
-      if (pending.current === controller) setValidation(result);
+      if (pending.current === controller)
+        setValidation({ ...result, deadline: planDeadline(result.checkedAt, result.expiresAt) });
     } catch (reason) {
       if (pending.current === controller) setError(errorMessage(reason));
     } finally {
@@ -363,7 +367,7 @@ export default function ConfigDeploymentDialog({
                 className="primary-button"
                 disabled={!ready}
                 onClick={() => {
-                  if (!validation?.id || !ready) return;
+                  if (!validation?.id || !ready || performance.now() >= validation.deadline) return;
                   setConfirming(false);
                   void operation.start({ action: 'applyConfig', planId: validation.id });
                 }}

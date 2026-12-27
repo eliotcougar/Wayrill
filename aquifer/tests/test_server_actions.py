@@ -29,6 +29,16 @@ class ActionTests(unittest.TestCase):
         self.request = {'mode': 'start', 'id': 'a' * 32, 'action': 'upgradePackage',
                         'package': 'curl:amd64', 'candidateVersion': '1:2.0~rc1-2'}
 
+    def test_approval_uses_time_since_boot_and_rejects_a_reboot(self):
+        plan = dict(bootId='boot', bootDeadline=100, expiresAt=1)
+        with patch.dict(self.ns, boot_id=lambda: 'boot', boot_seconds=lambda: 99):
+            self.assertFalse(self.ns['plan_expired'](plan))
+        plan['expiresAt'] = 10**12
+        with patch.dict(self.ns, boot_id=lambda: 'boot', boot_seconds=lambda: 100):
+            self.assertTrue(self.ns['plan_expired'](plan))
+        with patch.dict(self.ns, boot_id=lambda: 'other', boot_seconds=lambda: 10):
+            self.assertTrue(self.ns['plan_expired'](plan))
+
     def test_arguments_reject_paths_options_shell_and_version_injection(self):
         for field, bad in [('id', '../etc'), ('package', '--help'), ('package', 'curl;reboot'),
                            ('package', '/tmp/pkg.deb'), ('package', 'curl\nx'),
@@ -123,11 +133,13 @@ class ActionTests(unittest.TestCase):
     def test_root_dispatch_never_calls_sudo(self):
         seen = []
         with patch('os.geteuid', return_value=0, create=True), \
-             patch.dict(self.ns, start=lambda request: {'id': request['id']}, respond=seen.append), \
+             patch('time.time', return_value=1010), \
+             patch.dict(self.ns, start=lambda request: {'id': request['id'], 'updatedAt': 1000}, respond=seen.append), \
              patch('subprocess.run') as run:
             self.ns['dispatch'](self.request)
         run.assert_not_called()
         self.assertEqual(seen[0]['job']['id'], self.request['id'])
+        self.assertEqual(seen[0]['job']['ageSeconds'], 10)
 
     def test_graph_save_keeps_the_connected_account_readable_after_sudo(self):
         request = dict(mode='validateConfig', path='/etc/xray/config.json', service='xray.service',

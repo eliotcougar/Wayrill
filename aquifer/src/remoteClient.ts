@@ -164,6 +164,11 @@ export interface UpgradePlan {
   removals: PackageChange[];
   heldBack: number;
 }
+/** Compare timestamps only on the server's clock. The server checks the
+ * authoritative deadline again when the user confirms the operation. */
+export function planDeadline(issuedAt: number, expiresAt: number) {
+  return performance.now() + (expiresAt - issuedAt) * 1000;
+}
 export interface ServerJob {
   version: number;
   id: string;
@@ -175,6 +180,7 @@ export interface ServerJob {
   logs: string[];
   createdAt: number;
   updatedAt: number;
+  ageSeconds?: number;
   bootId: string;
   errorCode?: string | null;
   configResult?: {

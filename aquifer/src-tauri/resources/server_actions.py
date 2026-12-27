@@ -73,6 +73,24 @@ def boot_id():
         return handle.read().strip()
 
 
+PLAN_SECONDS = 15 * 60
+
+
+def boot_seconds():
+    # Linux boottime includes suspension and is unaffected by clock corrections.
+    if hasattr(time, 'CLOCK_BOOTTIME'):
+        return time.clock_gettime(time.CLOCK_BOOTTIME)
+    return time.monotonic()
+
+
+def plan_expired(plan):
+    if plan.get('bootId') != boot_id():
+        return True
+    if 'bootDeadline' in plan:
+        return boot_seconds() >= plan['bootDeadline']
+    return time.time() >= plan['expiresAt']  # plans created by older clients
+
+
 def secure_dir(path):
     try:
         os.mkdir(path, 0o700)
@@ -485,7 +503,7 @@ def dispatch(request):
         respond({'validation': validate_config(request)})
     else:
         result = start(request) if request['mode'] == 'start' else poll(request['id'])
-        respond({'job': result})
+        respond({'job': dict(result, ageSeconds=max(0, int(time.time()) - result['updatedAt']))})
 
 
 def respond(value):

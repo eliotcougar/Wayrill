@@ -186,15 +186,27 @@ it('keeps Apply disabled for invalid and unchanged drafts', async () => {
   expect(button('Apply…').disabled).toBe(true);
   expect(host.textContent).toContain('matches the loaded configuration');
 });
-it('expires an approval even while its confirmation is visible', async () => {
-  await mount();
-  await click('Validate on server');
-  await click('Apply…');
-  await act(async () => vi.advanceTimersByTimeAsync(900000));
-  expect(host.querySelector('[role="alertdialog"]')).toBeNull();
-  expect(button('Apply…').disabled).toBe(true);
-  expect(client.startAction).not.toHaveBeenCalled();
-});
+it.each([-86400, 86400])(
+  'expires an approval after its lease with %i seconds of server skew',
+  async (skew) => {
+    const result = validation();
+    vi.mocked(client.validateConfig).mockResolvedValue({
+      ...result,
+      checkedAt: result.checkedAt + skew,
+      expiresAt: result.expiresAt + skew,
+    });
+    await mount();
+    await click('Validate on server');
+    await act(async () => vi.advanceTimersByTimeAsync(899000));
+    expect(button('Apply…').disabled).toBe(false);
+    await click('Apply…');
+    expect(host.querySelector('[role="alertdialog"]')).not.toBeNull();
+    await act(async () => vi.advanceTimersByTimeAsync(1000));
+    expect(host.querySelector('[role="alertdialog"]')).toBeNull();
+    expect(button('Apply…').disabled).toBe(true);
+    expect(client.startAction).not.toHaveBeenCalled();
+  },
+);
 it('invalidates validation when the owning service changes', async () => {
   await mount();
   await click('Validate on server');
