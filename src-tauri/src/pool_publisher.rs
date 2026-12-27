@@ -59,6 +59,38 @@ pub async fn pool_delivery_digest(
 }
 
 #[tauri::command]
+pub async fn pool_delivery_version(
+    source: crate::pool_access::Source,
+    expected: String,
+) -> Result<u64, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let (recipient, _) = source.parts().map_err(|e| e.message)?;
+        let path = delivery_path(&source.address, recipient)?;
+        let envelope = read_verified(&path, &expected).map_err(|e| e.to_string())?;
+        let clear = source.open_delivery(&envelope).map_err(|e| e.message)?;
+        crate::pool_access::publication(&clear)
+            .map(|(_, version, _)| version)
+            .map_err(|e| e.message)
+    })
+    .await
+    .map_err(|_| "The delivery check ended unexpectedly.")?
+}
+
+fn read_verified(path: &Path, expected: &str) -> io::Result<String> {
+    let file = open_delivery(path, false)?
+        .ok_or_else(|| io::Error::other("The Pool access file is missing."))?;
+    let mut envelope = String::new();
+    file.take(wayrill_protocol::MAX_CONFIG as u64 + 1)
+        .read_to_string(&mut envelope)?;
+    if digest(envelope.as_bytes())? != expected {
+        return Err(io::Error::other(
+            "The access file changed. Check delivery again.",
+        ));
+    }
+    Ok(envelope)
+}
+
+#[tauri::command]
 pub async fn pool_validate_folder(folder: String) -> Result<(), String> {
     tauri::async_runtime::spawn_blocking(move || validate_folder(&folder).map(|_| ()))
         .await
@@ -330,6 +362,34 @@ fn publish(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn checked_version_is_bound_to_the_observed_file_and_invitation() {
+        let dir = std::env::temp_dir().join(format!("wayrill-receipt-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let folder = dir.to_str().unwrap();
+        let recipient = "a".repeat(32);
+        let path = delivery_path(folder, &recipient).unwrap();
+        // Web Crypto fixture for {"publication":9} with zero key and nonce.
+        let envelope = serde_json::json!({
+            "format":"wayrill.pool.access","version":1,"recipient":recipient,
+            "nonce":"AAAAAAAAAAAAAAAA","data":"tYUwSC8MAg1mOqy81NGnIQ8S9+GcSUe585RshJqcTAEd"
+        });
+        fs::write(&path, envelope.to_string()).unwrap();
+        let expected = delivery_digest(&path).unwrap().unwrap();
+        let check = |key: &str| {
+            let source = serde_json::from_value(serde_json::json!({
+                "kind":"folder", "address":folder, "invite":format!("wp1.{recipient}.{}", key.repeat(64))
+            })).unwrap();
+            tauri::async_runtime::block_on(pool_delivery_version(source, expected.clone()))
+        };
+        assert_eq!(check("0").unwrap(), 9);
+        assert!(check("1").is_err());
+        fs::write(&path, format!("{envelope}\n")).unwrap();
+        assert!(check("0").is_err());
+        fs::remove_file(path).unwrap();
+        fs::remove_dir(dir).unwrap();
+    }
 
     #[test]
     fn publishing_and_withdrawing_preserve_a_file_changed_after_planning() {

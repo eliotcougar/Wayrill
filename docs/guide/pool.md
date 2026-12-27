@@ -253,6 +253,13 @@ leaves the previous delivery and its invitation available until
 publication succeeds. **New invitation** withdraws the old delivery and
 prepares a fresh key. Publish the replacement, then copy its invitation.
 
+If another administrator has changed an access file, Pool pauses that user's
+publication or withdrawal. In **Publishing**, use **Check delivery** to verify
+the file with the user's key and accept its version. This keeps your local
+settings. Review them before publishing again. Pool uses a version above both
+the local and folder versions. A missing file can also be acknowledged this
+way. A file that fails verification must be restored from a trusted copy.
+
 Use **Withdraw** to pause delivery for a user. Subscribers retain their last
 working configuration. Use **Resume publishing** to make a new delivery
 available. To move the publishing folder, withdraw all deliveries first,

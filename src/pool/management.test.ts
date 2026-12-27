@@ -74,6 +74,7 @@ it('recovers delivery status only from the recorded file states and preserves la
   const completed = reconcileDelivery(publishing, 'new');
   expect(completed).toMatchObject({
     publication: 3,
+    publishedDigest: 'new',
     publishedAt: 500,
     publishedAccounts: 'snapshot',
     deliveryChanged: true,
@@ -81,6 +82,7 @@ it('recovers delivery status only from the recorded file states and preserves la
   expect(completed.deliveryTransition).toBeUndefined();
   expect(reconcileDelivery(publishing, 'old')).toMatchObject({
     publication: 3,
+    publishedDigest: 'old',
     publishedAt: 123,
     deliveryChanged: true,
   });
@@ -91,20 +93,118 @@ it('recovers delivery status only from the recorded file states and preserves la
   };
   expect(reconcileDelivery(withdrawing, null)).toMatchObject({
     withdrawn: true,
+    publishedDigest: null,
     deliveryTransition: undefined,
   });
   expect(() => reconcileDelivery(withdrawing, 'external')).toThrow('publishing folder');
 });
 
+it('does not republish a withdrawn file after an interrupted replacement', async () => {
+  const { pool, user } = fixture();
+  const before = 'a'.repeat(64);
+  const replacing: Member = {
+    ...user,
+    invite: createPoolInvite(),
+    publishedDigest: before,
+    deliveryTransition: {
+      phase: 'publishing',
+      before,
+      digest: 'b'.repeat(64),
+      accounts: '',
+      at: 500,
+    },
+  };
+  const native = vi.mocked(invoke).mockReset().mockResolvedValue(null);
+  await expect(recoverDelivery(pool, replacing)).rejects.toThrow('publishing folder');
+  await expect(recoverDelivery(pool, replacing, 'change')).rejects.toThrow('publishing folder');
+  const checked = await recoverDelivery(pool, replacing, 'check');
+  expect(checked.withdrawn).toBe(true);
+  expect(deliveryPending(checked, [])).toBe(false);
+  expect(native.mock.calls.some(([method]) => method === 'pool_publish')).toBe(false);
+});
+
+it('requires an authenticated check before replacing a newer delivery from another publisher', async () => {
+  const { pool, user } = fixture();
+  const old = {
+    ...user,
+    invite: createPoolInvite(),
+    publication: 6,
+    publishedDigest: 'a'.repeat(64),
+  };
+  const digest = 'b'.repeat(64);
+  pool.members = [old];
+  const native = vi.mocked(invoke).mockReset();
+  const save = vi.fn<(value: Publisher) => Promise<void>>().mockResolvedValue(undefined);
+  const publish = { kind: 'publish' as const, servers: [] };
+  for (const action of [publish, { kind: 'withdraw' as const }, { kind: 'rotate' as const }]) {
+    native.mockResolvedValueOnce(digest).mockResolvedValueOnce(9);
+    const blocked = await changeDeliveries(pool, pool.members, action, save);
+    expect(blocked.completed).toBe(0);
+    expect(String(blocked.failures[0].reason)).toContain('Check delivery');
+  }
+  native.mockResolvedValueOnce(digest).mockRejectedValueOnce(new Error('Wrong access key'));
+  expect((await changeDeliveries(pool, pool.members, { kind: 'recover' }, save)).completed).toBe(0);
+  expect(save).not.toHaveBeenCalled();
+  expect(native.mock.calls.some(([method]) => method === 'pool_publish')).toBe(false);
+
+  native.mockResolvedValueOnce(digest).mockResolvedValueOnce(9);
+  const checked = await changeDeliveries(pool, pool.members, { kind: 'recover' }, save);
+  expect(checked.pool.members[0]).toMatchObject({
+    publication: 9,
+    publishedDigest: digest,
+    deliveryChanged: true,
+  });
+  native.mockResolvedValueOnce(digest).mockResolvedValueOnce(undefined);
+  const next = await changeDeliveries(checked.pool, pool.members, publish, save);
+  expect(native).toHaveBeenLastCalledWith(
+    'pool_publish',
+    expect.objectContaining({ expected: digest }),
+  );
+  expect(next.pool.members[0]).toMatchObject({
+    publication: 10,
+    publishedDigest: expect.stringMatching(/^[a-f0-9]{64}$/),
+  });
+  expect(next.pool.members[0].publishedDigest).not.toBe(digest);
+
+  // A legacy workspace has no digest, but its version must still be checked.
+  native.mockResolvedValueOnce(digest).mockResolvedValueOnce(9);
+  await expect(
+    recoverDelivery(pool, { ...old, publishedDigest: undefined }, 'change'),
+  ).rejects.toThrow(/Check delivery/);
+  native.mockResolvedValueOnce(digest).mockResolvedValueOnce(6);
+  await expect(
+    recoverDelivery(pool, { ...old, publishedDigest: undefined }, 'change'),
+  ).resolves.toMatchObject({ publication: 6, publishedDigest: digest });
+  native.mockResolvedValueOnce(null);
+  await expect(
+    recoverDelivery(pool, { ...old, publishedDigest: undefined }, 'change'),
+  ).rejects.toThrow(/missing/);
+  native.mockResolvedValueOnce(null);
+  await expect(
+    recoverDelivery(pool, { ...old, publishedDigest: undefined }, 'check'),
+  ).resolves.toMatchObject({
+    publication: 6,
+    publishedDigest: null,
+    publishedAt: undefined,
+    withdrawn: true,
+  });
+  native.mockReset();
+});
+
 it('journals a publication batch before writing and retains only the conflicted intent', async () => {
   const { pool } = fixture();
-  pool.members = pool.members.map((member) => ({ ...member, invite: createPoolInvite() }));
+  const previous = 'a'.repeat(64);
+  pool.members = pool.members.map((member) => ({
+    ...member,
+    publishedDigest: previous,
+    invite: createPoolInvite(),
+  }));
   const native = vi.mocked(invoke).mockReset();
   const checkpoints: Publisher[] = [];
   const writes: number[] = [];
   native
-    .mockResolvedValueOnce(null)
-    .mockResolvedValueOnce(null)
+    .mockResolvedValueOnce(previous)
+    .mockResolvedValueOnce(previous)
     .mockImplementationOnce(async () => {
       writes.push(checkpoints.length);
       throw new Error('Concurrent change');
@@ -137,7 +237,7 @@ it('journals a publication batch before writing and retains only the conflicted 
     deliveryChanged: false,
   });
 
-  native.mockReset().mockResolvedValue(null);
+  native.mockReset().mockResolvedValue(previous);
   await expect(
     changeDeliveries(pool, pool.members, { kind: 'withdraw' }, async () => {
       throw new Error('Vault unavailable');

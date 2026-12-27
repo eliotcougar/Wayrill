@@ -55,6 +55,10 @@ pub struct Source {
     invite: String,
 }
 impl Source {
+    pub fn open_delivery(&self, envelope: &str) -> Result<String> {
+        let (recipient, key) = self.parts()?;
+        decode(envelope, recipient, key)
+    }
     pub fn parts(&self) -> Result<(&str, &str)> {
         self.invite
             .strip_prefix("wp1.")
@@ -198,11 +202,10 @@ pub fn download_if_changed(
         )
         .map_err(|message| error(&format!("Pool download failed. {message}")))?
     };
-    let (recipient, key) = source.parts()?;
     result.text = result
         .text
         .as_deref()
-        .map(|text| decode(text, recipient, key))
+        .map(|text| source.open_delivery(text))
         .transpose()?;
     Ok(result)
 }

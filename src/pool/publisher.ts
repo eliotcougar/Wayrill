@@ -42,6 +42,9 @@ export type Member = {
   graphIds?: string[];
   layerIds?: string[];
   publication?: number;
+  // The version is a high-water mark, even after an interrupted write.
+  // null records a confirmed absence. Older workspaces have no receipt.
+  publishedDigest?: string | null;
   publishedAt?: number;
   deliveryChanged?: boolean;
   withdrawn?: boolean;
@@ -122,6 +125,7 @@ function isPublisher(value: unknown): value is Publisher {
         ) &&
         text(item.invite) &&
         invitePattern.test(item.invite) &&
+        (item.publishedDigest == null || digestText(item.publishedDigest)) &&
         (item.publishedAt === undefined ||
           (typeof item.publishedAt === 'number' && item.publishedAt > 0)) &&
         (item.deliveryChanged === undefined || typeof item.deliveryChanged === 'boolean') &&
@@ -388,25 +392,67 @@ function deliveryLocation(pool: Publisher, member: Member) {
   return { folder: pool.folder, recipient: match[1] };
 }
 
-export function readDeliveryDigest(pool: Publisher, member: Member) {
+function readDeliveryDigest(pool: Publisher, member: Member) {
   return invoke<string | null>('pool_delivery_digest', deliveryLocation(pool, member));
 }
 
-export async function preparePublication(
+// Only an explicit Check delivery may adopt a different file. Use the same
+// authenticated version as subscribers, without importing any remote settings.
+async function checkFile(
   pool: Publisher,
   member: Member,
-  prepared: PoolDelivery,
-  accounts: string,
-) {
+  observed: string | null,
+  adopt: boolean,
+): Promise<Member> {
+  if (member.publishedDigest === observed && !member.deliveryTransition) return member;
+  const legacy = member.publishedDigest === undefined && !member.deliveryTransition;
+  if (legacy && observed === null && (!member.publishedAt || member.withdrawn))
+    return { ...member, publishedDigest: null };
+  const version =
+    observed === null
+      ? 0
+      : await invoke<number>('pool_delivery_version', {
+          source: { kind: 'folder', address: pool.folder, invite: member.invite },
+          expected: observed,
+        });
+  if (
+    legacy &&
+    observed &&
+    !member.withdrawn &&
+    member.publishedAt &&
+    version === member.publication
+  )
+    return { ...member, publishedDigest: observed };
+  if (!adopt) {
+    const detail =
+      observed === null
+        ? 'The access file is missing.'
+        : `The folder contains a different delivery (version ${version}).`;
+    throw new Error(
+      `${detail} Use Check delivery in Publishing to accept the folder state before retrying.`,
+    );
+  }
+  return {
+    ...member,
+    publication: Math.max(version, member.publication ?? 0) || undefined,
+    publishedDigest: observed,
+    publishedAt: undefined,
+    publishedAccounts: undefined,
+    deliveryChanged: true,
+    withdrawn: observed === null,
+    deliveryTransition: undefined,
+  };
+}
+
+export async function preparePublication(member: Member, prepared: PoolDelivery, accounts: string) {
   const text = await encryptDelivery(member, prepared);
-  const before = await readDeliveryDigest(pool, member);
   const bytes = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(text));
   const digest = Array.from(new Uint8Array(bytes), (byte) =>
     byte.toString(16).padStart(2, '0'),
   ).join('');
   const transition: DeliveryTransition = {
     phase: 'publishing',
-    before,
+    before: member.publishedDigest ?? null,
     digest,
     accounts,
     at: Date.now(),
@@ -425,13 +471,14 @@ export function writeDelivery(
 
 export function completeDelivery(member: Member, transition: DeliveryTransition): Member {
   if (transition.phase === 'withdrawing') {
-    return { ...member, withdrawn: true, deliveryTransition: undefined };
+    return { ...member, withdrawn: true, publishedDigest: null, deliveryTransition: undefined };
   }
   if (transition.phase === 'rotating') {
     return {
       ...member,
       invite: transition.invite,
       publication: undefined,
+      publishedDigest: null,
       publishedAt: undefined,
       publishedAccounts: undefined,
       deliveryChanged: true,
@@ -442,21 +489,25 @@ export function completeDelivery(member: Member, transition: DeliveryTransition)
   return {
     ...member,
     publishedAt: transition.at,
+    publishedDigest: transition.digest,
     publishedAccounts: transition.accounts,
     withdrawn: false,
     deliveryTransition: undefined,
   };
 }
 
+const expectedDelivery = (transition: DeliveryTransition) =>
+  transition.phase === 'publishing' ? transition.digest : null;
+
 export function reconcileDelivery(member: Member, observed: string | null): Member {
   const transition = member.deliveryTransition;
   if (!transition) return member;
-  if (observed === (transition.phase === 'publishing' ? transition.digest : null))
-    return completeDelivery(member, transition);
-  if (transition.phase === 'publishing' && (observed === transition.before || observed === null)) {
+  if (observed === expectedDelivery(transition)) return completeDelivery(member, transition);
+  if (transition.phase === 'publishing' && observed === transition.before) {
     return {
       ...member,
       publishedAt: observed === null ? undefined : member.publishedAt,
+      publishedDigest: observed,
       deliveryChanged: true,
       deliveryTransition: undefined,
     };
@@ -466,10 +517,21 @@ export function reconcileDelivery(member: Member, observed: string | null): Memb
   );
 }
 
-export async function recoverDelivery(pool: Publisher, member: Member): Promise<Member> {
+export async function recoverDelivery(
+  pool: Publisher,
+  member: Member,
+  mode: 'startup' | 'check' | 'change' = 'startup',
+): Promise<Member> {
   const transition = member.deliveryTransition;
-  if (!transition) return member;
+  if (!transition && mode === 'startup') return member;
   const observed = await readDeliveryDigest(pool, member);
+  if (!transition) return checkFile(pool, member, observed, mode === 'check');
+  if (
+    mode === 'check' &&
+    observed !== transition.before &&
+    observed !== expectedDelivery(transition)
+  )
+    return checkFile(pool, member, observed, true);
   if (transition.phase !== 'publishing' && observed !== null && observed === transition.before) {
     await writeDelivery(pool, member, null, observed);
     return completeDelivery(member, transition);

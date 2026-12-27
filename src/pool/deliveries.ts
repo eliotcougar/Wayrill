@@ -5,7 +5,6 @@ import {
   createPoolInvite,
   prepareDelivery,
   preparePublication,
-  readDeliveryDigest,
   recoverDelivery,
   writeDelivery,
   type DeliveryTransition,
@@ -29,15 +28,13 @@ async function prepare(pool: Publisher, member: Member, action: DeliveryAction):
   if (action.kind === 'publish') {
     const reserved = reserveDelivery(member);
     const publication = await preparePublication(
-      pool,
       reserved,
       prepareDelivery(pool, member, action.servers),
       accountRevision(action.servers, member.accounts),
     );
     return { member: { ...reserved, deliveryChanged: false }, ...publication };
   }
-  const before = await readDeliveryDigest(pool, member);
-  return { member, transition: removal(action.kind, before), text: null };
+  return { member, transition: removal(action.kind, member.publishedDigest ?? null), text: null };
 }
 
 // The workspace has one writer. Commit every intent before exposing any of its
@@ -85,7 +82,11 @@ export async function changeDeliveries(
     if (action.kind === 'withdraw' && !mayHaveDelivery(original)) continue;
     let delivery: Delivery;
     try {
-      const member = await recoverDelivery(pool, original);
+      const member = await recoverDelivery(
+        pool,
+        original,
+        action.kind === 'recover' ? 'check' : 'change',
+      );
       if (member !== original) changes.set(member.id, member);
       // Retrying an interrupted key rotation must keep the already reserved key.
       if (

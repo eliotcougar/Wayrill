@@ -426,35 +426,36 @@ export default function PoolViews({
                 </>
               ) : (
                 <>
-                  {member.deliveryTransition ? (
-                    <button
-                      className="secondary-button"
-                      disabled={busy}
-                      onClick={() => recheck(member)}
-                    >
-                      Check delivery
-                    </button>
-                  ) : member.configurationId ? (
-                    <button
-                      className="secondary-button"
-                      disabled={busy}
-                      onClick={() => publish([member])}
-                    >
-                      {member.withdrawn
-                        ? 'Resume publishing'
-                        : due.has(member.id)
-                          ? 'Publish'
-                          : 'Republish'}
-                    </button>
-                  ) : (
-                    <button
-                      className="secondary-button"
-                      disabled={busy}
-                      onClick={() => open({ kind: 'user', member })}
-                    >
-                      Assign graph…
-                    </button>
-                  )}
+                  {!member.deliveryTransition &&
+                    (member.configurationId ? (
+                      <button
+                        className="secondary-button"
+                        disabled={busy}
+                        onClick={() => publish([member])}
+                      >
+                        {member.withdrawn
+                          ? 'Resume publishing'
+                          : due.has(member.id)
+                            ? 'Publish'
+                            : 'Republish'}
+                      </button>
+                    ) : (
+                      <button
+                        className="secondary-button"
+                        disabled={busy}
+                        onClick={() => open({ kind: 'user', member })}
+                      >
+                        Assign graph…
+                      </button>
+                    ))}
+                  <button
+                    className="secondary-button"
+                    disabled={busy}
+                    title="Verify the access file and accept its publication number without importing its settings"
+                    onClick={() => recheck(member)}
+                  >
+                    Check delivery
+                  </button>
                   <button
                     className={
                       member.publishedAt && !member.withdrawn

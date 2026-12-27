@@ -28,7 +28,7 @@ export function reserveDelivery(member: Member): Member {
 
 export const mayHaveDelivery = (member: Member) =>
   !!member.deliveryTransition ||
-  (!member.withdrawn && !!(member.publishedAt || member.publication));
+  (!member.withdrawn && !!(member.publishedDigest || member.publishedAt || member.publication));
 
 export const deliveryPending = (member: Member, servers: readonly ObservedServer[]) =>
   !member.withdrawn &&
