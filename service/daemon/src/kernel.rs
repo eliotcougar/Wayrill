@@ -154,7 +154,7 @@ struct StopInput {
     disable_sharing: bool,
 }
 pub struct Kernel {
-    repair: Option<sharing::Repair>,
+    sharing: Option<sharing::Handoff>,
     pub(crate) browser_timezone: crate::browser_timezone::Manager,
     pub(crate) host_attribution: crate::attribution::Host,
     protection: crate::app_protection::Manager,
@@ -705,7 +705,7 @@ impl Kernel {
         }
         let host_attribution = crate::attribution::Host::new(base.join("attribution"));
         let mut kernel = Self {
-            repair: None,
+            sharing: None,
             host_attribution: host_attribution.clone(),
             browser_timezone: crate::browser_timezone::Manager::new(
                 data.join("browser-timezones.json"),
@@ -1013,14 +1013,12 @@ impl Kernel {
         Ok(p)
     }
     fn admit_command(&self, command: Command<'_>) -> Result<()> {
-        if let Some(repair) = &self.repair {
-            let first_stop = command.kind == CommandKind::Stop && repair.stop.is_none();
-            let independent =
-                command.kind == CommandKind::Other && !command.method.starts_with("tun.");
-            if !first_stop && !independent {
+        if let Some(operation) = &self.sharing {
+            let first_stop = command.kind == CommandKind::Stop && operation.stop.is_none();
+            if !first_stop && !command.independent_of_sharing() {
                 return Err(ApiError::new(
                     "ICS_BUSY",
-                    "Internet sharing repair is still in progress.",
+                    "An Internet sharing operation is still in progress.",
                 ));
             }
         }
@@ -1201,14 +1199,6 @@ impl Kernel {
                 let _: Empty = params(input)?;
                 self.retire_for_upgrade()?;
                 Ok(self.snapshot())
-            }
-            "tun.sharing.get" => {
-                let _: Empty = params(input)?;
-                self.tun.sharing_inspect()
-            }
-            "tun.sharing.health" => {
-                let _: Empty = params(input)?;
-                self.tun.sharing_health()
             }
             "tun.sharing.keep" => {
                 let p: crate::tun::sharing::Keep = params(input)?;
@@ -2855,16 +2845,16 @@ impl Kernel {
     /// Recheck the current jobs under the kernel lock. Exit notifications
     /// can be coalesced and are never themselves evidence of a live fault.
     pub fn check_runtime(&mut self) -> bool {
-        if self.repair.as_ref().is_some_and(|r| r.fault.is_some()) {
+        if self.sharing.as_ref().is_some_and(|r| r.fault.is_some()) {
             return false;
         }
         if let Some((fault, error)) = self.runtime_fault() {
-            if let Some(repair) = &mut self.repair {
+            if let Some(operation) = &mut self.sharing {
                 // A failed host router needs protection immediately. Only the
                 // retirement that touches the keeper must wait for its reply.
                 let guard = self.protection.arm(crate::app_protection::Phase::Recovery);
                 let error = Cleanup::after_failure(error, "protect apps", guard);
-                repair.fault = Some((fault, error.clone()));
+                operation.fault = Some((fault, error.clone()));
                 self.core_state = CoreState::Failed;
                 self.last_error = Some(error);
                 self.changed(fault.event());
@@ -2875,12 +2865,14 @@ impl Kernel {
         }
         true
     }
+    fn monitors_runtime(&self) -> bool {
+        self.core_state != CoreState::Failed
+            || self.health_fault.is_some_and(Fault::monitor_after_failure)
+    }
     /// Health faults share retirement policy. Evaluate one fault per check so a
     /// consequence of teardown cannot overwrite the cause or its cleanup errors.
     fn runtime_fault(&mut self) -> Option<(Fault, ApiError)> {
-        if self.core_state == CoreState::Failed
-            && !self.health_fault.is_some_and(Fault::monitor_after_failure)
-        {
+        if !self.monitors_runtime() {
             return None;
         }
         if let Some(error) = self.fake_dns.as_ref().and_then(|pool| pool.check().err()) {
@@ -2950,12 +2942,12 @@ impl Kernel {
             self.resources.set_proxy_port(proxy_port);
             self.resources.tick();
         }
-        if self.repair.is_none() {
+        if self.sharing.is_none() {
             self.reconcile_user_settings();
         }
     }
     fn maintain_routing(&mut self, now: Instant) {
-        if self.repair.is_some() {
+        if self.sharing.is_some() {
             self.check_runtime();
             return;
         }

@@ -443,7 +443,7 @@ async fn serve(
         tokio::task::spawn_blocking(move || {
             // Poisoned state is used solely to close owned jobs and recover journals;
             // no more commands may run against a partially completed transition.
-            kernel::Kernel::drain_repair(&kernel).shutdown(reason)
+            kernel::Kernel::drain_sharing(&kernel).shutdown(reason)
         }),
     )
     .await;
@@ -569,12 +569,16 @@ async fn run_service(
     let mut monitor_stop = stop.clone();
     let mut monitor = tokio::spawn(async move {
         let mut interval = tokio::time::interval(traffic::SAMPLE_INTERVAL);
+        let mut sharing = tokio::task::JoinSet::<Result<()>>::new();
         // Lifecycle work can delay the monitor. Missed polls are not measurements
         // and must not be replayed in a burst against cumulative counters.
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             tokio::select! {
                 _ = monitor_stop.changed() => return Ok::<(), ApiError>(()),
+                Some(result) = sharing.join_next(), if !sharing.is_empty() => {
+                    result.map_err(|_| ApiError::new("SERVICE_FAULT", "Sharing monitor failed."))??;
+                }
                 _ = events.runtime_exit.notified() => {
                     // Wake protection and recovery without waiting for the next
                     // traffic sample. A late exit can belong to a retired job.
@@ -589,9 +593,9 @@ async fn run_service(
                 }
                 _ = interval.tick() => {
                     let k = monitor_kernel.clone();
-                    let request = tokio::task::spawn_blocking(move || -> Result<_> {
+                    let (request, poll) = tokio::task::spawn_blocking(move || -> Result<_> {
                         let mut k = lock_state(&k)?;
-                        if STOPPING.load(Ordering::SeqCst) { return Ok(None); }
+                        if STOPPING.load(Ordering::SeqCst) { return Ok((None, false)); }
                         let observed = k.events.clone();
                         activity::with_events(observed, || {
                             if WINDOWS_RESUMED.swap(false, Ordering::AcqRel) {
@@ -599,8 +603,14 @@ async fn run_service(
                             }
                             k.tick();
                         });
-                        Ok(k.traffic_request())
+                        Ok((k.traffic_request(), k.needs_sharing_poll()))
                     }).await.map_err(|_| ApiError::new("SERVICE_FAULT", "Lifecycle monitor failed."))??;
+                    // Poll after maintenance so a second timer cannot repeatedly
+                    // preempt recovery. A slow keeper must not stall the next tick.
+                    if poll && sharing.is_empty() {
+                        let k = monitor_kernel.clone();
+                        sharing.spawn_blocking(move || kernel::Kernel::poll_sharing(&k));
+                    }
                     // Statistics faults remain independent of traffic routing.
                     let sample = if let Some(request) = request {
                         tokio::task::spawn_blocking(move || request.read()).await.ok()
@@ -694,10 +704,12 @@ fn reserve_request(
     }
     static CATALOG_REQUESTS: std::sync::LazyLock<Arc<Semaphore>> =
         std::sync::LazyLock::new(|| Arc::new(Semaphore::new(2)));
-    let requests = if method == "windows.catalog" {
-        &*CATALOG_REQUESTS
-    } else {
-        requests
+    static SHARING_READS: std::sync::LazyLock<Arc<Semaphore>> =
+        std::sync::LazyLock::new(|| Arc::new(Semaphore::new(4)));
+    let requests = match method {
+        "windows.catalog" => &*CATALOG_REQUESTS,
+        "tun.sharing.get" | "tun.sharing.health" => &*SHARING_READS,
+        _ => requests,
     };
     requests.clone().try_acquire_owned().map(Some).map_err(|_| {
         let mut error = ApiError::new(
@@ -934,9 +946,6 @@ async fn client(
                         "The service is shutting down; queued commands were not executed.",
                     ))
                 } else {
-                    if let Some(admission) = &admission {
-                        admission.begin()?;
-                    }
                     if let Some(owner) = catalog_owner {
                         let _: kernel::Empty = wayrill_protocol::params(request.params)?;
                         let root = state.attribution_root();
@@ -960,6 +969,7 @@ async fn client(
                                 command,
                                 request.params,
                                 reservation,
+                                admission.as_ref(),
                             )
                         },
                     )
@@ -1001,11 +1011,20 @@ mod tests {
     use super::*;
 
     #[test]
-    fn slow_catalog_reads_leave_routing_request_capacity_available() {
+    fn slow_windows_reads_leave_routing_request_capacity_available() {
         let requests = Arc::new(Semaphore::new(1));
         let first = reserve_request("windows.catalog", &requests).unwrap();
         let _second = reserve_request("windows.catalog", &requests).unwrap();
         let saturation = reserve_request("windows.catalog", &requests).unwrap_err();
+        let _sharing: Vec<_> = (0..4)
+            .map(|_| reserve_request("tun.sharing.health", &requests).unwrap())
+            .collect();
+        assert_eq!(
+            reserve_request("tun.sharing.get", &requests)
+                .unwrap_err()
+                .code,
+            "BUSY"
+        );
         assert_eq!(saturation.code, "BUSY");
         assert!(saturation.retryable);
         let _stop = reserve_request("core.stop", &requests).unwrap().unwrap();

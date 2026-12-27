@@ -320,9 +320,6 @@ impl Client {
     pub(super) fn draining(&self) -> bool {
         self.draining
     }
-    pub(super) fn awaiting_reply(&self) -> bool {
-        !self.draining && self.replies.is_none()
-    }
     pub(super) fn prepare_stop(&mut self) -> Result<()> {
         if self.draining {
             return if self.exited()? {

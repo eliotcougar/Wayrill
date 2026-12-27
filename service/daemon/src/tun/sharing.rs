@@ -74,7 +74,7 @@ impl Connection {
 }
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct Snapshot {
+pub(crate) struct Snapshot {
     connections: Vec<Connection>,
 }
 #[derive(Deserialize)]
@@ -830,6 +830,16 @@ struct IdleMonitor {
     valid: bool,
     error: Option<ApiError>,
 }
+// Read-only inspections do not borrow the coordinator's mutation worker.
+pub(crate) fn read_snapshot(root: &Path) -> Result<Snapshot> {
+    let mut worker = Worker::spawn_attribution(root)?;
+    let value = worker
+        .call("sharing.inspect", json!({}))
+        .map_err(|e| error("ICS_WINDOWS", e.message))?;
+    serde_json::from_value(value)
+        .map_err(|_| error("ICS_STATE", "Windows returned invalid sharing data."))
+}
+
 impl IdleMonitor {
     fn invalidate(&mut self) {
         self.valid = false;
@@ -854,14 +864,7 @@ impl IdleMonitor {
         std::thread::Builder::new()
             .name("ics-observer".into())
             .spawn(move || {
-                let result = Worker::spawn_attribution(&root).and_then(|mut worker| {
-                    worker.call("sharing.inspect", json!({})).and_then(|value| {
-                        serde_json::from_value(value).map_err(|_| {
-                            error("ICS_STATE", "Windows returned invalid sharing data.")
-                        })
-                    })
-                });
-                let _ = sender.send(result);
+                let _ = sender.send(read_snapshot(&root));
             })
             .map_err(|e| ApiError::io("Start idle sharing inspection", e))?;
         self.pending = Some(receiver);
@@ -1091,7 +1094,7 @@ impl Manager {
         }
         result
     }
-    fn inspection(&self, snapshot: &Snapshot) -> Value {
+    pub(super) fn inspection(&self, snapshot: &Snapshot) -> Value {
         let saved = self
             .remembered
             .as_ref()
@@ -1143,6 +1146,11 @@ impl Manager {
         self.finish_previous_keeper()?;
         let snapshot = self.read()?;
         Ok(self.inspection(&snapshot))
+    }
+    pub(super) fn inspection_root(&mut self) -> Result<PathBuf> {
+        self.finish_previous_keeper()?;
+        self.idle.invalidate();
+        Ok(self.worker_root.clone())
     }
     pub fn selection(&mut self, options: &Options) -> Result<String> {
         if self

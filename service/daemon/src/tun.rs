@@ -1660,6 +1660,11 @@ pub(crate) fn needs_direct_binding(config: &Value) -> bool {
     egress::needs_direct_binding(config)
 }
 
+pub(crate) enum SharingExchange {
+    Keeper(keeper::Exchange),
+    Windows(PathBuf),
+}
+
 pub struct Manager {
     adapters: adapters::Store,
     adapter_recovery_error: Option<ApiError>,
@@ -1784,14 +1789,39 @@ impl Manager {
             )
         })
     }
-    pub fn sharing_health(&mut self) -> Result<Value> {
-        self.sharing_owner()?.call("health", json!({}))
+    pub fn begin_inspection(&mut self) -> Result<SharingExchange> {
+        match &mut self.keeper {
+            Some(owner) => owner
+                .begin("inspect", json!({}), None)
+                .map(SharingExchange::Keeper),
+            None => self.sharing.inspection_root().map(SharingExchange::Windows),
+        }
     }
-    pub fn begin_repair(&mut self, request: sharing::Repair) -> Result<keeper::Exchange> {
-        self.sharing_owner()?.begin("repair", json!(request), None)
+    pub fn finish_inspection(&self, snapshot: &sharing::Snapshot) -> Result<Value> {
+        if self.keeper.is_some() {
+            return Err(ApiError::new(
+                "ICS_STALE",
+                "Sharing changed during inspection.",
+            ));
+        }
+        Ok(self.sharing.inspection(snapshot))
     }
-    pub fn finish_repair(&mut self, observation: keeper::Observation) -> Result<Value> {
+    pub fn begin_health(&mut self, repair: Option<sharing::Repair>) -> Result<keeper::Exchange> {
+        match repair {
+            Some(request) => self.sharing_owner()?.begin("repair", json!(request), None),
+            None => self.sharing_owner()?.begin("health", json!({}), None),
+        }
+    }
+    pub fn finish_sharing(&mut self, observation: keeper::Observation) -> Result<Value> {
         self.sharing_owner()?.finish(observation)
+    }
+    pub fn has_keeper(&self) -> bool {
+        self.keeper.is_some()
+    }
+    pub fn begin_sharing_poll(&mut self) -> Result<SharingExchange> {
+        self.sharing_owner()?
+            .begin("status", json!({}), None)
+            .map(SharingExchange::Keeper)
     }
     // Before replacing a running graph, automatic selection reuses its known
     // physical uplink instead of mistaking our own active split routes for it.
@@ -2305,17 +2335,8 @@ impl Manager {
         Ok(())
     }
     pub fn poll(&mut self) -> Result<()> {
-        if self.sharing_poll.elapsed() >= Duration::from_secs(2)
-            && !self
-                .keeper
-                .as_ref()
-                .is_some_and(keeper::Client::awaiting_reply)
-        {
-            if let Some(keeper) = &mut self.keeper {
-                keeper.call("status", json!({}))?;
-            } else {
-                self.sharing.poll()?;
-            }
+        if self.keeper.is_none() && self.sharing_poll.elapsed() >= Duration::from_secs(2) {
+            self.sharing.poll()?;
             self.sharing_poll = Instant::now();
         }
         if let Some(guard) = &self.uplink_guard {

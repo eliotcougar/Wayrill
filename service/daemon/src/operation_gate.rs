@@ -122,6 +122,10 @@ impl<'a> From<&'a str> for Command<'a> {
 }
 
 impl Command<'_> {
+    pub fn independent_of_sharing(self) -> bool {
+        self.kind == CommandKind::Other && !self.method.starts_with("tun.")
+    }
+
     pub fn requires_foreground(self) -> bool {
         !matches!(self.execution, Execution::Inline)
     }
