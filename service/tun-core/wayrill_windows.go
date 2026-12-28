@@ -48,9 +48,9 @@ type wayrillQuery struct {
 }
 
 type wayrillIdentity struct {
-	Mask             string                  `json:"mask"`
-	ApplicationProof json.RawMessage         `json:"applicationProof,omitempty"`
-	UDPOwner         session.WayrillUDPOwner `json:"udpOwner,omitempty"`
+	Mask             string                     `json:"mask"`
+	ApplicationProof json.RawMessage            `json:"applicationProof,omitempty"`
+	SocketOwner      session.WayrillSocketOwner `json:"socketOwner,omitempty"`
 	Origin           *struct {
 		Source     string `json:"source"`
 		SourcePort uint16 `json:"sourcePort"`
@@ -82,6 +82,7 @@ const wayrillRoutingIdentityDomain = "wayrill-tun-routing-identity-v1\x00"
 // Each inbound owns one immutable launch configuration. The packet stack
 // shares it with UDP revalidation, never the observations of a live socket.
 type wayrillAttribution struct {
+	peers    *peerIndex
 	priority *trafficPriority
 	batches  *wayrillBatcher
 	pressure flowPressure
@@ -251,8 +252,8 @@ func (m *wayrillAttribution) identity(ctx context.Context, source, destination n
 	if inbound != nil && len(response.ApplicationProof) != 0 && !bytes.ContainsAny(response.ApplicationProof, "\r\n") {
 		inbound.WayrillApplicationProof = string(response.ApplicationProof)
 	}
-	if inbound != nil && destination.Network == net.Network_UDP {
-		inbound.WayrillUDPOwner = response.UDPOwner
+	if inbound != nil {
+		inbound.WayrillSocketOwner = response.SocketOwner
 	}
 	return "wr-" + value + "-" + m.suffix, nil
 }

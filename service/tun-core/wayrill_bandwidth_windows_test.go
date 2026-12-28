@@ -135,6 +135,7 @@ func TestWayrillCongestedUDPPreservesFreshPacketsAndSparseAliases(t *testing.T) 
 	q := flows.newPendingQueue()
 	peer := net.UDPDestination(net.LocalHostIP, 443)
 	other := net.UDPDestination(net.LocalHostIP, 53)
+	sent := &buf.Buffer{UDP: &peer}
 	push := func(destination net.Destination) {
 		b := buf.New()
 		b.UDP = &destination
@@ -145,14 +146,14 @@ func TestWayrillCongestedUDPPreservesFreshPacketsAndSparseAliases(t *testing.T) 
 	for range 7 {
 		push(peer)
 	}
-	if backlog.afterTurn(q, peer, now) != 0 {
+	if backlog.afterTurn(q, sent, now) != 0 {
 		t.Fatal("discarded first burst")
 	}
 	pop()
 	for range 4 {
 		push(peer)
 	}
-	if n := backlog.afterTurn(q, peer, now.Add(120*time.Millisecond)); n != 6 || len(q.items) != 4 {
+	if n := backlog.afterTurn(q, sent, now.Add(120*time.Millisecond)); n != 6 || len(q.items) != 4 {
 		t.Fatalf("discarded %d; wanted only six aged packets", n)
 	}
 	pop()
@@ -160,11 +161,47 @@ func TestWayrillCongestedUDPPreservesFreshPacketsAndSparseAliases(t *testing.T) 
 	for range 3 {
 		push(peer)
 	}
-	if n := backlog.afterTurn(q, peer, now.Add(240*time.Millisecond)); n != 1 || len(q.items) != 6 {
+	if n := backlog.afterTurn(q, sent, now.Add(240*time.Millisecond)); n != 1 || len(q.items) != 6 {
 		t.Fatal("trimmed across another destination")
 	}
 	q.moveWayrillPackets(nil)
 	if flows.queuedBytes.Load() != 0 {
 		t.Fatal("leaked UDP queue budget")
+	}
+}
+
+func TestWayrillCongestedUDPRespectsPeerStreams(t *testing.T) {
+	peer := net.UDPDestination(net.LocalHostIP, 6881)
+	data := append([]byte{1, 0, 0, 10}, make([]byte, 16)...)
+	other := bytes.Clone(data)
+	other[3]++
+	for _, control := range [][]byte{[]byte(testPeerQuery), other} {
+		flows := wayrillUDPFlows{metadata: new(wayrillAttribution)}
+		q := flows.newPendingQueue()
+		push := func(p []byte) {
+			packet := buf.FromBytes(bytes.Clone(p))
+			packet.UDP = &peer
+			q.push(packet)
+		}
+		for range 5 {
+			push(data)
+		}
+		push(control)
+		for range 3 {
+			push(data)
+		}
+		var backlog udpBacklog
+		now := time.Now()
+		backlog.afterTurn(q, &buf.Buffer{UDP: &peer}, now)
+		sent, _ := q.pop()
+		drops := backlog.afterTurn(q, sent, now.Add(time.Second))
+		sent.Release()
+		if drops != 2 || len(q.items) != 6 || !bytes.Equal(q.items[2].Bytes(), control) {
+			t.Fatalf("trimmed across a peer stream boundary: %d drops", drops)
+		}
+		q.moveWayrillPackets(nil)
+		if flows.queuedBytes.Load() != 0 {
+			t.Fatal("leaked queue budget after trimming")
+		}
 	}
 }

@@ -37,6 +37,7 @@ that a fix has landed in the bundled base.
 | X21 | TCP dial lifetime | Worker | Stop abandoned dispatches and avoid redialing the same literal Direct peer |
 | X22 | TUN traffic priority | Worker | [Bounded admission](../../service/tun-core/wayrill_priority_windows.go) for host and shared connections, with [queue counters](../../service/xray-patches/tun-priority.patch) |
 | X23 | [Windows interface lookup](../../service/xray-patches/windows-interface.patch) | Shared | Resolve the selected adapter by its exact name for socket binding and Direct IPv6 route checks. Avoid enumerating every adapter per connection or caching a reusable interface index. |
+| X24 | [BitTorrent peer classification](../../service/tun-core/wayrill_bittorrent_windows.go) | Worker | Separate µTP streams from [DHT queries](../../service/tun-core/wayrill_dht_windows.go) on a shared socket during routing and queue trimming. The [TCP fallback](../../service/xray-patches/tun-bittorrent.patch) requires a recent µTP SYN or peer query, the same process generation and endpoint, and a compatible encrypted opening. |
 
 Each pipe belongs to one core generation. Version 1 carries the selected outbound,
 destination and rule tag. An empty rule denotes the implicit default. A decision
@@ -133,6 +134,35 @@ attribution times, queue waits and drops. Wait times are cumulative microseconds
 The service converts disjoint session histogram buckets into p95 and p99
 millisecond bounds before sending the snapshot to the desktop.
 Shared IPv6 uses the host adapter's counters and the shared priority setting.
+
+### X24 — BitTorrent upstream plan
+
+The goal is to route peer transfers independently of DHT, trackers and web
+seeds. Earlier proposals [#6668](https://github.com/XTLS/Xray-core/pull/6668)
+and [#6735](https://github.com/XTLS/Xray-core/pull/6735) would have expanded
+the traffic labelled `bittorrent`. Both closed without merging.
+
+Recheck Xray's current `main` before preparing each independent PR. Start
+with the first two, which can stand alone without Wayrill's TUN integration.
+
+1. **UDP sniffing cost.** Reject impossible QUIC headers before allocating
+   scratch buffers. Benchmark ordinary UDP and real QUIC separately. Verify
+   that FakeDNS recovery and µTP detection still work.
+2. **DNS false positives.** Reproduce a 20-byte `ru. IN A` query with ID
+   `0x4100` matching a µTP SYN. Validate the DNS question itself. The
+   [review of #6715](https://github.com/XTLS/Xray-core/pull/6715#issuecomment-5520402051)
+   questioned assuming every client sets the SYN acknowledgement number to
+   zero. Include the failing packet and a valid µTP control.
+3. **µTP after DHT.** Replay `get_peers` followed by a µTP SYN on the same
+   socket to the same endpoint. Show that the peer can take a different
+   route while DHT keeps its original route. Discuss UDP dispatch reuse
+   and FullCone behaviour with maintainers before porting X15.
+4. **Encrypted TCP.** Keep this heuristic in Wayrill until a portable way
+   to verify the same process owns both flows is available. Include
+   [libtorrent's TCP retry after µTP fails](https://github.com/arvidn/libtorrent/blob/RC_2_1/src/peer_connection.cpp#L4376-L4404)
+   with DHT disabled and a TCP-only negative control. Test multiple
+   clients and operating systems, including unrelated connections to the
+   same endpoint, before proposing an opt-in feature.
 
 ## Merged, removed and unshipped work
 

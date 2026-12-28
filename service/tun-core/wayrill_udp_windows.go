@@ -19,6 +19,7 @@ import (
 type udpFlowKey struct {
 	src net.Destination
 	dst net.Destination
+	utp utpID
 }
 
 // Even a valid route cannot share a socket across process generations, NAT
@@ -27,24 +28,25 @@ type udpConeKey struct {
 	wire, origin net.Destination
 	inbound      string
 	user         string
-	owner        session.WayrillUDPOwner
+	owner        session.WayrillSocketOwner
 	rule         string
 	outbound     string
 	family       net.AddressFamily
 }
 
 type wayrillUDPFlow struct {
-	backlog   udpBacklog
-	bandwidth *bandwidthFlow
-	key       udpFlowKey
-	cone      udpConeKey
-	aliases   map[*list.Element]struct{}
-	cancel    context.CancelFunc
-	pending   bool
-	retiring  bool
-	binding   wayrillUDPBinding
-	created   time.Time
-	replies   *wayrillUDPReplyStats
+	backlog     udpBacklog
+	bandwidth   *bandwidthFlow
+	key         udpFlowKey
+	cone        udpConeKey
+	aliases     map[*list.Element]struct{}
+	cancel      context.CancelFunc
+	pending     bool
+	retiring    bool
+	binding     wayrillUDPBinding
+	observation *peerObservation
+	created     time.Time
+	replies     *wayrillUDPReplyStats
 }
 
 type wayrillUDPReplyStats struct {
@@ -58,9 +60,15 @@ type wayrillUDPAlias struct {
 	binding wayrillUDPBinding
 }
 
+// A retired association can identify a stream, never authorize a route.
+type udpSender struct {
+	origin net.Destination
+	owner  session.WayrillSocketOwner
+}
+
 type wayrillUDPBinding struct {
 	origin  net.Destination
-	owner   session.WayrillUDPOwner
+	owner   session.WayrillSocketOwner
 	user    string
 	until   time.Time
 	failed  bool
@@ -68,10 +76,11 @@ type wayrillUDPBinding struct {
 }
 
 type wayrillUDPRefresh struct {
-	queue     *packetQueue
-	firstHeld time.Time
-	cancel    context.CancelFunc
-	done      chan struct{}
+	observation *peerObservation
+	queue       *packetQueue
+	firstHeld   time.Time
+	cancel      context.CancelFunc
+	done        chan struct{}
 }
 
 const (
@@ -90,6 +99,7 @@ type wayrillUDPFlows struct {
 	flows          map[udpFlowKey]*udpConn
 	aliases        map[udpFlowKey]*list.Element
 	aliasOrder     list.List
+	retiredUTP     peerHistory[udpFlowKey, udpSender]
 	cones          map[udpConeKey]*udpConn
 	epoch          uint64
 	pending        int
@@ -127,68 +137,143 @@ func (u *wayrillUDPFlows) lookupLocked(key udpFlowKey, now time.Time) (*udpConn,
 	return nil, nil
 }
 
-func (u *wayrillUDPFlows) packet(h *udpConnectionHandler, src, dst net.Destination, b *buf.Buffer) {
-	key := udpFlowKey{src, dst}
-	u.mu.RLock()
-	now := time.Now()
-	if c, binding := u.lookupLocked(key, now); c != nil && u.epoch == session.WayrillUDPEpoch() &&
-		(binding.until.IsZero() || binding.until.Sub(now) > wayrillUDPVerifyAhead ||
-			(binding.refresh != nil && now.Before(binding.until))) {
-		pushWayrillPacket(c.queue, b)
-		u.mu.RUnlock()
-		return
+// Resolve a possible uTP continuation against the live association before
+// falling back to ordinary traffic on the same pair of UDP endpoints.
+func (u *wayrillUDPFlows) packetBindingLocked(key udpFlowKey, syn bool, now time.Time) (udpFlowKey, *udpConn, *wayrillUDPBinding) {
+	c, b := u.lookupLocked(key, now)
+	if key.utp != 0 && !syn && c == nil {
+		if _, known := u.retiredUTP.lookup(key, now); known {
+			return key, nil, nil
+		}
+		key.utp = 0
+		c, b = u.lookupLocked(key, now)
 	}
-	u.mu.RUnlock()
-
-	arrived := now
-	u.mu.Lock()
-	defer u.mu.Unlock()
-	if !u.closed {
-		now := time.Now()
-		if epoch := session.WayrillUDPEpoch(); epoch != u.epoch {
-			u.clearLocked()
-			u.epoch = epoch
-		}
-		if c, binding := u.lookupLocked(key, now); c != nil {
-			remaining := binding.until.Sub(now)
-			if binding.until.IsZero() || remaining > 0 {
-				if !binding.until.IsZero() && remaining <= wayrillUDPVerifyAhead {
-					u.refreshLocked(c, key, binding)
-				}
-				pushWayrillPacket(c.queue, b)
-			} else if refresh := u.refreshLocked(c, key, binding); refresh != nil {
-				if !refresh.queue.push(b) {
-					b.Release()
-				} else if refresh.firstHeld.IsZero() {
-					refresh.firstHeld = arrived
-				}
-			} else {
-				count(u.metadata.pressure.udpLimit, 1)
-				b.Release()
-			}
-			return
-		}
-		if len(u.flows) < wayrillUDPFlowLimit && u.pending < wayrillUDPPendingLimit {
-			if entry := u.aliases[key]; entry != nil {
-				u.removeAliasLocked(entry)
-			}
-			queue := u.newPendingQueue()
-			if !queue.push(b) {
-				b.Release()
-				return
-			}
-			u.startLocked(h, key, queue, session.WayrillUDPOwner{})
-			return
-		}
-		count(u.metadata.pressure.udpLimit, 1)
-	}
-	b.Release()
+	return key, c, b
 }
 
-func pushWayrillPacket(queue *packetQueue, b *buf.Buffer) {
-	if !queue.push(b) {
-		b.Release()
+// Active uTP aliases cannot be reconstructed from a later data packet.
+// Renew their idle deadline periodically without touching the FIFO for
+// ordinary UDP or extending the proof of socket ownership.
+func (u *wayrillUDPFlows) activePeerAlias(key udpFlowKey, c *udpConn, now time.Time) *list.Element {
+	if key.utp != 0 && key != c.wayrill.key {
+		e := u.aliases[key]
+		if e != nil && e.Value.(*wayrillUDPAlias).expires.Sub(now) < wayrillUDPAliasTTL/2 {
+			return e
+		}
 	}
+	return nil
+}
+
+func (u *wayrillUDPFlows) packet(h *udpConnectionHandler, src, dst net.Destination, b *buf.Buffer) {
+	candidate := udpFlowKey{src: src, dst: dst}
+	var syn, signal bool
+	if u.metadata.peers != nil {
+		candidate.utp, syn = utpStream(b.Bytes(), false)
+		// A client can retry a failed uTP connection over encrypted TCP.
+		signal = u.metadata.endpoint != "" && (syn || isPeerQuery(b.Bytes()))
+	}
+	arrived := time.Now()
+	if !signal {
+		u.mu.RLock()
+		now := time.Now()
+		key, c, binding := u.packetBindingLocked(candidate, syn, now)
+		if c != nil && u.epoch == session.WayrillUDPEpoch() && u.activePeerAlias(key, c, now) == nil &&
+			(binding.until.IsZero() || binding.until.Sub(now) > wayrillUDPVerifyAhead ||
+				(binding.refresh != nil && now.Before(binding.until))) {
+			pushWayrillPacket(c.queue, b)
+			u.mu.RUnlock()
+			return
+		}
+		u.mu.RUnlock()
+	}
+
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	if u.closed {
+		b.Release()
+		return
+	}
+	if epoch := session.WayrillUDPEpoch(); epoch != u.epoch {
+		u.clearLocked()
+		u.epoch = epoch
+	}
+	now := time.Now()
+	key, c, binding := u.packetBindingLocked(candidate, syn, now)
+	if c != nil {
+		u.enqueueLocked(c, key, binding, b, signal, arrived, now)
+		return
+	}
+	if len(u.flows) >= wayrillUDPFlowLimit || u.pending >= wayrillUDPPendingLimit {
+		count(u.metadata.pressure.udpLimit, 1)
+		b.Release()
+		return
+	}
+	if e := u.aliases[key]; e != nil {
+		u.removeAliasLocked(e)
+	}
+	queue := u.newPendingQueue()
+	if pushWayrillPacket(queue, b) {
+		var observation *peerObservation
+		if signal {
+			observation = u.metadata.peers.begin(key, u.epoch)
+		}
+		var expected udpSender
+		if key.utp != 0 {
+			if syn {
+				u.retiredUTP.forget(key)
+			} else {
+				expected, _ = u.retiredUTP.lookup(key, now)
+			}
+		}
+		u.startLocked(h, key, queue, expected, observation)
+	}
+}
+
+func (u *wayrillUDPFlows) enqueueLocked(c *udpConn, key udpFlowKey, binding *wayrillUDPBinding, b *buf.Buffer, signal bool, arrived, now time.Time) {
+	if e := u.activePeerAlias(key, c, now); e != nil {
+		e.Value.(*wayrillUDPAlias).expires = now.Add(wayrillUDPAliasTTL)
+		u.aliasOrder.MoveToBack(e)
+	}
+	if !binding.valid(now) {
+		refresh := u.refreshLocked(c, key, binding)
+		if refresh == nil {
+			count(u.metadata.pressure.udpLimit, 1)
+			b.Release()
+		} else if pushWayrillPacket(refresh.queue, b) {
+			if refresh.firstHeld.IsZero() {
+				refresh.firstHeld = arrived
+			}
+			if signal && refresh.observation == nil {
+				refresh.observation = u.metadata.peers.begin(key, u.epoch)
+			}
+		}
+		return
+	}
+	if !binding.until.IsZero() && binding.until.Sub(now) <= wayrillUDPVerifyAhead {
+		u.refreshLocked(c, key, binding)
+	}
+	if pushWayrillPacket(c.queue, b) && signal {
+		f := c.wayrill
+		switch {
+		case binding.origin.Address == nil:
+			if f.observation == nil {
+				f.observation = u.metadata.peers.begin(key, u.epoch)
+			}
+		case f.pending && now.Sub(f.created) >= wayrillUDPOwnerTTL:
+			// Do not extend the initial ownership proof during a long admission wait.
+			return
+		case binding.owner.PID != 0:
+			u.metadata.peers.observe(key, binding.owner, u.epoch)
+		}
+	}
+}
+
+func pushWayrillPacket(queue *packetQueue, b *buf.Buffer) bool {
+	if queue.push(b) {
+		return true
+	}
+	b.Release()
+	return false
 }
 
 func (u *wayrillUDPFlows) newPendingQueue() *packetQueue {
@@ -200,10 +285,11 @@ func (u *wayrillUDPFlows) newPendingQueue() *packetQueue {
 	return queue
 }
 
-func (u *wayrillUDPFlows) startLocked(h *udpConnectionHandler, key udpFlowKey, queue *packetQueue, expected session.WayrillUDPOwner) {
+func (u *wayrillUDPFlows) startLocked(h *udpConnectionHandler, key udpFlowKey, queue *packetQueue, expected udpSender, observation *peerObservation) {
 	c := &udpConn{handler: h, src: key.src, dst: key.dst, queue: queue,
 		wayrill: &wayrillUDPFlow{key: key, pending: true, created: time.Now()}}
-	c.wayrill.binding.owner = expected
+	c.wayrill.observation = observation
+	c.wayrill.binding = wayrillUDPBinding{owner: expected.owner, origin: expected.origin}
 	u.flows[key] = c
 	u.pending++
 	count(u.metadata.pressure.udpPending, 1)
@@ -238,7 +324,7 @@ func (u *wayrillUDPFlows) verify(ctx context.Context, c *udpConn, key udpFlowKey
 	}
 	u.stopVerificationLocked(binding)
 	if !u.activeLocked(c) {
-		refresh.queue.moveWayrillPackets(nil)
+		refresh.discard()
 		return
 	}
 	if err != nil {
@@ -251,27 +337,34 @@ func (u *wayrillUDPFlows) verify(ctx context.Context, c *udpConn, key udpFlowKey
 		} else if observed.Before(binding.until) {
 			binding.until = observed
 		}
-		refresh.queue.moveWayrillPackets(nil)
+		refresh.discard()
 		return
 	}
-	if binding.user != user || binding.origin != in.Source || binding.owner != in.WayrillUDPOwner {
+	if binding.user != user || binding.origin != in.Source || binding.owner != in.WayrillSocketOwner {
 		// Never transfer the old association's queue or its replies. Only
 		// datagrams held after expiry can start a new, independently routed
 		// flow, and only if the replacement socket already existed then.
 		u.retireBindingLocked(c, key, binding)
-		if binding.owner.PID != 0 && in.Source == key.src && !refresh.firstHeld.Before(binding.until) && refresh.canRedispatch(in.WayrillUDPOwner) {
-			u.startLocked(c.handler, key, refresh.queue, in.WayrillUDPOwner)
+		// A replacement socket cannot inherit a previous uTP handshake.
+		if key.utp == 0 && binding.owner.PID != 0 && in.Source == key.src && !refresh.firstHeld.Before(binding.until) && refresh.canRedispatch(in.WayrillSocketOwner) {
+			u.startLocked(c.handler, key, refresh.queue, udpSender{owner: in.WayrillSocketOwner}, refresh.observation)
 		} else {
-			refresh.queue.moveWayrillPackets(nil)
+			refresh.discard()
 		}
 		return
 	}
 	binding.failed = false
 	binding.until = observed.Add(wayrillUDPOwnerTTL)
+	refresh.observation.complete(binding.owner)
 	refresh.queue.moveWayrillPackets(c.queue)
 }
 
-func (r *wayrillUDPRefresh) canRedispatch(owner session.WayrillUDPOwner) bool {
+func (r *wayrillUDPRefresh) discard() {
+	r.observation.complete(session.WayrillSocketOwner{})
+	r.queue.moveWayrillPackets(nil)
+}
+
+func (r *wayrillUDPRefresh) canRedispatch(owner session.WayrillSocketOwner) bool {
 	if r.firstHeld.IsZero() || time.Since(r.firstHeld) >= wayrillUDPOwnerTTL ||
 		owner.PID == 0 || owner.Started <= 0 || owner.Endpoint == 0 {
 		return false
@@ -335,10 +428,10 @@ func (b *udpBacklog) reset(q *packetQueue, peer *net.Destination) {
 	lane.marked = 0
 }
 
-func (b *udpBacklog) afterTurn(q *packetQueue, peer net.Destination, now time.Time) int {
+func (b *udpBacklog) afterTurn(q *packetQueue, sent *buf.Buffer, now time.Time) int {
 	q.mu.Lock()
 	defer q.mu.Unlock()
-	b, items := b.lane(q, &peer)
+	b, items := b.lane(q, sent.UDP)
 	if len(*items) < 3 {
 		b.marked = 0
 		return 0
@@ -349,26 +442,36 @@ func (b *udpBacklog) afterTurn(q *packetQueue, peer net.Destination, now time.Ti
 			return 0
 		}
 	}
-	dropped := 0
-	for dropped < b.marked && len(*items) > 2 {
-		head := (*items)[:3]
-		if !samePeer(head[0], peer) || !samePeer(head[1], peer) || !samePeer(head[2], peer) {
-			break
-		}
-		packet := head[0]
-		head[0] = nil
-		*items = (*items)[1:]
+	dropped := agedPrefix(sent, *items, b.marked)
+	for i, packet := range (*items)[:dropped] {
+		(*items)[i] = nil
 		q.releaseBudget(packet)
 		packet.Release()
-		dropped++
 	}
+	*items = (*items)[dropped:]
 	b.marked = len(*items)
 	b.deadline = now.Add(100 * time.Millisecond)
 	return dropped
 }
 
-func samePeer(packet *buf.Buffer, peer net.Destination) bool {
-	return packet.UDP != nil && *packet.UDP == peer
+// DHT and multiple uTP streams can share a single UDP endpoint. Only
+// scan an overdue burst, stopping at a new handshake or stream boundary.
+func agedPrefix(sent *buf.Buffer, items []*buf.Buffer, marked int) int {
+	if marked == 0 {
+		return 0
+	}
+	stream, _ := utpStream(sent.Bytes(), false)
+	run := 0
+	for _, packet := range items[:min(len(items), marked+2)] {
+		if packet.UDP == nil || *packet.UDP != *sent.UDP {
+			break
+		}
+		if id, syn := utpStream(packet.Bytes(), false); syn || id != stream {
+			break
+		}
+		run++
+	}
+	return max(0, run-2)
 }
 
 func (u *wayrillUDPFlows) checkPacket(c *udpConn, b *buf.Buffer) (active, permitted bool) {
@@ -378,9 +481,13 @@ func (u *wayrillUDPFlows) checkPacket(c *udpConn, b *buf.Buffer) (active, permit
 		u.mu.RUnlock()
 		return active, false
 	}
-	key := udpFlowKey{c.src, *b.UDP}
+	candidate := udpFlowKey{src: c.src, dst: *b.UDP}
+	var syn bool
+	if u.metadata.peers != nil {
+		candidate.utp, syn = utpStream(b.Bytes(), false)
+	}
 	now := time.Now()
-	owner, binding := u.lookupLocked(key, now)
+	key, owner, binding := u.packetBindingLocked(candidate, syn, now)
 	permitted = owner == c && binding.valid(now)
 	renew := owner == c && !permitted && binding.owner.PID != 0 && binding.owner.Endpoint != 0 && !binding.failed
 	u.mu.RUnlock()
@@ -428,7 +535,7 @@ func (c *udpConn) readPacket() (*buf.Buffer, bool) {
 				packet.Release()
 				return nil, false
 			}
-			if n := c.wayrill.backlog.afterTurn(c.queue, *packet.UDP, time.Now()); n > 0 {
+			if n := c.wayrill.backlog.afterTurn(c.queue, packet, time.Now()); n > 0 {
 				count(flow.meta.pressure.band[flow.class(port)].drops, int64(n))
 			}
 			// A grant is never an ownership proof. Revalidate after
@@ -459,7 +566,7 @@ func (u *wayrillUDPFlows) reply(c *udpConn, p []byte, peer net.Destination) erro
 	var refresh *wayrillUDPRefresh
 	if u.activeLocked(c) {
 		now := time.Now()
-		key, binding := u.replyBindingLocked(c, peer, now)
+		key, binding := u.replyBindingLocked(c, peer, p, now)
 		if binding != nil && !binding.valid(now) {
 			refresh = u.refreshLocked(c, key, binding)
 		}
@@ -483,8 +590,17 @@ func (s *wayrillUDPReplyStats) dropOwnership() {
 	}
 }
 
-func (u *wayrillUDPFlows) replyBindingLocked(c *udpConn, peer net.Destination, now time.Time) (udpFlowKey, *wayrillUDPBinding) {
-	key := udpFlowKey{c.src, peer}
+func (u *wayrillUDPFlows) replyBindingLocked(c *udpConn, peer net.Destination, p []byte, now time.Time) (udpFlowKey, *wayrillUDPBinding) {
+	key := udpFlowKey{src: c.src, dst: peer}
+	if u.metadata.peers != nil {
+		if id, _ := utpStream(p, true); id != 0 {
+			key.utp = id
+			if found, binding := u.lookupLocked(key, now); found == c {
+				return key, binding
+			}
+			key.utp = 0
+		}
+	}
 	if key == c.wayrill.key {
 		return key, &c.wayrill.binding
 	}
@@ -499,27 +615,27 @@ func (u *wayrillUDPFlows) replyBindingLocked(c *udpConn, peer net.Destination, n
 	return c.wayrill.key, &c.wayrill.binding
 }
 
-type udpOwnerState uint8
+type socketOwnerState uint8
 
 const (
-	udpOwnerVerified udpOwnerState = iota
-	udpOwnerExpired
-	udpOwnerVerifying
+	socketOwnerVerified socketOwnerState = iota
+	socketOwnerExpired
+	socketOwnerVerifying
 )
 
-func (b *wayrillUDPBinding) ownerState(now time.Time) udpOwnerState {
+func (b *wayrillUDPBinding) ownerState(now time.Time) socketOwnerState {
 	// An inbound without native ownership requirements never needs a refresh.
 	if b.until.IsZero() || now.Before(b.until) {
-		return udpOwnerVerified
+		return socketOwnerVerified
 	}
 	if b.refresh != nil {
-		return udpOwnerVerifying
+		return socketOwnerVerifying
 	}
-	return udpOwnerExpired
+	return socketOwnerExpired
 }
 
 func (b *wayrillUDPBinding) valid(now time.Time) bool {
-	return b.ownerState(now) == udpOwnerVerified
+	return b.ownerState(now) == socketOwnerVerified
 }
 
 func (u *wayrillUDPFlows) tryReply(c *udpConn, p []byte, peer net.Destination) (bool, error) {
@@ -529,7 +645,7 @@ func (u *wayrillUDPFlows) tryReply(c *udpConn, p []byte, peer net.Destination) (
 		return false, context.Canceled
 	}
 	now := time.Now()
-	_, binding := u.replyBindingLocked(c, peer, now)
+	_, binding := u.replyBindingLocked(c, peer, p, now)
 	if binding == nil {
 		c.wayrill.replies.dropOwnership()
 		return true, nil
@@ -567,6 +683,35 @@ func (u *wayrillUDPFlows) track(c *udpConn, cancel context.CancelFunc) bool {
 	return true
 }
 
+// Publish a verified peer signal before waiting for QoS admission or
+// routing. A TCP opener can arrive while the datagram is still queued.
+func (u *wayrillUDPFlows) attributed(c *udpConn, in *session.Inbound) bool {
+	if u.metadata.peers == nil {
+		return true
+	}
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	f := c.wayrill
+	if !u.activeLocked(c) {
+		return false
+	}
+	if !f.binding.accepts(in) {
+		u.retiredUTP.forget(f.key)
+		return false
+	}
+	f.binding.origin, f.binding.owner = in.Source, in.WayrillSocketOwner
+	f.observation.complete(in.WayrillSocketOwner)
+	f.observation = nil
+	return true
+}
+
+func (b *wayrillUDPBinding) accepts(in *session.Inbound) bool {
+	if b.origin.Address != nil {
+		return b.origin == in.Source && b.owner == in.WayrillSocketOwner
+	}
+	return b.owner.PID == 0 || b.owner == in.WayrillSocketOwner
+}
+
 // settle runs after Xray's real dispatch decision, with its sniffing and
 // Wayrill's attribution already applied. Only an outbound that preserves
 // per-packet endpoints can share, and rewritten targets need their own reply mapping.
@@ -578,16 +723,16 @@ func (u *wayrillUDPFlows) settle(c *udpConn, ctx context.Context, rule string, s
 		return false
 	}
 	in := session.InboundFromContext(ctx)
-	// A fresh dispatch takes a second ownership snapshot. Never carry a
-	// held datagram across another intervening bind or process generation.
-	if expected := f.binding.owner; expected.PID != 0 && (in == nil || in.WayrillUDPOwner != expected) {
+	// Recheck the expected sender at the final dispatch, including
+	// loopback and flows with traffic inspection disabled.
+	if in == nil || in.User == nil || !f.binding.accepts(in) {
 		return false
 	}
 	u.pending--
 	count(u.metadata.pressure.udpPending, -1)
 	f.pending = false
-	if in != nil && in.User != nil && in.User.Email != "" && in.User.Email != "wr-ics6" {
-		f.binding = wayrillUDPBinding{origin: in.Source, owner: in.WayrillUDPOwner,
+	if in.User.Email != "" && in.User.Email != "wr-ics6" {
+		f.binding = wayrillUDPBinding{origin: in.Source, owner: in.WayrillSocketOwner,
 			user: in.User.Email, until: f.created.Add(wayrillUDPOwnerTTL)}
 		if f.binding.owner.PID != 0 && len(u.flows) >= udpCleanupThreshold && !u.checkingClosed {
 			u.checkingClosed = true
@@ -599,11 +744,11 @@ func (u *wayrillUDPFlows) settle(c *udpConn, ctx context.Context, rule string, s
 	if !shareable || ob.Target != ob.OriginalTarget || !ob.Target.Address.Family().IsIP() {
 		return true
 	}
-	if in.WayrillUDPOwner.PID == 0 && in.User.Email != "wr-nat" && in.User.Email != "wr-ics6" && in.User.Email != "" {
+	if !f.binding.identified() {
 		// An unresolved/ambiguous local owner must never join a known session.
 		return true
 	}
-	key := udpConeKey{c.src, in.Source, in.Tag, in.User.Email, in.WayrillUDPOwner, rule, ob.Tag, ob.Target.Address.Family()}
+	key := udpConeKey{c.src, in.Source, in.Tag, in.User.Email, in.WayrillSocketOwner, rule, ob.Tag, ob.Target.Address.Family()}
 	if active := u.cones[key]; active != nil {
 		active.queue.isolateAlias(active.wayrill.bandwidth, uint16(c.dst.Port))
 		c.queue.moveWayrillPackets(active.queue)
@@ -633,10 +778,28 @@ func (u *wayrillUDPFlows) addAliasLocked(key udpFlowKey, conn *udpConn, binding 
 	conn.wayrill.aliases[entry] = struct{}{}
 }
 
+// Shared traffic is identified by its origin. Local flows that requested
+// application attribution require a verified socket owner.
+func (b *wayrillUDPBinding) identified() bool {
+	return b.owner.PID != 0 || b.user == "" || b.user == "wr-nat" || b.user == "wr-ics6"
+}
+
+// Rules can reload and outbound sockets can close mid-transfer. Remember
+// only the recently observed connection ID and sender for redispatch.
+func (u *wayrillUDPFlows) retirePeer(key udpFlowKey, b *wayrillUDPBinding) {
+	if key.utp == 0 || u.closed || b.origin.Address == nil || !b.identified() {
+		return
+	}
+	u.retiredUTP.remember(key, udpSender{b.origin, b.owner}, time.Now().Add(peerLifetime))
+}
+
 func (u *wayrillUDPFlows) removeAliasLocked(entry *list.Element) {
 	alias := entry.Value.(*wayrillUDPAlias)
+	if alias.key.utp != 0 && time.Now().Before(alias.expires) {
+		u.retirePeer(alias.key, &alias.binding)
+	}
 	if refresh := u.stopVerificationLocked(&alias.binding); refresh != nil {
-		refresh.queue.moveWayrillPackets(nil)
+		refresh.discard()
 	}
 	delete(u.aliases, alias.key)
 	delete(alias.conn.wayrill.aliases, entry)
@@ -659,8 +822,12 @@ func (u *wayrillUDPFlows) removeLocked(c *udpConn) {
 		return
 	}
 	delete(u.flows, f.key)
+	if !f.pending {
+		u.retirePeer(f.key, &f.binding)
+	}
+	f.observation.complete(session.WayrillSocketOwner{})
 	if refresh := u.stopVerificationLocked(&f.binding); refresh != nil {
-		refresh.queue.moveWayrillPackets(nil)
+		refresh.discard()
 	}
 	for entry := range f.aliases {
 		u.removeAliasLocked(entry)

@@ -20,6 +20,7 @@ use windows_sys::Win32::Foundation::{
 };
 
 const ACTIVE_PROCESS_READ_MS: u64 = 1000;
+const MISSING_OWNER_READ_MS: u64 = 100;
 const IDLE_TUN_PROCESS_READ_MS: u64 = 5000;
 
 pub(crate) fn inventory_retry(error: &Error, attempt: usize) -> Option<std::time::Duration> {
@@ -42,6 +43,7 @@ pub struct AttributionSource {
 
     process_events: Option<ProcessEvents>,
     last_process_read: u64,
+    missing_owner: bool,
     last_service_read: u64,
 
     read_packages: bool,
@@ -58,6 +60,7 @@ impl Default for AttributionSource {
 
             process_events: None,
             last_process_read: 0,
+            missing_owner: false,
             last_service_read: 0,
 
             read_packages: false,
@@ -94,7 +97,15 @@ impl AttributionSource {
         let started = std::time::Instant::now();
         let read_at = clock::milliseconds();
         self.tree.set_rules(rules.clone(), excluded.iter().copied());
-        self.refresh_processes(rules.as_deref(), read_at, flush, ACTIVE_PROCESS_READ_MS)?;
+        // The first packets of a new process can beat its ETW start event.
+        // Let the next ownership request reconcile sooner. Bound the work
+        // for inaccessible processes and leave idle maintenance unchanged.
+        let interval = if self.missing_owner {
+            MISSING_OWNER_READ_MS
+        } else {
+            ACTIVE_PROCESS_READ_MS
+        };
+        self.refresh_processes(rules.as_deref(), read_at, flush, interval)?;
         let sockets = self.read_sockets(rules.as_deref(), tables, read_at, flush, ports.as_deref());
         if sockets.is_err() {
             self.last_service_read = 0;
@@ -263,6 +274,7 @@ impl AttributionSource {
                 }
             }
         }
+        self.missing_owner = false;
         AttributionSnapshot::new(
             &tcp,
             &udp,
@@ -270,7 +282,14 @@ impl AttributionSource {
                 if pid <= 4 {
                     Ok(Decision::new(Kind::Unselected))
                 } else {
-                    decisions.current(pid, module)
+                    let decision = decisions.current(pid, module)?;
+                    if ports.is_some()
+                        && decision.kind == Kind::Unresolved
+                        && !decision.service_pending
+                    {
+                        self.missing_owner = true;
+                    }
+                    Ok(decision)
                 }
             },
             read_at,

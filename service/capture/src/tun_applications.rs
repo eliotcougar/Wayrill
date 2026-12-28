@@ -211,11 +211,11 @@ struct Identity {
     #[serde(skip_serializing_if = "Option::is_none")]
     application_proof: Option<Arc<ApplicationProof>>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    udp_owner: Option<UdpOwner>,
+    socket_owner: Option<SocketOwner>,
 }
 
 #[derive(Clone, Copy, Serialize)]
-struct UdpOwner {
+struct SocketOwner {
     pid: u32,
     started: i64,
     endpoint: u64,
@@ -244,11 +244,11 @@ fn identity_for(
     if !matches!(decision.kind, Kind::Selected | Kind::Unselected) {
         return None;
     }
-    let udp_owner = if let Some(key) = decision.process {
+    let socket_owner = if let Some(key) = decision.process {
         if read_key(key.pid) != Some(key) {
             return None;
         }
-        Some(UdpOwner {
+        Some(SocketOwner {
             pid: key.pid,
             started: key.started,
             endpoint: decision.udp_bound,
@@ -261,13 +261,13 @@ fn identity_for(
             mask: zero.to_owned(),
             origin: None,
             application_proof: None,
-            udp_owner,
+            socket_owner,
         }),
         Kind::Selected if decision.process.is_some() => decision.mask.map(|mask| Identity {
             mask: format!("{mask:0>width$}", width = zero.len()),
             origin: None,
             application_proof: decision.application_proof,
-            udp_owner,
+            socket_owner,
         }),
         _ => None,
     }
@@ -395,7 +395,7 @@ impl State {
                     mask: mask.clone(),
                     origin: None,
                     application_proof: None,
-                    udp_owner: None,
+                    socket_owner: None,
                 }),
                 None => LocalOwnership::Ambiguous,
             };
@@ -430,7 +430,7 @@ impl State {
                 mask: self.zero.clone(),
                 origin: Some(origin),
                 application_proof: None,
-                udp_owner: None,
+                socket_owner: None,
             }));
         }
         self.nat_changed.notify_one();
@@ -497,9 +497,6 @@ impl State {
                         }
                     };
                     if let Some(mut identity) = identity {
-                        if flow.protocol != 17 {
-                            identity.udp_owner = None;
-                        }
                         let mut payload = Vec::new();
                         serde_json::to_writer(
                             &mut payload,
@@ -1202,9 +1199,7 @@ async fn serve(
         })?;
         if !query.include_application_proof {
             result.application_proof = None;
-        }
-        if flow.protocol != 17 || !query.include_application_proof {
-            result.udp_owner = None;
+            result.socket_owner = None;
         }
         let mut response = serde_json::to_vec(&result)?;
         // Keep diagnostics within both the private reply and Xray log readers.
@@ -1865,20 +1860,24 @@ mod tests {
             if tcp {
                 if index == 2 {
                     assert_eq!(reply["payload"]["identity"]["mask"], "0");
-                    assert!(reply["payload"]["identity"].get("udpOwner").is_none());
+                    assert_eq!(reply["payload"]["identity"]["socketOwner"]["pid"], key.pid);
+                    assert_eq!(
+                        reply["payload"]["identity"]["socketOwner"]["started"],
+                        key.started
+                    );
                 } else {
                     assert_eq!(reply["payload"]["pending"], true);
                     assert!(reply["payload"].get("identity").is_none());
                 }
                 continue;
             }
-            assert_eq!(reply["payload"]["identity"]["udpOwner"]["pid"], key.pid);
+            assert_eq!(reply["payload"]["identity"]["socketOwner"]["pid"], key.pid);
             assert_eq!(
-                reply["payload"]["identity"]["udpOwner"]["endpoint"],
+                reply["payload"]["identity"]["socketOwner"]["endpoint"],
                 1234567
             );
             assert_eq!(
-                reply["payload"]["identity"]["udpOwner"]["started"],
+                reply["payload"]["identity"]["socketOwner"]["started"],
                 key.started
             );
         }

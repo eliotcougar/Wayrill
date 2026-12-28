@@ -261,12 +261,13 @@ func TestWayrillMixedAliasQueuesKeepOrderAndBudget(t *testing.T) {
 	peer := net.UDPDestination(net.LocalHostIP, 53)
 	bulk := net.UDPDestination(net.LocalHostIP, 5000)
 	now := time.Now()
-	backlog.afterTurn(q, peer, now)
-	backlog.afterTurn(q, bulk, now)
+	sent := &buf.Buffer{UDP: &peer}
+	backlog.afterTurn(q, sent, now)
+	backlog.afterTurn(q, &buf.Buffer{UDP: &bulk}, now)
 	pop(53, 3)
 	backlog.reset(q, &peer) // lost ownership before a pacing turn
 	push(53, 7)
-	if n := backlog.afterTurn(q, peer, now.Add(time.Second)); n != 0 || q.lanes.aging[background].marked == 0 {
+	if n := backlog.afterTurn(q, sent, now.Add(time.Second)); n != 0 || q.lanes.aging[background].marked == 0 {
 		t.Fatal("stale packet reset the wrong queue")
 	}
 	q.limit = q.queued()

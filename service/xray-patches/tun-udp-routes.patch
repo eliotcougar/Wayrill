@@ -148,7 +148,7 @@ index daffed6..cc1f103 100644
  // Inbound is the metadata of an inbound connection.
  type Inbound struct {
  	WayrillApplicationProof string
-+	WayrillUDPOwner         WayrillUDPOwner
++	WayrillSocketOwner      WayrillSocketOwner
  	WayrillShared           bool
  	// Source address of the inbound connection.
  	Source net.Destination
@@ -170,7 +170,7 @@ index 0000000..e3b5290
 +
 +// The native attribution worker verifies the owning process before reporting
 +// this identity. Endpoint is the kernel socket identity when available.
-+type WayrillUDPOwner struct {
++type WayrillSocketOwner struct {
 +	PID      uint32
 +	Started  int64
 +	Endpoint uint64

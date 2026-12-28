@@ -52,7 +52,7 @@ type udpTestDelivery struct {
 	tag, payload, proof string
 	destination, target net.Destination
 	association         uint64
-	owner               session.WayrillUDPOwner
+	owner               session.WayrillSocketOwner
 }
 
 type udpTestOutbound struct {
@@ -79,7 +79,7 @@ func (h *udpTestOutbound) Dispatch(ctx context.Context, link *transport.Link) {
 		packets, err := link.Reader.ReadMultiBuffer()
 		for _, packet := range packets {
 			h.deliveries <- udpTestDelivery{h.tag, string(packet.Bytes()), inbound.WayrillApplicationProof,
-				*packet.UDP, target, id, inbound.WayrillUDPOwner}
+				*packet.UDP, target, id, inbound.WayrillSocketOwner}
 			packet.Release()
 		}
 		if err != nil {
@@ -117,7 +117,7 @@ func TestWayrillUDPDirectKeepsSocketWhenAliasesAreEvicted(t *testing.T) {
 					return windows.ERROR_BUFFER_OVERFLOW
 				}
 				if string(payload) == "reply" {
-					replies <- udpFlowKey{src, dst}
+					replies <- udpFlowKey{src: src, dst: dst}
 				}
 				return nil
 			})
@@ -143,7 +143,7 @@ func TestWayrillUDPDirectKeepsSocketWhenAliasesAreEvicted(t *testing.T) {
 				}
 				select {
 				case reply := <-replies:
-					if reply != (udpFlowKey{target, source}) {
+					if reply != (udpFlowKey{src: target, dst: source}) {
 						t.Fatalf("reply for %v had endpoints %+v", target, reply)
 					}
 				case <-time.After(3 * time.Second):
@@ -180,11 +180,11 @@ func TestWayrillUDPDirectKeepsSocketWhenAliasesAreEvicted(t *testing.T) {
 
 			// Saturate the alias cache without opening thousands of real sockets.
 			flows.mu.Lock()
-			active := flows.flows[udpFlowKey{src, primary}]
-			key := udpFlowKey{src, alias}
+			active := flows.flows[udpFlowKey{src: src, dst: primary}]
+			key := udpFlowKey{src: src, dst: alias}
 			otherAddr := net.ParseAddress("192.0.2.1")
 			for i := range wayrillUDPAliasLimit {
-				flows.addAliasLocked(udpFlowKey{src, net.UDPDestination(otherAddr, net.Port(i+1))}, active, wayrillUDPBinding{})
+				flows.addAliasLocked(udpFlowKey{src: src, dst: net.UDPDestination(otherAddr, net.Port(i+1))}, active, wayrillUDPBinding{})
 			}
 			evicted := flows.aliases[key] == nil
 			flows.mu.Unlock()
@@ -233,7 +233,7 @@ func TestWayrillUDPDequeueRequiresCurrentDestinationOwnership(t *testing.T) {
 			conn := &udpConn{
 				handler: &udpConnectionHandler{wayrill: flows},
 				src:     src, dst: primary, queue: newPacketQueue(4),
-				wayrill: &wayrillUDPFlow{key: udpFlowKey{src, primary}},
+				wayrill: &wayrillUDPFlow{key: udpFlowKey{src: src, dst: primary}},
 			}
 			flows.flows[conn.wayrill.key] = conn
 			until := time.Now().Add(-time.Second)
@@ -247,7 +247,7 @@ func TestWayrillUDPDequeueRequiresCurrentDestinationOwnership(t *testing.T) {
 				conn.wayrill.bandwidth = &bandwidthFlow{meta: m, ctx: t.Context(), level: normal}
 				until = time.Now().Add(20 * time.Millisecond)
 			}
-			flows.addAliasLocked(udpFlowKey{src, alias}, conn, wayrillUDPBinding{until: until})
+			flows.addAliasLocked(udpFlowKey{src: src, dst: alias}, conn, wayrillUDPBinding{until: until})
 			for _, destination := range []net.Destination{alias, alias, alias, primary} {
 				b := buf.FromBytes([]byte("packet"))
 				b.UDP = &destination
@@ -285,11 +285,11 @@ func TestWayrillUDPForwardedReplyExpiryAndAccounting(t *testing.T) {
 	})
 	h.wayrill = flows
 	downlink, unverified, full := new(stats.Counter), new(stats.Counter), new(stats.Counter)
-	flow := &wayrillUDPFlow{key: udpFlowKey{src, primary}, binding: wayrillUDPBinding{user: "wr-nat", until: time.Now().Add(time.Minute)},
+	flow := &wayrillUDPFlow{key: udpFlowKey{src: src, dst: primary}, binding: wayrillUDPBinding{user: "wr-nat", until: time.Now().Add(time.Minute)},
 		replies: &wayrillUDPReplyStats{downlink, unverified, full}}
 	conn := &udpConn{handler: h, src: src, dst: primary, queue: newPacketQueue(10), wayrill: flow}
 	flows.flows[flow.key] = conn
-	key := udpFlowKey{src, peer}
+	key := udpFlowKey{src: src, dst: peer}
 	flows.addAliasLocked(key, conn, flow.binding)
 	entry := flows.aliases[key]
 	reply := func() error {
@@ -590,7 +590,7 @@ func TestWayrillUDPDispatchUsesAttributedRoute(t *testing.T) {
 				}
 				reply := map[string]any{
 					"mask": "01", "applicationProof": json.RawMessage(proof),
-					"udpOwner": session.WayrillUDPOwner{PID: 42, Started: 123, Endpoint: 246},
+					"socketOwner": session.WayrillSocketOwner{PID: 42, Started: 123, Endpoint: 246},
 				}
 				switch port {
 				case 53:
@@ -600,14 +600,14 @@ func TestWayrillUDPDispatchUsesAttributedRoute(t *testing.T) {
 					if replaceDNSOwner.Load() {
 						reply["mask"] = "00"
 						delete(reply, "applicationProof")
-						reply["udpOwner"] = session.WayrillUDPOwner{PID: 43, Started: 125, Endpoint: 248}
+						reply["socketOwner"] = session.WayrillSocketOwner{PID: 43, Started: 125, Endpoint: 248}
 					}
 				case 445:
-					reply["udpOwner"] = session.WayrillUDPOwner{PID: 42, Started: 124, Endpoint: 247}
+					reply["socketOwner"] = session.WayrillSocketOwner{PID: 42, Started: 124, Endpoint: 247}
 				case 446, 447:
 					reply["mask"] = "00"
 					delete(reply, "applicationProof")
-					delete(reply, "udpOwner")
+					delete(reply, "socketOwner")
 					origin := "192.168.137.10"
 					if port == 447 && replaceNATAlias.Load() {
 						origin = "192.168.137.11"
@@ -616,7 +616,7 @@ func TestWayrillUDPDispatchUsesAttributedRoute(t *testing.T) {
 				case 448, 449:
 					reply["mask"] = "02"
 					delete(reply, "applicationProof")
-					delete(reply, "udpOwner")
+					delete(reply, "socketOwner")
 				}
 				_ = writeWayrillTestResponse(conn, responseAuth, map[string]any{"index": i, "identity": reply})
 			}
@@ -736,9 +736,9 @@ func TestWayrillUDPDispatchUsesAttributedRoute(t *testing.T) {
 	// Exercise a late cleanup response. The second route has since
 	// acquired an alias, and the third has renewed its binding.
 	flows.mu.Lock()
-	idle := flows.flows[udpFlowKey{src, a.destination}]
-	cone := flows.flows[udpFlowKey{src, direct.destination}]
-	renewed := flows.flows[udpFlowKey{src, child.destination}]
+	idle := flows.flows[udpFlowKey{src: src, dst: a.destination}]
+	cone := flows.flows[udpFlowKey{src: src, dst: direct.destination}]
+	renewed := flows.flows[udpFlowKey{src: src, dst: child.destination}]
 	idle.wayrill.binding.until = time.Now().Add(-time.Second)
 	cone.wayrill.binding.until = idle.wayrill.binding.until
 	renewed.wayrill.binding.until = time.Now().Add(time.Second)
@@ -754,7 +754,7 @@ func TestWayrillUDPDispatchUsesAttributedRoute(t *testing.T) {
 	}
 	replaceNATAlias.Store(true)
 	flows.mu.Lock()
-	alias := flows.aliases[udpFlowKey{src, natAlias.destination}].Value.(*wayrillUDPAlias)
+	alias := flows.aliases[udpFlowKey{src: src, dst: natAlias.destination}].Value.(*wayrillUDPAlias)
 	alias.binding.until = time.Now().Add(-time.Second)
 	flows.mu.Unlock()
 	late := buf.FromBytes([]byte("reply to previous NAT origin"))
@@ -768,7 +768,7 @@ func TestWayrillUDPDispatchUsesAttributedRoute(t *testing.T) {
 	if rebound := deliver(447, "nat", ""); rebound.association == natPrimary.association {
 		t.Fatal("a different NAT origin reused the previous route's socket")
 	}
-	key := udpFlowKey{src, child.destination}
+	key := udpFlowKey{src: src, dst: child.destination}
 	expireDNSOwner := func() *udpConn {
 		flows.mu.Lock()
 		defer flows.mu.Unlock()

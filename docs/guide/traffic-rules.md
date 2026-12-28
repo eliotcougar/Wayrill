@@ -49,6 +49,32 @@ rule without changing the first filter's decision. An explicit match-all
 rule counts as a match. Use **Unmatched traffic** when you want IP rules to
 get a second chance.
 
+## Match BitTorrent peers
+
+Enable traffic inspection on the TUN adapter and use `bittorrent` in
+**Detected protocols**. Leave the application condition empty to cover all
+clients. Wayrill recognizes the plain TCP handshake and µTP connection
+requests even when a DHT query reached the same endpoint first.
+Subsequent µTP packets follow the peer route by connection ID, so the
+same UDP socket can still carry DHT traffic separately. On a live rule
+reload, Wayrill can recognize a continuing stream for up to 10 seconds
+while it rechecks the sender and selects a new route.
+
+Encrypted TCP recognition is best effort. Wayrill looks for an encrypted
+peer handshake and a recent signal from the same Windows process to the
+same IP and port. A µTP connection attempt or a DHT `get_peers` or
+`announce_peer` query counts for 10 seconds. This lets Wayrill recognize
+a TCP retry when UDP is blocked, even with DHT off.
+
+A peer address returned by another DHT node doesn't count. An encrypted
+TCP-only connection without a recent query can go unrecognized, as can
+traffic from a shared device whose process Wayrill can't identify.
+
+DHT follows ordinary routing. Give known tracker and web seed endpoints
+explicit rules if needed. For strict routing, add an application fallback
+below the peer rule. Check results in the Traffic log. The routing
+playground cannot reproduce a sequence of packets.
+
 ## Test a rule before relying on it
 
 Suppose a browser should go Direct for an intranet domain and use a proxy elsewhere. Put the domain exception above the broad browser rule. If the rule should apply **only** when both the browser and the domain match, choose **AND**. With **OR**, all destinations visited by that browser and visits to the domain from any app can match.

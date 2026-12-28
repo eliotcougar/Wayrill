@@ -164,6 +164,7 @@ try {
         $taskPin.build.tunUdpRoutesPatch = $taskPin.build.tunUdpRoutesPatchSha256
         $taskPin.build.tunTcpLifetimePatch = $taskPin.build.tunTcpLifetimePatchSha256
         $taskPin.build.tunPriorityPatch = $taskPin.build.tunPriorityPatchSha256
+        $taskPin.build.tunBitTorrentPatch = $taskPin.build.tunBitTorrentPatchSha256
     })
     # UDP initializes the flow table next to the ICMP hook in NewStack.
     # Install the fatal-read callback against that final context.

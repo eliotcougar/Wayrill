@@ -1,0 +1,151 @@
+diff --git a/app/dispatcher/default.go b/app/dispatcher/default.go
+--- a/app/dispatcher/default.go
++++ b/app/dispatcher/default.go
+@@ -12,6 +12,7 @@ import (
+ 	"github.com/xtls/xray-core/common/log"
+ 	"github.com/xtls/xray-core/common/net"
+ 	"github.com/xtls/xray-core/common/protocol"
++	"github.com/xtls/xray-core/common/protocol/bittorrent"
+ 	"github.com/xtls/xray-core/common/session"
+ 	"github.com/xtls/xray-core/common/xudp"
+ 	"github.com/xtls/xray-core/core"
+@@ -389,9 +390,6 @@ func (d *DefaultDispatcher) DispatchLink(ctx context.Context, destination net.De
+ }
+ 
+ func sniffer(ctx context.Context, cReader *cachedReader, metadataOnly bool, network net.Network) (SniffResult, error) {
+-	payload := buf.NewWithSize(32767)
+-	defer payload.Release()
+-
+ 	sniffer := NewSniffer(ctx)
+ 
+ 	metaresult, metadataErr := sniffer.SniffMetadata(ctx)
+@@ -401,6 +399,23 @@ func sniffer(ctx context.Context, cReader *cachedReader, metadataOnly bool, netw
+ 	}
+ 
+ 	contentResult, contentErr := func() (SniffResult, error) {
++		if udp := session.WayrillUDPDispatchFromContext(ctx); udp != nil {
++			// Only the TUN sees complete datagram boundaries and knows
++			// whether a data packet belongs to an established uTP stream.
++			if udp.UTP {
++				return &bittorrent.SniffHeader{}, nil
++			}
++			// QUIC is the only remaining UDP content sniffer. Check its
++			// long header before allocating or copying a full sniff buffer.
++			var first [1]byte
++			if n, err := udp.Peek(first[:], 1, 0); err != nil {
++				return nil, err
++			} else if n == 0 || first[0]&0xc0 != 0xc0 {
++				return nil, errUnknownContent
++			}
++		}
++		payload := buf.NewWithSize(32767)
++		defer payload.Release()
+ 		cacheDeadline := 200 * time.Millisecond
+ 		totalAttempt := 0
+ 		for {
+diff --git a/app/dispatcher/sniffer.go b/app/dispatcher/sniffer.go
+--- a/app/dispatcher/sniffer.go
++++ b/app/dispatcher/sniffer.go
+@@ -11,6 +11,7 @@ import (
+ 	"github.com/xtls/xray-core/common/protocol/http"
+ 	"github.com/xtls/xray-core/common/protocol/quic"
+ 	"github.com/xtls/xray-core/common/protocol/tls"
++	"github.com/xtls/xray-core/common/session"
+ )
+ 
+ type SniffResult interface {
+@@ -40,7 +41,13 @@ func NewSniffer(ctx context.Context) *Sniffer {
+ 			{func(c context.Context, b []byte) (SniffResult, error) { return tls.SniffTLS(b) }, false, net.Network_TCP},
+ 			{func(c context.Context, b []byte) (SniffResult, error) { return bittorrent.SniffBittorrent(b) }, false, net.Network_TCP},
+ 			{func(c context.Context, b []byte) (SniffResult, error) { return quic.SniffQUIC(b) }, false, net.Network_UDP},
+-			{func(c context.Context, b []byte) (SniffResult, error) { return bittorrent.SniffUTP(b) }, false, net.Network_UDP},
++			{func(c context.Context, b []byte) (SniffResult, error) {
++				// Multiple short datagrams must not combine into a uTP SYN.
++				if session.WayrillUDPDispatchFromContext(c) != nil {
++					return nil, errUnknownContent
++				}
++				return bittorrent.SniffUTP(b)
++			}, false, net.Network_UDP},
+ 		},
+ 	}
+ 	if sniffer, err := newFakeDNSSniffer(ctx); err == nil {
+@@ -77,6 +84,20 @@ func (s *Sniffer) Sniff(c context.Context, payload []byte, network net.Network)
+ 		}
+ 	}
+ 
++	// A verified peer may need several short reads before the opening
++	// is complete. Always give pending native protocols precedence.
++	if network == net.Network_TCP {
++		if in := session.InboundFromContext(c); in != nil && in.WayrillPeer != nil {
++			match, err := in.WayrillPeer.SniffPeer(c, payload)
++			if err != nil {
++				return nil, err
++			}
++			if match && len(pendingSniffer) == 0 {
++				return &bittorrent.SniffHeader{}, nil
++			}
++		}
++	}
++
+ 	if len(pendingSniffer) > 0 {
+ 		s.sniffer = pendingSniffer
+ 		return nil, common.ErrNoClue
+diff --git a/common/session/wayrill_udp.go b/common/session/wayrill_udp.go
+--- a/common/session/wayrill_udp.go
++++ b/common/session/wayrill_udp.go
+@@ -16,6 +16,7 @@ type WayrillSocketOwner struct {
+ }
+ 
+ type WayrillUDPDispatch struct {
++	UTP       bool
+ 	Peek      func([]byte, int, time.Duration) (int, error)
+ 	Settle    func(context.Context, string, bool) bool
+ 	OuterRule *string
+diff --git a/common/session/session.go b/common/session/session.go
+--- a/common/session/session.go
++++ b/common/session/session.go
+@@ -37,6 +37,9 @@ func ExportIDToError(ctx context.Context) errors.ExportOption {
+ type Inbound struct {
+ 	WayrillApplicationProof string
+ 	WayrillSocketOwner      WayrillSocketOwner
++	WayrillPeer             interface {
++		SniffPeer(context.Context, []byte) (bool, error)
++	}
+ 	WayrillShared           bool
+ 	// Source address of the inbound connection.
+ 	Source net.Destination
+diff --git a/proxy/tun/handler.go b/proxy/tun/handler.go
+--- a/proxy/tun/handler.go
++++ b/proxy/tun/handler.go
+@@ -103,6 +103,9 @@ func (t *Handler) Init(ctx context.Context, pm policy.Manager, dispatcher routin
+ 	t.metadata = metadata
+ 	if content := session.ContentFromContext(ctx); content != nil {
+ 		t.sniffingRequest = content.SniffingRequest
++		if t.sniffingRequest.Enabled && !t.sniffingRequest.MetadataOnly {
++			t.metadata.peers = new(peerIndex)
++		}
+ 	}
+ 
+ 	t.ctx = core.ToBackgroundDetachedContext(ctx)
+@@ -248,6 +251,7 @@ func (t *Handler) HandleConnection(conn net.Conn, destination net.Destination) {
+ 		}
+ 		ctx = context.WithValue(ctx, wayrillUDPBatchKey{}, flows.attribution)
+ 		ctx = session.WithWayrillUDPDispatch(ctx, &session.WayrillUDPDispatch{
++			UTP:  udp.wayrill.key.utp != 0,
+ 			Peek: udp.queue.peekWayrillPackets,
+ 			Settle: func(ctx context.Context, rule string, shareable bool) bool {
+ 				setup.finish()
+@@ -275,6 +279,13 @@ func (t *Handler) HandleConnection(conn net.Conn, destination net.Destination) {
+ 		return
+ 	}
+ 	inbound.User.Email = email
++	if udp, ok := conn.(*udpConn); ok && udp.wayrill != nil {
++		if !udp.handler.wayrill.attributed(udp, &inbound) {
++			return
++		}
++	} else if t.metadata.peers != nil && inbound.WayrillSocketOwner.PID != 0 {
++		inbound.WayrillPeer = t.metadata.peers
++	}
+ 	setup, err = t.metadata.admit(ctx, &inbound, destination)
+ 	if err != nil {
+ 		return
