@@ -1,3 +1,95 @@
 .tun-adapter-heading {
   margin-top: 20px;
 }
+
+.app-dialog.ics-editor {
+  width: min(660px, calc(100vw - 32px));
+  max-height: calc(100vh - 32px);
+}
+.ics-editor .dialog-body,
+.ics-sharing {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  align-content: start;
+  gap: var(--space-3);
+}
+.ics-editor .dialog-body {
+  padding: var(--space-4) var(--space-5) var(--space-3);
+}
+.ics-editor .dialog-footer .notice {
+  flex-basis: 100%;
+  margin: 0;
+}
+.ics-editor .form-row > .editor-field {
+  flex: 1 1 190px;
+}
+.ics-sharing {
+  gap: var(--space-2);
+  font-size: var(--control-text-size);
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+.ics-sharing :is(dl, dd, p, ul) {
+  margin: 0;
+}
+.ics-connection {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  gap: var(--space-3);
+}
+.ics-connection dl {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  gap: var(--space-1) var(--space-4);
+}
+.ics-connection dt {
+  color: var(--text-secondary);
+}
+.ics-connection dd {
+  font-weight: 500;
+}
+.ics-mappings {
+  padding-inline-start: var(--space-4);
+}
+.ics-editor .field-help {
+  font-size: 11px;
+  color: var(--text-secondary);
+}
+.ics-ipv6 > :not(label) {
+  margin: var(--space-1) 0 0;
+  margin-inline-start: calc(var(--choice-size) + var(--space-2));
+}
+.ics-options > details {
+  margin: 0;
+  padding-top: 0;
+  border-top: 1px solid var(--border);
+}
+.ics-options > details > summary {
+  min-height: var(--control-size);
+}
+.ics-options > details[open] {
+  padding-bottom: var(--space-3);
+}
+.ics-options .editor-field-grid,
+.ics-inspection {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 215px), 1fr));
+  gap: var(--space-3) var(--space-4);
+}
+.ics-inspection {
+  margin-top: var(--space-3);
+}
+.ics-options .editor-field-grid .editor-field,
+.ics-inspection .field {
+  margin-bottom: 0;
+}
+
+@media (max-width: 460px) {
+  .ics-connection dl {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .ics-editor .dialog-footer > button {
+    flex-grow: 1;
+  }
+}

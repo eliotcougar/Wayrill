@@ -1,4 +1,5 @@
 import { settingText } from '@wayrill/core/settings';
+import { RefreshCw } from 'lucide-react';
 import { useState } from 'react';
 import BandwidthLimits from './BandwidthLimits';
 import { bandwidthLimits } from '../graph/trafficPriority';
@@ -58,13 +59,13 @@ export function SharingRecovery({
   )
     return null;
   return (
-    <section>
+    <>
       {sharing.recoveryPending && (
         <p className="notice notice--error" role="alert">
           {sharing.lastError?.message || 'Sharing recovery needs attention.'}
         </p>
       )}
-      <div className="action-row field-action-row">
+      <div className="action-row">
         {(sharing.recoveryPending || sharing.source === 'remembered') && (
           <button
             className="secondary-button"
@@ -83,7 +84,7 @@ export function SharingRecovery({
           {error}
         </p>
       )}
-    </section>
+    </>
   );
 }
 
@@ -103,7 +104,7 @@ export default function IcsEditor({
   const sharing = useInternetSharing(node.id);
   const [error, setError] = useState('');
   const value = sharing.value;
-  const connected = graph.edges.some((e) => e.source === node.id && e.sourceHandle === 'traffic');
+  const traffic = graph.edges.find((e) => e.source === node.id && e.sourceHandle === 'traffic');
   const fields = getDefinition('ics-tun').fields.filter((f) =>
     ['sniffing', 'sniffHttp', 'sniffTls', 'sniffQuic', 'routeOnly', 'metadataOnly'].includes(f.key),
   );
@@ -171,9 +172,15 @@ export default function IcsEditor({
   return (
     <Dialog
       title="ICS TUN"
+      className="ics-editor dialog--compact"
       onClose={onClose}
       footer={
         <>
+          {error && (
+            <p className="notice notice--error" role="alert">
+              {error}
+            </p>
+          )}
           <button
             className="primary-button"
             disabled={!draft.label.trim() || sharing.busy || !canUseSharing(value)}
@@ -183,7 +190,7 @@ export default function IcsEditor({
               ? value?.source === 'remembered'
                 ? 'Use saved sharing'
                 : 'Use detected sharing'
-              : connected
+              : traffic
                 ? 'Apply changes'
                 : 'Connect to upstream'}
           </button>
@@ -200,209 +207,230 @@ export default function IcsEditor({
         </>
       }
     >
-      <label className="editor-field">
-        <span>Name</span>
-        <input
-          value={typeof adapterName === 'string' ? adapterName : ''}
-          placeholder={DEFAULT_ICS_ADAPTER_NAME}
-          maxLength={100}
-          onChange={(e) =>
-            setDraft({
-              ...draft,
-              settings: {
-                ...draft.settings,
-                json: JSON.stringify(
-                  setNative(
-                    raw,
-                    'settings',
-                    setNative(settings, 'name', e.target.value || undefined),
-                  ),
-                  null,
-                  2,
-                ),
-              },
-            })
-          }
-        />
-      </label>
-      <div className="action-row field-action-row">
-        <p>
-          {sharing.busy
-            ? 'Inspecting Windows sharing…'
-            : value?.pair
-              ? `${value.source === 'remembered' ? 'Saved sharing: ' : ''}${value.pair.public.name} → ${value.pair.private.name}`
-              : sharing.error
-                ? 'Windows sharing is unknown.'
-                : 'No Windows Internet sharing detected.'}
-        </p>
-        <button className="secondary-button" disabled={sharing.busy} onClick={sharing.refresh}>
-          Refresh
-        </button>
-      </div>
-      {(sharing.error || value?.problem) && (
-        <p className="notice notice--error" role="alert">
-          {sharing.error || value?.problem}
-        </p>
-      )}
-      {value?.connections.some((c) => c.role !== null && c.portMappings?.length) && (
-        <ul className="field-message">
-          {value.connections
-            .filter((c) => c.role !== null)
-            .flatMap((c) =>
-              (c.portMappings ?? []).map((m, index) => (
-                <li key={`${c.id}-${index}`}>
-                  <strong>
-                    {c.name}:{' '}
-                    {m.protocol === 6
-                      ? 'TCP'
-                      : m.protocol === 17
-                        ? 'UDP'
-                        : `Protocol ${m.protocol}`}{' '}
-                    {m.externalPort}
-                  </strong>
-                  {' → '}
-                  {m.targetName || m.target}:{m.internalPort} · {m.name}
-                </li>
-              )),
-            )}
-        </ul>
-      )}
-      {value?.source === 'remembered' && !value.managed && !value.recoveryPending && (
-        <p className="field-message">
-          Windows sharing is off. Start ICS TUN to use the saved pair, or keep it off for host TUN
-          only.
-        </p>
-      )}
-      {value && <SharingRecovery sharing={value} refresh={sharing.refresh} />}
-      {value?.managed && !value.recoveryPending && (
-        <SharingHealth key={value.version} disabled={sharing.busy} />
-      )}
-      {value?.ipv6Forwarding && (
-        <p className="field-message">
-          Host TUN manages IPv6 forwarding on {value.ipv6Forwarding.upstream}. Stop restores its
-          original setting.
-        </p>
-      )}
-      <label className="editor-field">
-        <span>Traffic priority for shared devices</span>
-        <select
-          value={settingText(draft.settings, 'trafficPriority', 'normal')}
-          onChange={(e) =>
-            setDraft({ ...draft, settings: { ...draft.settings, trafficPriority: e.target.value } })
-          }
-        >
-          <option value="high">High</option>
-          <option value="normal">Normal</option>
-          <option value="background">Background</option>
-        </select>
-      </label>
-      <BandwidthLimits
-        settings={draft.settings}
-        onChange={(settings) => setDraft({ ...draft, settings })}
-      />
-      <label className="check-control">
-        <input
-          type="checkbox"
-          checked={draft.settings.shareIpv6 === true}
-          onChange={(e) =>
-            setDraft({ ...draft, settings: { ...draft.settings, shareIpv6: e.target.checked } })
-          }
-        />
-        Share IPv6 with clients
-      </label>
-      {draft.settings.shareIpv6 === true && (
-        <>
-          <p className="field-message">
-            Clients use automatic IPv6 addressing and the existing DHCP DNS settings.
-          </p>
-          {value?.ipv6Clients && (
-            <p className="field-message">
-              {value.ipv6Clients.private} · {value.ipv6Clients.prefix}
-            </p>
-          )}
-          {!sharedIpv6Ready(graph) && (
-            <button
-              type="button"
-              className="secondary-button"
-              disabled={sharing.busy || !canUseSharing(value)}
-              onClick={() => apply(true, true)}
-            >
-              Set up host IPv6
-            </button>
-          )}
-        </>
-      )}
-      <p className="field-message">Stop restores native sharing while this node is enabled.</p>
-      {connected ? (
-        <p className="field-message">
-          Traffic →{' '}
-          {graph.nodes.find(
-            (n) =>
-              n.id ===
-              graph.edges.find((e) => e.source === node.id && e.sourceHandle === 'traffic')?.target,
-          )?.data.label || 'Missing destination'}
-        </p>
-      ) : (
-        <label className="check-control">
-          <input
-            type="checkbox"
-            checked={filtered}
-            onChange={(e) => setFiltered(e.target.checked)}
-          />
-          Add traffic filter
-        </label>
-      )}
-      <p className="field-message">
-        Route by destination, port or detected protocol. Per-client and host process rules are
-        unsupported. Gateway DNS uses this PC’s resolver.
-      </p>
-      <details className="editor-advanced">
-        <summary>Adapter addresses</summary>
+      <div className="form-row">
         <label className="editor-field">
-          <span>Adapter addresses (CIDR)</span>
-          <textarea
-            rows={2}
-            aria-label="Adapter addresses (CIDR)"
-            value={gatewayText}
-            spellCheck={false}
-            onChange={(event) => setGateways(event.target.value)}
-          />
-        </label>
-        <button
-          className="secondary-button"
-          type="button"
-          onClick={() => setGateways(DEFAULT_ICS_GATEWAY)}
-        >
-          Use default
-        </button>
-      </details>
-      {automaticFakeDns(graph) && <p className="field-help">FakeDNS name recovery · Automatic</p>}
-      <details className="editor-advanced">
-        <summary>Traffic inspection</summary>
-        {fields.map((field) => (
-          <InheritableSetting
-            key={field.key}
-            field={field}
-            idPrefix="ics"
-            issues={[]}
-            data={resolved}
-            defaults={graph.defaults}
-            value={resolved.settings[field.key]}
-            onChange={(v) => setDraft({ ...draft, ...overrideSetting(draft, field.key, v) })}
-            onReset={() =>
+          <span>Adapter name</span>
+          <input
+            value={typeof adapterName === 'string' ? adapterName : ''}
+            placeholder={DEFAULT_ICS_ADAPTER_NAME}
+            maxLength={100}
+            onChange={(e) =>
               setDraft({
                 ...draft,
-                ...resetNodeDefaults(draft, graph.defaults ?? factoryDefaults(), field.key),
+                settings: {
+                  ...draft.settings,
+                  json: JSON.stringify(
+                    setNative(
+                      raw,
+                      'settings',
+                      setNative(settings, 'name', e.target.value || undefined),
+                    ),
+                    null,
+                    2,
+                  ),
+                },
               })
             }
           />
-        ))}
-      </details>
-      {error && (
-        <p className="notice notice--error" role="alert">
-          {error}
-        </p>
-      )}
+        </label>
+        <label className="editor-field">
+          <span>Traffic priority for shared devices</span>
+          <select
+            value={settingText(draft.settings, 'trafficPriority', 'normal')}
+            onChange={(e) =>
+              setDraft({
+                ...draft,
+                settings: { ...draft.settings, trafficPriority: e.target.value },
+              })
+            }
+          >
+            <option value="high">High</option>
+            <option value="normal">Normal</option>
+            <option value="background">Background</option>
+          </select>
+        </label>
+      </div>
+      <section className="ics-sharing editor-panel editor-panel--subtle">
+        <div className="ics-connection">
+          <dl>
+            <dt>Network adapters</dt>
+            <dd>
+              {sharing.busy
+                ? 'Inspecting Windows sharing…'
+                : value?.pair
+                  ? `${value.source === 'remembered' ? 'Saved sharing: ' : ''}${value.pair.public.name} → ${value.pair.private.name}`
+                  : sharing.error
+                    ? 'Windows sharing is unknown.'
+                    : 'No Windows Internet sharing detected.'}
+            </dd>
+            {traffic && (
+              <>
+                <dt>Traffic destination</dt>
+                <dd>
+                  {graph.nodes.find((n) => n.id === traffic.target)?.data.label ||
+                    'Missing destination'}
+                </dd>
+              </>
+            )}
+          </dl>
+          <button
+            className="icon-button secondary-button"
+            title="Refresh Windows sharing"
+            aria-label="Refresh Windows sharing"
+            disabled={sharing.busy}
+            onClick={sharing.refresh}
+          >
+            <RefreshCw size={15} />
+          </button>
+        </div>
+        {(sharing.error || value?.problem) && (
+          <p className="notice notice--error" role="alert">
+            {sharing.error || value?.problem}
+          </p>
+        )}
+        {value?.connections.some((c) => c.role !== null && c.portMappings?.length) && (
+          <ul className="ics-mappings">
+            {value.connections
+              .filter((c) => c.role !== null)
+              .flatMap((c) =>
+                (c.portMappings ?? []).map((m, index) => (
+                  <li key={`${c.id}-${index}`}>
+                    <strong>
+                      {c.name}:{' '}
+                      {m.protocol === 6
+                        ? 'TCP'
+                        : m.protocol === 17
+                          ? 'UDP'
+                          : `Protocol ${m.protocol}`}{' '}
+                      {m.externalPort}
+                    </strong>
+                    {' → '}
+                    {m.targetName || m.target}:{m.internalPort} · {m.name}
+                  </li>
+                )),
+              )}
+          </ul>
+        )}
+        {value?.source === 'remembered' && !value.managed && !value.recoveryPending && (
+          <p className="field-help">
+            Windows sharing is off. Start ICS TUN to use the saved pair, or keep it off for host TUN
+            only.
+          </p>
+        )}
+        {value && <SharingRecovery sharing={value} refresh={sharing.refresh} />}
+        {!traffic && (
+          <label className="check-control check-control--compact">
+            <input
+              type="checkbox"
+              checked={filtered}
+              onChange={(e) => setFiltered(e.target.checked)}
+            />
+            Add traffic filter
+          </label>
+        )}
+        {value?.managed && (
+          <p className="field-help">Stop restores native sharing while this node is enabled.</p>
+        )}
+      </section>
+      <div className="ics-ipv6">
+        <label className="check-control check-control--compact">
+          <input
+            type="checkbox"
+            checked={draft.settings.shareIpv6 === true}
+            onChange={(e) =>
+              setDraft({ ...draft, settings: { ...draft.settings, shareIpv6: e.target.checked } })
+            }
+          />
+          Share IPv6 with clients
+        </label>
+        {value?.ipv6Forwarding && (
+          <p className="field-help">
+            Host TUN manages IPv6 forwarding on {value.ipv6Forwarding.upstream}. Stop restores its
+            original setting.
+          </p>
+        )}
+        {draft.settings.shareIpv6 === true && (
+          <>
+            <p className="field-help">
+              Clients use automatic IPv6 addressing and the existing DHCP DNS settings.
+            </p>
+            {value?.ipv6Clients && (
+              <p className="field-message">
+                {value.ipv6Clients.private} · {value.ipv6Clients.prefix}
+              </p>
+            )}
+            {!sharedIpv6Ready(graph) && (
+              <button
+                type="button"
+                className="secondary-button"
+                disabled={sharing.busy || !canUseSharing(value)}
+                onClick={() => apply(true, true)}
+              >
+                Set up host IPv6
+              </button>
+            )}
+          </>
+        )}
+      </div>
+      <div className="ics-options">
+        {value?.managed && !value.recoveryPending && (
+          <SharingHealth key={value.version} disabled={sharing.busy} />
+        )}
+        <BandwidthLimits
+          settings={draft.settings}
+          onChange={(settings) => setDraft({ ...draft, settings })}
+        />
+        <details className="editor-advanced">
+          <summary>Adapter addresses</summary>
+          <label className="editor-field">
+            <span>Adapter addresses (CIDR)</span>
+            <textarea
+              rows={2}
+              aria-label="Adapter addresses (CIDR)"
+              value={gatewayText}
+              spellCheck={false}
+              onChange={(event) => setGateways(event.target.value)}
+            />
+          </label>
+          <button
+            className="secondary-button"
+            type="button"
+            onClick={() => setGateways(DEFAULT_ICS_GATEWAY)}
+          >
+            Use default
+          </button>
+        </details>
+        <details className="editor-advanced">
+          <summary>Traffic inspection</summary>
+          <p className="field-help">
+            Route by destination, port or detected protocol. Per-client and host process rules are
+            unsupported. Gateway DNS uses this PC’s resolver.
+          </p>
+          {automaticFakeDns(graph) && (
+            <p className="field-help">FakeDNS name recovery · Automatic</p>
+          )}
+          <div className="ics-inspection">
+            {fields.map((field) => (
+              <InheritableSetting
+                key={field.key}
+                field={field}
+                idPrefix="ics"
+                issues={[]}
+                data={resolved}
+                defaults={graph.defaults}
+                value={resolved.settings[field.key]}
+                onChange={(v) => setDraft({ ...draft, ...overrideSetting(draft, field.key, v) })}
+                onReset={() =>
+                  setDraft({
+                    ...draft,
+                    ...resetNodeDefaults(draft, graph.defaults ?? factoryDefaults(), field.key),
+                  })
+                }
+              />
+            ))}
+          </div>
+        </details>
+      </div>
     </Dialog>
   );
 }

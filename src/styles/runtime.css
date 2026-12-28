@@ -80,14 +80,11 @@
   line-height: 1.5;
 }
 .sharing-links {
-  grid-template-columns: repeat(auto-fit, minmax(min(100%, 260px), 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 184px), 1fr));
 }
 .sharing-links > div {
+  align-content: start;
   gap: var(--space-1);
-  padding: var(--space-3);
-  border: 1px solid var(--border);
-  background: var(--surface-raised);
-  border-radius: var(--control-radius);
   font-variant-numeric: tabular-nums;
 }
 .sharing-checks,
@@ -99,7 +96,10 @@
 }
 .sharing-checks {
   flex-wrap: wrap;
-  column-gap: var(--space-4);
+  column-gap: var(--space-3);
+}
+.sharing-check svg {
+  flex-shrink: 0;
 }
 .sharing-check[data-ok='true'] svg {
   color: var(--success);
@@ -110,8 +110,18 @@
 .sharing-health [role='status']:empty {
   display: none;
 }
-.sharing-repair {
+.sharing-health .notice:last-child {
+  margin-bottom: 0;
+}
+.sharing-actions > :last-child {
   margin-inline-start: auto;
+}
+@media (max-width: 570px) {
+  .sharing-actions > button {
+    flex-grow: 1;
+    padding-inline: var(--space-2);
+    gap: var(--space-1);
+  }
 }
 .runtime-section {
   margin-top: 22px;

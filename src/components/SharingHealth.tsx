@@ -74,7 +74,7 @@ export default function SharingHealth({ disabled }: { disabled: boolean }) {
                 const link = health[key];
                 const count = sample?.[key];
                 return (
-                  <div key={key}>
+                  <div key={key} className="editor-panel editor-panel--subtle">
                     <strong>
                       {key === 'lan' ? 'LAN' : 'ICS TUN'} · {link.name}
                     </strong>
@@ -96,8 +96,10 @@ export default function SharingHealth({ disabled }: { disabled: boolean }) {
               <Check label="Protection" value={health.guard} ok="verified" failed="unverified" />
               <Check label="IPv4 route" value={health.route} ok="present" failed="missing" />
               <Check label="Gateway" value={health.gateway} ok="192.168.137.1" failed="missing" />
-              <Check label="DHCP" value={health.dhcp} ok="listening" failed="missing" />
-              <Check label="DNS" value={health.dns} ok="listening" failed="missing" />
+              <div className="sharing-checks">
+                <Check label="DHCP" value={health.dhcp} ok="listening" failed="missing" />
+                <Check label="DNS" value={health.dns} ok="listening" failed="missing" />
+              </div>
             </div>
           </>
         )}
@@ -143,7 +145,7 @@ export default function SharingHealth({ disabled }: { disabled: boolean }) {
           )}
         </div>
         {state.phase === 'ready' && (
-          <div className="action-row">
+          <div className="action-row sharing-actions">
             <button
               type="button"
               className="secondary-button"
@@ -164,7 +166,7 @@ export default function SharingHealth({ disabled }: { disabled: boolean }) {
             </button>
             <button
               type="button"
-              className="secondary-button sharing-repair"
+              className="secondary-button"
               disabled={disabled}
               onClick={() => start('repair')}
             >
