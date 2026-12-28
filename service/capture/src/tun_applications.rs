@@ -1773,12 +1773,11 @@ mod tests {
             .publish(Published::Observing(SocketTables::ALL, snapshot(12001, 0)))
             .unwrap();
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
-        let client = TcpStream::connect(listener.local_addr().unwrap())
+        let mut client = TcpStream::connect(listener.local_addr().unwrap())
             .await
             .unwrap();
         let (stop, stopping) = watch::channel(false);
         let server = tokio::spawn(accept_loop(listener, state.clone(), stopping));
-        let mut reader = BufReader::new(client);
         let payload = serde_json::json!({
             "firstPass": first_pass,
             "checkClosed": mode == BatchMode::CheckClosed,
@@ -1804,9 +1803,9 @@ mod tests {
         });
         let frame = format!("{request}\n");
         let (first, rest) = frame.as_bytes().split_at(frame.len() / 2);
-        reader.get_mut().write_all(first).await.unwrap();
+        client.write_all(first).await.unwrap();
         tokio::task::yield_now().await;
-        reader.get_mut().write_all(rest).await.unwrap();
+        client.write_all(rest).await.unwrap();
         tokio::time::timeout(Duration::from_secs(1), state.ownership_changed.notified())
             .await
             .unwrap();
@@ -1824,66 +1823,47 @@ mod tests {
                 snapshot(12002, clock::milliseconds() + 1),
             ))
             .unwrap();
+        // The fixture knows every valid reply. Check the authenticated wire
+        // bytes directly, bounding each read by the expected frame size.
+        let mut expect_reply = async |payload: &str| {
+            let auth = hex(&hmac_sha256(
+                &authentication_key,
+                RESPONSE_AUTH_DOMAIN,
+                &[&nonce, &request_auth, payload.as_bytes()],
+            ));
+            let expected = format!("{{\"payload\":{payload},\"auth\":\"{auth}\"}}\n");
+            let mut actual = vec![0; expected.len()];
+            tokio::time::timeout(Duration::from_millis(500), client.read_exact(&mut actual))
+                .await
+                .expect("verified replies must not wait for an unresolved owner")
+                .unwrap();
+            assert_eq!(actual, expected.as_bytes());
+        };
         if mode == BatchMode::CheckClosed {
-            let mut line = String::new();
-            reader.read_line(&mut line).await.unwrap();
-            let response: serde_json::Value = serde_json::from_str(&line).unwrap();
-            assert_eq!(response["payload"], serde_json::json!([1]));
-            stop.send(true).unwrap();
-            server.await.unwrap().unwrap();
-            return;
-        }
-        if first_pass {
-            let mut line = String::new();
-            reader.read_line(&mut line).await.unwrap();
-            assert_eq!(
-                serde_json::from_str::<serde_json::Value>(&line).unwrap(),
-                serde_json::json!({
-                    "payload":{"index":1, "pending":true},
-                    "auth": hex(&hmac_sha256(
-                        &authentication_key,
-                        RESPONSE_AUTH_DOMAIN,
-                        &[&nonce, &request_auth, br#"{"index":1,"pending":true}"#]
-                    ))
-                })
+            expect_reply("[1]").await;
+        } else {
+            if first_pass {
+                expect_reply(r#"{"index":1,"pending":true}"#).await;
+            }
+            let endpoint = if tcp { 0 } else { 1234567 };
+            let owner = format!(
+                r#"{{"pid":{},"started":{},"endpoint":{endpoint}}}"#,
+                key.pid, key.started
             );
+            let identity = format!(r#"{{"mask":"0","socketOwner":{owner}}}"#);
+            expect_reply(&format!(r#"{{"index":2,"identity":{identity}}}"#)).await;
+            if tcp {
+                expect_reply(r#"{"index":3,"pending":true}"#).await;
+            } else {
+                expect_reply(&format!(r#"{{"index":3,"identity":{identity}}}"#)).await;
+            }
         }
-        for index in [2, 3] {
-            let mut line = String::new();
-            tokio::time::timeout(Duration::from_millis(500), reader.read_line(&mut line))
+        if mode != BatchMode::Retry {
+            let count = tokio::time::timeout(Duration::from_secs(1), client.read(&mut [0]))
                 .await
                 .unwrap()
                 .unwrap();
-            let reply: serde_json::Value = serde_json::from_str(&line).unwrap();
-            assert_eq!(reply["auth"].as_str().map(str::len), Some(64));
-            assert_eq!(reply["payload"]["index"], index);
-            if tcp {
-                if index == 2 {
-                    assert_eq!(reply["payload"]["identity"]["mask"], "0");
-                    assert_eq!(reply["payload"]["identity"]["socketOwner"]["pid"], key.pid);
-                    assert_eq!(
-                        reply["payload"]["identity"]["socketOwner"]["started"],
-                        key.started
-                    );
-                } else {
-                    assert_eq!(reply["payload"]["pending"], true);
-                    assert!(reply["payload"].get("identity").is_none());
-                }
-                continue;
-            }
-            assert_eq!(reply["payload"]["identity"]["socketOwner"]["pid"], key.pid);
-            assert_eq!(
-                reply["payload"]["identity"]["socketOwner"]["endpoint"],
-                1234567
-            );
-            assert_eq!(
-                reply["payload"]["identity"]["socketOwner"]["started"],
-                key.started
-            );
-        }
-        if first_pass {
-            let mut line = String::new();
-            assert_eq!(reader.read_line(&mut line).await.unwrap(), 0);
+            assert_eq!(count, 0, "unexpected trailing batch response");
         }
         stop.send(true).unwrap();
         server.await.unwrap().unwrap();
