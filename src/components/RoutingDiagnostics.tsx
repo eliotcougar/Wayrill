@@ -11,6 +11,7 @@ import {
 import { interruptible, waitForTestJob } from '../outboundTestJobs';
 import type { RuntimeController } from '../useRuntime';
 import type { Diagnostic, GraphState } from '../graph/types';
+import { ownValue } from '../graph/xrayJson';
 import {
   diagnosticInputs,
   diagnosticHandlers,
@@ -333,7 +334,7 @@ export default function RoutingDiagnostics({
   const trail = result && tested ? diagnosticTrail(tested.plan, result) : [];
   const rule = result && tested ? diagnosticRule(tested.plan, result) : undefined;
   const name =
-    tested?.plan.displayNames?.outbound[output] ||
+    ownValue(tested?.plan.displayNames?.outbound, output) ||
     (source === 'draft'
       ? graph.nodes.find((n) => n.data.settings.tag === output)?.data.label
       : '') ||

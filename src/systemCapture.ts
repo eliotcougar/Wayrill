@@ -1,4 +1,5 @@
 import { httpProxyInputs } from './graph/proxy';
+import { endpointDisplayName } from './graph/displayNames';
 import type { RuntimeCompilation } from './graph/runtime';
 export type CaptureChannel =
   'wininet' | 'envUser' | 'envMachine' | 'winhttpLegacy' | 'winhttpMachine' | 'winhttpUser';
@@ -54,7 +55,7 @@ export function captureProxyInputs(
   return httpProxyInputs(compiled.config).map((i) => ({
     tag: String(i.tag),
     port: Number(i.port),
-    label: compiled.displayNames?.inbound[String(i.tag)] ?? String(i.tag),
+    label: endpointDisplayName(compiled.displayNames, 'inbound', String(i.tag)),
     http: true,
     socks: ['socks', 'mixed'].includes(String(i.protocol)),
     applied: applied.some(

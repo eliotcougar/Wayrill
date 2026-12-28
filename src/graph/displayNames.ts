@@ -1,4 +1,4 @@
-import { jsonArray, jsonRecord } from './xrayJson';
+import { jsonArray, jsonRecord, ownValue } from './xrayJson';
 import { observedTag } from './tags';
 import type { GraphState } from './types';
 import { getDefinition } from './catalog';
@@ -19,16 +19,8 @@ export function displayNames(
   traces: Record<string, RoutingHop[]> = {},
   routingPredicates?: Record<string, number[]>,
 ): DisplayNames {
-  const dictionary = () => {
-    const labels: Record<string, string> = {};
-    Object.setPrototypeOf(labels, null);
-    return labels;
-  };
-  const names: DisplayNames = {
-    inbound: dictionary(),
-    outbound: dictionary(),
-  };
   const nodeNames = { inbound: new Map<string, string>(), outbound: new Map<string, string>() };
+  const observed = new Map<string, string>();
   const monitored = new Set(
     graph.edges.filter((edge) => edge.sourceHandle === 'observation').map((edge) => edge.source),
   );
@@ -49,25 +41,33 @@ export function displayNames(
       );
       if (category === 'outbound' && monitored.has(node.id)) {
         const tag = observedTag(node.data.settings.tag);
-        if (outboundTags.has(tag)) (names.observed ??= {})[tag] = node.data.settings.tag;
+        if (outboundTags.has(tag)) observed.set(tag, node.data.settings.tag);
       }
     }
   }
-  for (const [key, list] of [
-    ['inbound', config.inbounds],
-    ['outbound', config.outbounds],
-    ['outbound', jsonRecord(config.routing) ? config.routing.balancers : undefined],
-  ] as const) {
-    if (!jsonArray(list)) continue;
-    for (const item of list) {
-      if (!jsonRecord(item) || typeof item.tag !== 'string') continue;
-      const name =
-        key === 'outbound' && Object.hasOwn(aliases, item.tag)
-          ? aliases[item.tag]
-          : nodeNames[key].get(item.tag);
-      if (name) names[key][item.tag] = Array.from(name).slice(0, 160).join('');
+  // Imported tags are data, including names such as "__proto__".
+  function labels(scope: 'inbound' | 'outbound', ...lists: unknown[]) {
+    const entries = new Map<string, string>();
+    for (const list of lists) {
+      if (!jsonArray(list)) continue;
+      for (const item of list) {
+        if (!jsonRecord(item) || typeof item.tag !== 'string') continue;
+        const alias = scope === 'outbound' ? ownValue(aliases, item.tag) : undefined;
+        const name = alias ?? nodeNames[scope].get(item.tag);
+        if (name) entries.set(item.tag, Array.from(name).slice(0, 160).join(''));
+      }
     }
+    return Object.fromEntries(entries);
   }
+  const names: DisplayNames = {
+    inbound: labels('inbound', config.inbounds),
+    outbound: labels(
+      'outbound',
+      config.outbounds,
+      jsonRecord(config.routing) ? config.routing.balancers : undefined,
+    ),
+  };
+  if (observed.size) names.observed = Object.fromEntries(observed);
   if (routingPredicates && Object.keys(routingPredicates).length)
     names.routingPredicates = routingPredicates;
   if (Object.keys(traces).length) names.routing = traces;
@@ -79,6 +79,6 @@ export function endpointDisplayName(
   scope: 'inbound' | 'outbound',
   tag: string,
 ): string {
-  const map = names?.[scope];
-  return map && Object.hasOwn(map, tag) && typeof map[tag] === 'string' ? map[tag] : tag;
+  const label = ownValue(names?.[scope], tag);
+  return typeof label === 'string' ? label : tag;
 }

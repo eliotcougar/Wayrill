@@ -1,6 +1,6 @@
 import { dnsIpLiteral } from './graph/addressValidation';
 import { jsonArray, jsonRecord } from './graph/xrayJson';
-import type { DisplayNames } from './graph/displayNames';
+import { endpointDisplayName, type DisplayNames } from './graph/displayNames';
 import type { CapturePlan } from './graph/capture';
 
 export type DiagnosticConfiguration = {
@@ -28,7 +28,7 @@ export function diagnosticInputs(plan: DiagnosticConfiguration | null) {
     .filter((row) => typeof row.tag === 'string')
     .map((row) => ({
       tag: String(row.tag),
-      name: plan?.displayNames?.inbound[String(row.tag)] || String(row.tag),
+      name: endpointDisplayName(plan?.displayNames, 'inbound', String(row.tag)),
     }));
 }
 export function diagnosticHandlers(plan: DiagnosticConfiguration | null) {
@@ -39,7 +39,7 @@ export function diagnosticHandlers(plan: DiagnosticConfiguration | null) {
     .filter((row) => row.protocol === 'dns' && typeof row.tag === 'string')
     .map((row) => ({
       tag: String(row.tag),
-      name: plan?.displayNames?.outbound[String(row.tag)] || String(row.tag),
+      name: endpointDisplayName(plan?.displayNames, 'outbound', String(row.tag)),
     }));
 }
 export function diagnosticDestination(value: string) {
