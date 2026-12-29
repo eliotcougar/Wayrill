@@ -332,7 +332,7 @@ impl State {
                 )));
             }
             if let Some(snapshot) = self.observation(tables, arrived, now)? {
-                match self.local_ownership(&snapshot, flow) {
+                match self.local_ownership(&snapshot, flow, native::processes::read_key) {
                     LocalOwnership::Verified(identity) => return Ok(identity),
                     LocalOwnership::Ambiguous => {
                         return Err(Error::invalid("Ambiguous TUN flow ownership."));
@@ -385,7 +385,12 @@ impl State {
         Ok(())
     }
 
-    fn local_ownership(&self, snapshot: &AttributionSnapshot, flow: Flow) -> LocalOwnership {
+    fn local_ownership(
+        &self,
+        snapshot: &AttributionSnapshot,
+        flow: Flow,
+        read_key: impl FnOnce(u32) -> Option<ProcessKey>,
+    ) -> LocalOwnership {
         let Some(decision) = snapshot.find(flow) else {
             return LocalOwnership::Absent;
         };
@@ -406,7 +411,7 @@ impl State {
         if !matches!(decision.kind, Kind::Selected | Kind::Unselected) {
             return LocalOwnership::Pending("process identity or ancestry unresolved");
         }
-        identity_for(decision, &self.zero, native::processes::read_key)
+        identity_for(decision, &self.zero, read_key)
             .map(LocalOwnership::Verified)
             .unwrap_or(LocalOwnership::Pending(
                 "process generation changed or mask missing",
@@ -475,6 +480,17 @@ impl State {
                     stream.write_all(&encoded).await?;
                     return Ok(());
                 }
+                // All rows in this observation predate the generation check.
+                // Reuse that check, never a routing decision, across sockets.
+                // A retry takes a new snapshot and reopens the process.
+                let mut generations = HashMap::new();
+                let mut lookup = |flow| {
+                    self.local_ownership(&snapshot, flow, |pid| {
+                        *generations
+                            .entry(pid)
+                            .or_insert_with(|| native::processes::read_key(pid))
+                    })
+                };
                 // UDP binds a local address. TCP ownership always includes
                 // the remote endpoint even when two connections share a port.
                 let mut local = HashMap::new();
@@ -482,10 +498,10 @@ impl State {
                     let ownership = if flow.protocol == 17 {
                         local
                             .entry((flow.local, flow.local_port))
-                            .or_insert_with(|| self.local_ownership(&snapshot, flow))
+                            .or_insert_with(|| lookup(flow))
                             .clone()
                     } else {
-                        self.local_ownership(&snapshot, flow)
+                        lookup(flow)
                     };
                     let identity = match ownership {
                         LocalOwnership::Verified(identity) => Some(identity),
@@ -547,15 +563,11 @@ impl State {
     }
 }
 
-async fn wait_for_refresh(
+async fn wait_for_request(
     state: &State,
     stopping: &mut watch::Receiver<bool>,
     started: Instant,
 ) -> bool {
-    // Coalesce bursts. Cheap reads can run sooner, while expensive tables
-    // retain a rest interval. Idle machines still need no socket polling.
-    let rest = (started.elapsed() * 2).clamp(Duration::from_millis(5), Duration::from_millis(25));
-    let next = (started + Duration::from_millis(10)).max(Instant::now() + rest);
     let urgent = tokio::select! {
         biased;
         _ = stopping.changed() => return true,
@@ -573,7 +585,7 @@ async fn wait_for_refresh(
             _ = tokio::time::sleep_until(started + Duration::from_millis(100)) => return false,
         }
     }
-    next > Instant::now() && timeout_at(next, stopping.changed()).await.is_ok()
+    false
 }
 
 enum InventoryRead {
@@ -657,8 +669,17 @@ fn observe_inventory(
                 break;
             }
         }
-        if runtime.block_on(wait_for_refresh(state, stopping, started)) {
+        // Keep the same scan budget. The dedicated inventory thread can use
+        // Windows' precise sleep without rounding short coalescing intervals
+        // up to the async runtime's next timer tick.
+        let rest =
+            (started.elapsed() * 2).clamp(Duration::from_millis(5), Duration::from_millis(25));
+        let next = (started + Duration::from_millis(10)).max(Instant::now() + rest);
+        if runtime.block_on(wait_for_request(state, stopping, started)) {
             break;
+        }
+        if let Some(delay) = next.checked_duration_since(Instant::now()) {
+            std::thread::sleep(delay);
         }
     }
     Ok(())

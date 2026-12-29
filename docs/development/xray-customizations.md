@@ -99,7 +99,9 @@ destination-port priority. Each authenticated result is tied to one full
 socket tuple. The helper coalesces requests and indexes the requested local
 ports, keeping TCP listeners and wildcard UDP binds. Each scan reuses the
 native buffer and reads fresh Windows tables. Skipped ports cannot prove
-absence for NAT or socket cleanup.
+absence for NAT or socket cleanup. Within a batch, sockets from one PID can
+share the process start-time check after the scan. Each socket still uses its
+own policy decision. A later observation checks the process again.
 
 First observations and retries have separate capacity. After verification,
 both adapters share bounded setup queues. TCP and UDP use separate queues so
@@ -113,6 +115,23 @@ For Normal and High traffic a TCP reply, UDP route decision, cancellation or
 slots for an initial 50 ms on TCP or 24 ms on UDP. Each protocol adjusts
 subsequent holds based on lookup delays, failures and interactive waits.
 Even instant failures cannot release a full burst at once.
+
+The start rate alone cannot bound outstanding Windows connects. The worker
+tracks up to 512 pending Background TCP dials across both adapters. At capacity,
+the next dial cancels the oldest pending attempt. Queueing behind unreachable
+peers would starve reachable ones for the full Windows timeout. Only the system
+dial uses the cancellable context. A successful connect leaves the list before
+the stream is handed to its caller.
+
+During bursts of Background TCP starts, [the port guard](../../service/tun-core/wayrill_ports_windows.go)
+samples Windows TCP tables off the routing path at most once every two seconds.
+It counts distinct local ports in the default dynamic range, including sockets
+in TIME_WAIT. This estimates pressure even when connections close quickly.
+It cannot determine the exact free port count on machines with custom ranges.
+At half occupancy the pending limit gradually falls to 128. At three quarters
+the worker also admits at most 16 new Background TCP starts per second.
+Samples expire after five seconds and idle workers never poll.
+
 For each direction with a configured ceiling, [the pacer](../../service/tun-core/wayrill_bandwidth_windows.go)
 grants payload bytes across both adapters. Its [fair queue](../../service/tun-core/wayrill_bandwidth_queue_windows.go)
 tracks service by class, local or shared source, and flow. Waiting callers retain

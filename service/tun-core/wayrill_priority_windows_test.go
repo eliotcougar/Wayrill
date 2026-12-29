@@ -156,6 +156,84 @@ func TestWayrillBackgroundBurstsYieldToInteractiveTraffic(t *testing.T) {
 	})
 }
 
+func TestWayrillBackgroundDialPressure(t *testing.T) {
+	p := new(trafficPriority)
+	p.streams.capacity = [3]int{1, 1, 1}
+	p.Rules.Background.Ports = [][2]uint16{{443, 443}}
+	p.Rules.Sharing = "high"
+	host, shared := wayrillAttribution{priority: p}, wayrillAttribution{priority: p}
+	dest := net.TCPDestination(net.LocalHostIP, 443)
+	start := func(m *wayrillAttribution, sharing bool) *session.Inbound {
+		in := &session.Inbound{User: &protocol.MemoryUser{}, WayrillShared: sharing}
+		lease, err := m.admit(t.Context(), in, dest)
+		if err != nil {
+			t.Fatal(err)
+		}
+		lease.finish()
+		return in
+	}
+	peer := start(&host, false)
+	if peer.WayrillTrackDial == nil || start(&shared, true).WayrillTrackDial != nil {
+		t.Fatal("background port rule did not respect the ICS priority")
+	}
+	oldest, finish := peer.WayrillTrackDial(t.Context())
+	for i := 1; i < backgroundDialLimit; i++ {
+		_, done := peer.WayrillTrackDial(t.Context())
+		defer done()
+	}
+	// A cancelled caller must not evict a live attempt.
+	cancelled, cancel := context.WithCancel(t.Context())
+	cancel()
+	_, done := peer.WayrillTrackDial(cancelled)
+	done()
+	if oldest.Err() != nil {
+		t.Fatal("retired a connect before reaching the limit")
+	}
+	// Saturation crosses adapters. Finishing the evicted attempt must not
+	// remove its replacement, and neither operation cancels the parent.
+	next, release := shared.trackDial(t.Context())
+	finish()
+	if oldest.Err() == nil || next.Err() != nil || t.Context().Err() != nil || p.dials.active.Len() != backgroundDialLimit {
+		t.Fatal("incorrect connect retirement")
+	}
+	release()
+	if p.dials.active.Len() != backgroundDialLimit-1 {
+		t.Fatal("completed dial retained a slot")
+	}
+}
+
+func TestWayrillPortPressure(t *testing.T) {
+	p := new(trafficPriority)
+	p.streams.capacity = [3]int{1, 1, 1}
+	p.Rules.Background.Ports = [][2]uint16{{443, 443}}
+	p.Rules.Sharing = "high"
+	m := wayrillAttribution{priority: p}
+	now := time.Now()
+	p.dials.ports = portPressure{sampled: now, used: dynamicPorts * 3 / 4}
+	if !p.dials.allowStart(now) || p.dials.allowStart(now) || !p.dials.allowStart(now.Add(time.Second)) {
+		t.Fatal("severe port pressure must slow new background attempts without stopping them")
+	}
+	shared := &session.Inbound{User: &protocol.MemoryUser{}, WayrillShared: true}
+	lease, err := m.admit(t.Context(), shared, net.TCPDestination(net.LocalHostIP, 443))
+	if err != nil {
+		t.Fatalf("High ICS connection throttled by port pressure: %v", err)
+	}
+	lease.finish()
+	oldest, done := m.trackDial(t.Context())
+	defer done()
+	for range backgroundDialLimit / 4 {
+		_, done := m.trackDial(t.Context())
+		defer done()
+	}
+	if oldest.Err() == nil {
+		t.Fatal("pressure did not reclaim pending dials")
+	}
+	p.dials.ports.sampled = now.Add(-time.Minute)
+	if !p.dials.allowStart(now) || !p.dials.allowStart(now) {
+		t.Fatal("stale pressure throttled new starts")
+	}
+}
+
 func TestWayrillQueuePressureTracksHandoffAndDrain(t *testing.T) {
 	m := new(wayrillAttribution)
 	size, drops := new(stats.Counter), new(stats.Counter)

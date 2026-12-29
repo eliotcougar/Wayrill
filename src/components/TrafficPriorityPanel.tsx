@@ -50,7 +50,10 @@ function PriorityTable({ row, name, live, bytes, rate }: Sample & Format) {
             <th scope="col" title="Mean time spent waiting, excluding immediate starts">
               Avg. wait
             </th>
-            <th scope="col" title="Starts rejected because the queue was full">
+            <th
+              scope="col"
+              title="Full queues, cancelled Background TCP attempts and starts refused to conserve Windows ports"
+            >
               Rejected
             </th>
           </tr>

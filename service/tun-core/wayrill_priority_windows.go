@@ -63,6 +63,17 @@ type trafficPriority struct {
 	Rules              priorityPolicy
 	Ambiguous          string
 	streams, datagrams admission
+	dials              pendingDials
+}
+
+// Two seconds of uninterrupted starts at the base rate (12 per 50 ms),
+// plus headroom for a burst. Quiet workloads retain the full dial timeout.
+const backgroundDialLimit = 512
+
+type pendingDials struct {
+	mu     sync.Mutex
+	active list.List
+	ports  portPressure
 }
 
 // One launch per routing worker. Both adapters compete for the same setup
@@ -263,6 +274,48 @@ func (l *setupLease) finish() {
 	}
 }
 
+// A FIFO of waiters behind silent peers can outlive the client's timeout.
+// Retire the oldest pending connect instead. Only the system dial uses the
+// child context, never the stream, another hop or the enclosing dispatch.
+func (m *wayrillAttribution) trackDial(ctx context.Context) (context.Context, context.CancelFunc) {
+	ctx, cancel := context.WithCancel(ctx)
+	d := &m.priority.dials
+	d.mu.Lock()
+	if ctx.Err() != nil {
+		d.mu.Unlock()
+		return ctx, cancel
+	}
+	limit := backgroundDialLimit
+	if d.ports.occupancy(time.Now()) >= dynamicPorts/2 {
+		limit /= 4
+	}
+	// Shrink gradually when Windows is under port pressure. Retiring the
+	// entire excess at once would trigger a burst of client retries.
+	var retire [2]func()
+	for i := range retire {
+		if d.active.Len() < limit {
+			break
+		}
+		retire[i] = d.active.Remove(d.active.Front()).(func())
+	}
+	item := d.active.PushBack(func() {
+		count(m.pressure.classes[background].full, 1)
+		cancel()
+	})
+	d.mu.Unlock()
+	for _, stop := range retire {
+		if stop != nil {
+			stop()
+		}
+	}
+	return ctx, func() {
+		d.mu.Lock()
+		d.active.Remove(item)
+		d.mu.Unlock()
+		cancel()
+	}
+}
+
 func (m *wayrillAttribution) admit(ctx context.Context, in *session.Inbound, dest net.Destination) (*setupLease, error) {
 	p := m.priority
 	if p == nil {
@@ -270,6 +323,10 @@ func (m *wayrillAttribution) admit(ctx context.Context, in *session.Inbound, des
 	}
 	level := p.level(in.WayrillShared, in.User.Email, uint16(dest.Port))
 	counters := &m.pressure.classes[level]
+	if level == background && dest.Network == net.Network_TCP && !p.dials.allowStart(time.Now()) {
+		count(counters.full, 1)
+		return nil, fmt.Errorf("TUN background TCP port pressure")
+	}
 	gate, charge := &p.streams, 50*time.Millisecond
 	if dest.Network == net.Network_UDP {
 		gate, charge = &p.datagrams, 24*time.Millisecond
@@ -288,6 +345,9 @@ func (m *wayrillAttribution) admit(ctx context.Context, in *session.Inbound, des
 	// entire peer burst in one turn. Charge background starts a short
 	// slot even on failure. There is no ticker or timer while idle.
 	if level == background {
+		if dest.Network == net.Network_TCP {
+			in.WayrillTrackDial = m.trackDial
+		}
 		time.AfterFunc(gate.hold(time.Now(), charge), release)
 		return nil, nil
 	}

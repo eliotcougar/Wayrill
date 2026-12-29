@@ -151,3 +151,38 @@ index 5b3a74a..44d48e4 100644
  			q.mu.Unlock()
  			return b, true
  		}
+diff --git a/common/session/session.go b/common/session/session.go
+--- a/common/session/session.go
++++ b/common/session/session.go
+@@ -58,6 +58,8 @@ type Inbound struct {
+ 	// CanSpliceCopy is a property for this connection
+ 	// 1 = can, 2 = after processing protocol info should be able to, 3 = cannot
+ 	CanSpliceCopy int
++	// Optional TUN background budget for the lifetime of a TCP connect.
++	WayrillTrackDial func(context.Context) (context.Context, context.CancelFunc)
+ }
+ 
+ // Outbound is the metadata of an outbound connection.
+diff --git a/transport/internet/system_dialer.go b/transport/internet/system_dialer.go
+--- a/transport/internet/system_dialer.go
++++ b/transport/internet/system_dialer.go
+@@ -8,6 +8,7 @@ import (
+ 	"time"
+ 
+ 	"github.com/xtls/xray-core/common/errors"
+ 	"github.com/xtls/xray-core/common/net"
++	"github.com/xtls/xray-core/common/session"
+ 	"github.com/xtls/xray-core/features/dns"
+ 	"github.com/xtls/xray-core/features/outbound"
+@@ -172,6 +173,11 @@ func (d *DefaultSystemDialer) Dial(ctx context.Context, src net.Address, dest net.Destination, sockopt *SocketConfig) (net.Conn, error) {
+ 		}
+ 	}
+ 
++	if in := session.InboundFromContext(ctx); in != nil && in.WayrillTrackDial != nil && dest.Network == net.Network_TCP {
++		var done context.CancelFunc
++		ctx, done = in.WayrillTrackDial(ctx)
++		defer done()
++	}
+ 	return dialer.DialContext(ctx, dest.Network.SystemString(), dest.NetAddr())
+ }
+ 

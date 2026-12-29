@@ -39,7 +39,7 @@
       "tunTcpLifetimePatch": "service/xray-patches/tun-tcp-lifetime.patch",
       "tunTcpLifetimePatchSha256": "3F96D52F4419682979B7C16C0013883C6267961DB186CCEC5041021B1E30BC18",
       "tunPriorityPatch": "service/xray-patches/tun-priority.patch",
-      "tunPriorityPatchSha256": "115C5014DCDDBC9FFE7CC632DC88B3451D7ECF3D9626963E79387DD0EFE3D559",
+      "tunPriorityPatchSha256": "BA502B5414B1A6AB4C3878385585CBFAD4F9910E31D7B5537AC01F6028EE1CC1",
       "tunReadFailurePatch": "service/xray-patches/tun-read-failure.patch",
       "tunReadFailurePatchSha256": "F7C71504FDCE3D8C86D3E6B0B8EDCDB33932A659054C63A061041D28697AF30D",
       "initializerFiles": {
