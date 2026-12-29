@@ -2,7 +2,10 @@
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::io::{self, Read, Write};
-use wayrill_protocol::{companion::Lookup, ApiError, Result};
+use wayrill_protocol::{
+    companion::{normalize_host, Lookup},
+    ApiError, Result,
+};
 mod browser_timezone;
 mod desktop;
 mod integrity;
@@ -18,9 +21,19 @@ struct Request {
     method: String,
     params: Value,
 }
-fn decode(bytes: &[u8]) -> Result<Request> {
-    let mut request: Request = serde_json::from_slice(bytes)
-        .map_err(|_| ApiError::new("INVALID_REQUEST", "Invalid Companion request."))?;
+fn decode(bytes: &[u8]) -> std::result::Result<Request, (u32, ApiError)> {
+    let request: Request = serde_json::from_slice(bytes).map_err(|_| {
+        (
+            0,
+            ApiError::new("INVALID_REQUEST", "Invalid Companion request."),
+        )
+    })?;
+    // The browser discards replies for any other request, including errors.
+    let id = request.id;
+    validate(request).map_err(|error| (id, error))
+}
+
+fn validate(mut request: Request) -> Result<Request> {
     if request.version != 1
         || ![
             "routes",
@@ -45,9 +58,15 @@ fn decode(bytes: &[u8]) -> Result<Request> {
                 "Browser identity is native only.",
             ));
         }
-        let lookup: Lookup = serde_json::from_value(request.params.clone())
+        let lookup: Lookup = serde_json::from_value(request.params)
             .map_err(|_| ApiError::new("INVALID_REQUEST", "Invalid routes request."))?;
-        lookup.normalized()?;
+        // webRequest includes failed URLs. Keep each accepted host with its
+        // own ports and time window, even when an earlier host was skipped.
+        let (hosts, windows): (Vec<_>, Vec<_>) = lookup
+            .observations()?
+            .filter_map(|(host, window)| normalize_host(&host).ok().map(|host| (host, window)))
+            .unzip();
+        request.params = json!({"hosts": hosts, "windows": windows});
     } else if request.method == "timezone" {
         let input: wayrill_protocol::companion::TimezoneRequest =
             wayrill_protocol::params(request.params.clone())?;
@@ -244,7 +263,7 @@ async fn run() -> io::Result<()> {
                 };
                 (request.id, result)
             }
-            Err(error) => (0, Err(error)),
+            Err((id, error)) => (id, Err(error)),
         };
         // Do not pass service diagnostic details or private paths into a browser.
         let mut response = match result {
@@ -253,6 +272,8 @@ async fn run() -> io::Result<()> {
                 "code":error.code,
                 "message":if ["DESKTOP_UNAVAILABLE", "MAIN_UNAVAILABLE", "OUTBOUND_UNAVAILABLE", "TIMEZONE_UNAVAILABLE", "CONFIG_CHANGED"].contains(&error.code.as_str()) { &error.message }
                     else if error.code == "METHOD_NOT_FOUND" { "Update Wayrill to a Companion-compatible build." }
+                    else if matches!(error.code.as_str(), "INVALID_REQUEST" | "INVALID_PARAMS" | "UNSUPPORTED") { "Wayrill rejected the request. Reload Companion and refresh this tab." }
+                    else if error.code == "TIMEOUT" { "Wayrill is busy. Try again shortly." }
                     else { "Cannot read Wayrill routes. Check the service and Companion setup." }
             }}),
         };
@@ -449,6 +470,24 @@ mod tests {
         }
     }
     #[test]
+    fn failed_browser_hosts_do_not_shift_other_observations() {
+        let request = decode(
+            br#"{"version":1,"id":18,"method":"routes","params":{
+            "hosts":["one.test","bad..host","two.test"],"windows":[
+                {"ports":[443],"firstSeen":1,"lastSeen":2},
+                {"ports":[80],"firstSeen":3,"lastSeen":4},
+                {"ports":[8443],"firstSeen":5,"lastSeen":6}
+            ]}}"#,
+        )
+        .unwrap();
+        let lookup: Lookup = serde_json::from_value(request.params).unwrap();
+        let rows = lookup.normalized().unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows["one.test"].ports, [443]);
+        assert_eq!(rows["two.test"].ports, [8443]);
+        assert_eq!(rows["two.test"].first_seen, 5);
+    }
+    #[test]
     fn browser_cannot_forward_privileged_methods_or_extra_parameters() {
         for request in [
             json!({"version":1,"id":1,"method":"core.stop","params":{"hosts":[]}}),
@@ -466,7 +505,10 @@ mod tests {
             json!({"version":1,"id":1,"method":"editDomain","params":{"host":"127.0.0.1"}}),
             json!({"version":1,"id":1,"method":"editDomain","params":{"host":"a.test","filterIds":["a".repeat(161)]}}),
         ] {
-            assert!(decode(&serde_json::to_vec(&request).unwrap()).is_err());
+            assert!(matches!(
+                decode(&serde_json::to_vec(&request).unwrap()),
+                Err((1, _))
+            ));
         }
         assert!(decode(
             br#"{"version":1,"id":3,"method":"routes","params":{"hosts":["example.org"]}}"#

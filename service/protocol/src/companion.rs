@@ -124,7 +124,9 @@ pub struct Lookup {
     pub browser: Option<Browser>,
 }
 impl Lookup {
-    pub fn normalized(self) -> Result<BTreeMap<String, Window>> {
+    /// Validate the complete batch before pairing observations. A browser may
+    /// report a failed request whose host is not a valid routing target.
+    pub fn observations(self) -> Result<impl Iterator<Item = (String, Window)>> {
         if self.hosts.len() > MAX_HOSTS {
             return Err(ApiError::new(
                 "INVALID_PARAMS",
@@ -143,9 +145,15 @@ impl Lookup {
             ));
         }
         let mut windows = self.windows.into_iter();
-        self.hosts
-            .iter()
-            .map(|host| Ok((normalize_host(host)?, windows.next().unwrap_or_default())))
+        Ok(self
+            .hosts
+            .into_iter()
+            .map(move |host| (host, windows.next().unwrap_or_default())))
+    }
+
+    pub fn normalized(self) -> Result<BTreeMap<String, Window>> {
+        self.observations()?
+            .map(|(host, window)| Ok((normalize_host(&host)?, window)))
             .collect()
     }
 }
