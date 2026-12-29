@@ -4,7 +4,7 @@ exclude = ["capture"]
 resolver = "2"
 
 [workspace.package]
-version = "0.43.2"
+version = "0.43.3"
 edition = "2021"
 license = "MIT"
 
