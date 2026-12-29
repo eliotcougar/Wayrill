@@ -124,8 +124,8 @@ index cd695d8..5d70ccc 100644
  	"github.com/xtls/xray-core/core"
  	"github.com/xtls/xray-core/features/dns"
  	"github.com/xtls/xray-core/features/outbound"
-@@ -155,6 +156,7 @@ func (r *Router) ReloadRules(config *Config, shouldAppend bool) error {
- 
+@@ -166,6 +167,7 @@ func (r *Router) ReloadRules(config *Config, shouldAppend bool) error {
+ 	}
  	r.balancers.Store(&newBalancers)
  	r.rules.Store(&newRules)
 +	session.AdvanceWayrillUDPEpoch()

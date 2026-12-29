@@ -23,6 +23,7 @@ import DiagnosticList, {
 } from './DiagnosticNavigation';
 import { EditorTabs, EditorTabPanels, useEditorTabs } from './EditorTabs';
 import useModalDialog from './useModalDialog';
+import DnsStatistics, { type DnsStatisticsSource } from './DnsStatistics';
 import { OrderedEntries, moveEntry } from './OrderedEntries';
 import { summarizeTerms } from './editorSummaries';
 import { ArrowDown, ArrowUp, Copy, Download, Plus, Trash2, X } from 'lucide-react';
@@ -222,6 +223,7 @@ export default function DnsEditor({
   node,
   graph,
   resourceWarnings,
+  statistics,
   onApply,
   onTest,
   onExportPool,
@@ -231,6 +233,7 @@ export default function DnsEditor({
 }: {
   node: RuleNode;
   resourceWarnings?: Partial<ResourceWarningReport> | null;
+  statistics?: DnsStatisticsSource;
   graph: GraphState;
   onApply: (id: string, data: Partial<RuleNodeData>) => void | Promise<void>;
   layerMode?: boolean;
@@ -260,9 +263,9 @@ export default function DnsEditor({
   const [selected, setSelected] = useState<string | null>(
     () => requested?.rowId ?? entries.at(0)?.id ?? null,
   );
-  const [tab, setTab] = useState<'main' | 'settings' | 'preview' | 'presets' | 'import' | 'export'>(
-    group ? 'main' : dnsDiagnosticTab(requested),
-  );
+  const [tab, setTab] = useState<
+    'main' | 'statistics' | 'settings' | 'preview' | 'presets' | 'import' | 'export'
+  >(group ? 'main' : dnsDiagnosticTab(requested));
   const configured = group
     ? { ...settings, servers: JSON.stringify(servers) }
     : handler
@@ -396,6 +399,7 @@ export default function DnsEditor({
             ? `Query policies (${policies.length})`
             : `Preferences (${filter.rules.length})`,
       },
+      ...(group && statistics ? [{ key: 'statistics' as const, label: 'Statistics' }] : []),
       ...(!group
         ? [
             {
@@ -982,6 +986,9 @@ export default function DnsEditor({
                     )}
                   </div>
                 </div>
+              ) : tab === 'statistics' ? (
+                tabs.selected === 'statistics' &&
+                statistics && <DnsStatistics source={statistics} node={node} draft={servers} />
               ) : tab === 'settings' && handler ? (
                 <div className="output-editor">
                   <div className="field-grid">

@@ -45,7 +45,7 @@ import useWorkspaceViewport from './useWorkspaceViewport';
 import { ConnectionLayoutProvider, ConnectionLayoutStatus } from './components/ConnectionLayout';
 import { connectionTypes, sourceConnectionKind } from './graph/connectionTypes';
 import SchematicEdge from './components/SchematicEdge';
-import { GraphActivityProvider } from './components/GraphActivity';
+import { GraphActivityProvider, type LinkHover } from './components/GraphActivity';
 import { useGraphActivityPreference } from './useGraphActivity';
 import { appVersion } from './version';
 import { useCallback, useEffect, useMemo, useRef, useState, type ChangeEvent } from 'react';
@@ -319,6 +319,7 @@ function GraphEditor({ layer, simulation }: AppProps) {
   const [xrayImportOpen, setXrayImportOpen] = useState(false);
   const flow = useReactFlow<RuleNodeType, RuleEdge>();
   const canvas = useRef<HTMLDivElement>(null);
+  const linkHover = useRef<LinkHover>(null);
   const fileInput = useRef<HTMLInputElement>(null);
   const reconnectingEdge = useRef<string | null>(null);
   const connectionTrigger = useRef<HTMLButtonElement>(null);
@@ -1656,6 +1657,7 @@ function GraphEditor({ layer, simulation }: AppProps) {
                             </div>
                           )}
                           <GraphActivityProvider
+                            hoverRef={linkHover}
                             enabled={trafficGlow.enabled}
                             graph={executionGraph}
                             compilation={
@@ -1727,6 +1729,11 @@ function GraphEditor({ layer, simulation }: AppProps) {
                                     onNodeDragStop={editor.endDrag}
                                     onSelectionDragStart={editor.beginDrag}
                                     onSelectionDragStop={editor.endDrag}
+                                    onEdgeMouseEnter={(event, edge) =>
+                                      linkHover.current?.enter(edge.id, event)
+                                    }
+                                    onEdgeMouseMove={(event) => linkHover.current?.move(event)}
+                                    onEdgeMouseLeave={() => linkHover.current?.leave()}
                                     onEdgeClick={() => setInspectorVisible(true)}
                                     onEdgeDoubleClick={(_, edge) => {
                                       editor.selectEdge(edge.id);
@@ -2494,6 +2501,17 @@ function GraphEditor({ layer, simulation }: AppProps) {
                           />
                         ) : isDnsEditor(editingNode.data) ? (
                           <DnsEditor
+                            statistics={
+                              standalone
+                                ? {
+                                    runtime,
+                                    applied:
+                                      runtimeView.appliedMatch && !analysis.pending
+                                        ? graphCompilation?.resolverActivity
+                                        : undefined,
+                                  }
+                                : undefined
+                            }
                             resourceWarnings={
                               runtime.connected ? runtime.snapshot?.resources : undefined
                             }

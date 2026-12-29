@@ -53,6 +53,10 @@ const contextKey = (runtime: RuntimeController) =>
   `${runtime.snapshot?.instanceId}:${runtime.snapshot?.traffic?.generation}:${runtime.snapshot?.traffic?.revision}:${runtime.snapshot?.traffic?.counterEpoch ?? 0}`;
 const byteTitle = (value: string | undefined) =>
   value == null ? 'No measurement' : `${value} bytes`;
+const priorityDate = new Intl.DateTimeFormat(undefined, {
+  dateStyle: 'medium',
+  timeStyle: 'medium',
+});
 const totalDate = new Intl.DateTimeFormat(undefined, { dateStyle: 'medium', timeStyle: 'short' });
 
 // Keep the history when the dialog closes, with rendering and endpoint paging
@@ -135,6 +139,11 @@ function TrafficPanel({
     ) : (
       'Total'
     );
+  const priority = tab === 'priority';
+  const pressure = traffic?.connectionPressure;
+  const priorityStart = pressure?.host?.sinceMs ?? pressure?.sharing?.sinceMs;
+  const prioritySince = priorityStart ? new Date(priorityStart) : null;
+  const priorityReset = runtime.capabilities.includes('xray.statistics.resetPriority');
   const points = paused ? paused.points : history.points;
   const endpoints = paused ? paused.endpoints : currentEndpoints;
   const emptyEndpointsMessage =
@@ -245,29 +254,32 @@ function TrafficPanel({
         <button
           className="secondary-button"
           disabled={
-            tab === 'priority' ||
             !runtime.connected ||
             runtime.busy ||
-            !runtime.capabilities.includes('xray.statistics.reset')
+            (priority
+              ? !priorityReset || !priorityStart || !live || !!contextChanged
+              : !runtime.capabilities.includes('xray.statistics.reset'))
           }
           title={
-            tab === 'priority'
-              ? 'Priority counters cover the current TUN session and reset when routing restarts.'
+            priority
+              ? priorityReset
+                ? 'Reset both adapters’ priority and timing counters at the next sample. Traffic totals and history stay intact.'
+                : 'Update the networking service to reset priority counters.'
               : 'Reset session, accumulated and endpoint counters, and clear chart history.'
           }
           onClick={() => {
             setResetError('');
             void runtime
-              .run('traffic.reset')
+              .run(priority ? 'traffic.resetPriority' : 'traffic.reset')
               .then(() => {
                 setPaused(null);
-                history.refresh();
+                if (!priority) history.refresh();
               })
               .catch((e) => setResetError(e instanceof Error ? e.message : String(e)));
           }}
         >
           <RotateCcw size={14} />
-          Reset counters
+          {priority ? 'Reset priority counters' : 'Reset counters'}
         </button>
         <button
           className="secondary-button"
@@ -289,6 +301,15 @@ function TrafficPanel({
               {sampleTime(paused.timestamp)}
             </time>
           </span>
+        )}
+        {priority && prioritySince && Number.isFinite(prioritySince.getTime()) && (
+          <span>
+            Since{' '}
+            <time dateTime={prioritySince.toISOString()}>{priorityDate.format(prioritySince)}</time>
+          </span>
+        )}
+        {priority && priorityReset && pressure && !priorityStart && (
+          <span role="status">Waiting for the next sample…</span>
         )}
         {status && <span role="status">{status}</span>}
         <details
@@ -348,7 +369,7 @@ function TrafficPanel({
         )}
         {tab === 'priority' ? (
           <TrafficPriorityPanel
-            pressure={traffic?.connectionPressure}
+            pressure={pressure}
             bytes={bytes}
             rate={rate}
             live={ratesAvailable}

@@ -643,12 +643,17 @@ impl Log {
             }
         }
     }
-    /// Decorative graph activity, using the existing bounded decision ring.
-    /// No destinations, new log stream, draining cursor, or per-packet work.
-    pub fn activity(&self, instance: &str) -> Value {
-        self.activity_at(instance, Instant::now())
+    /// Project only known active rule tags. Separate IPv6 aliases may
+    /// contribute to the same logical graph path as the original rule.
+    pub fn activity(&self, instance: &str, rates: Option<&[(String, [f64; 2])]>) -> Value {
+        self.activity_at(instance, Instant::now(), rates)
     }
-    fn activity_at(&self, instance: &str, now: Instant) -> Value {
+    fn activity_at(
+        &self,
+        instance: &str,
+        now: Instant,
+        rates: Option<&[(String, [f64; 2])]>,
+    ) -> Value {
         let state = self.state.lock().unwrap();
         let session = state.session.as_ref();
         let mut matches = BTreeMap::<usize, usize>::new();
@@ -661,12 +666,24 @@ impl Log {
                 }
             }
         }
+        let rates = session.filter(|_| state.collecting).and_then(|session| {
+            let mut by_rule = BTreeMap::<usize, [f64; 2]>::new();
+            for (tag, [up, down]) in rates? {
+                if let Some(route) = session.routes.get(tag) {
+                    let row = by_rule.entry(route.index).or_default();
+                    row[0] += up;
+                    row[1] += down;
+                }
+            }
+            Some(by_rule)
+        });
         let generation = session.map(|s| s.generation);
         let revision = session.map(|s| s.revision);
         let collecting = state.collecting;
         drop(state);
         json!({"instanceId":instance,"generation":generation,
             "revision":revision,"state":if collecting {"collecting"} else {"stopped"},
+            "rates":rates.map(|rows|rows.into_iter().map(|(index,[up,down])|json!({"index":index,"uploadPerSecond":up,"downloadPerSecond":down})).collect::<Vec<_>>()),
             "rules":matches.into_iter().map(|(index, matches)|json!({"index":index,"matches":matches})).collect::<Vec<_>>()})
     }
     #[cfg(test)]
@@ -938,29 +955,29 @@ mod tests {
         log.ingest(1, &other);
         let now = Instant::now();
         let expected = json!([{"index":0,"matches":1},{"index":1,"matches":1}]);
-        assert_eq!(log.activity_at("test", now)["rules"], expected);
+        assert_eq!(log.activity_at("test", now, None)["rules"], expected);
         // Reading is non-destructive, and no destinations or log contents escape.
-        assert_eq!(log.activity_at("test", now)["rules"], expected);
+        assert_eq!(log.activity_at("test", now, None)["rules"], expected);
         assert!(!log
-            .activity_at("test", now)
+            .activity_at("test", now, None)
             .to_string()
             .contains("example.org"));
         assert_eq!(
-            log.activity_at("test", now + Duration::from_secs(3))["rules"],
+            log.activity_at("test", now + Duration::from_secs(3), None)["rules"],
             json!([])
         );
         log.live(instrument(&mut config.clone(), &names(), 1, 8));
         log.ingest(1, &first.replace("example.org", "late-old.test"));
-        assert_eq!(log.activity("test")["rules"], json!([]));
+        assert_eq!(log.activity("test", None)["rules"], json!([]));
         log.ingest(1, &first.replace("wrr-AQcA", "wrr-AQgA"));
         assert_eq!(
-            log.activity("test")["rules"],
+            log.activity("test", None)["rules"],
             json!([{"index":0,"matches":1}])
         );
         log.stop();
-        assert_eq!(log.activity("test")["rules"], json!([]));
+        assert_eq!(log.activity("test", None)["rules"], json!([]));
         log.begin(instrument(&mut config, &names(), 2, 8));
-        assert_eq!(log.activity("test")["rules"], json!([]));
+        assert_eq!(log.activity("test", None)["rules"], json!([]));
     }
     fn ip_retry_config() -> Value {
         json!({"log":{"loglevel":"info"},"dns":{"hosts":{"ip-retry.companion.test":"127.0.0.1"}},
@@ -1323,7 +1340,7 @@ mod tests {
         log.ingest(1, &new.replace("new.example", "still-pending.example"));
         assert_eq!(log.snapshot("parent", "instance")["rows"][4]["revision"], 8);
         assert_eq!(
-            log.activity("test")["rules"],
+            log.activity("test", None)["rules"],
             json!([{"index":0,"matches":1}])
         );
         // Renaming an adapter also retains these tags without reloading rules.
@@ -1333,7 +1350,7 @@ mod tests {
         assert_eq!(renamed["revision"], 10);
         assert_eq!(renamed["hosts"][0]["matches"][0]["revision"], 10);
         assert_eq!(
-            log.activity("test")["rules"],
+            log.activity("test", None)["rules"],
             json!([{"index":0,"matches":1}])
         );
     }
@@ -1406,6 +1423,15 @@ mod tests {
         assert_eq!(rows["rows"].as_array().unwrap().len(), 1);
         assert_eq!(rows["rows"][0]["rule"], "Web 🌍");
         assert_eq!(rows["rows"][0]["revision"], 7);
+        let rates = [
+            ("wrr-AQcA".into(), [17.0, 19.0]),
+            ("wrr-AQcA-ics6".into(), [3.0, 1.0]),
+            ("wrr-stale".into(), [500.0, 500.0]),
+        ];
+        assert_eq!(
+            log.activity("test", Some(&rates))["rates"],
+            json!([{"index": 0, "uploadPerSecond": 20.0, "downloadPerSecond": 20.0}])
+        );
         assert_eq!(
             log.companion(&BTreeSet::from(["2001:db8::1".into()]), "test", 0)["hosts"][0]
                 ["matches"],

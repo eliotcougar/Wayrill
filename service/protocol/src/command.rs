@@ -141,10 +141,13 @@ commands! {
     "system.capture.set" => ChangeCapture, Once, Desktop;
     "system.capture.setScope" => SetCaptureScope, Once, Desktop;
     "timezone.probeStart" => StartProbe, Once, Desktop;
+    "traffic.dns" => Other, Query, Desktop;
+    "traffic.resetDns" => Other, Once, Desktop;
     "traffic.endpoints" => Other, Query, Desktop;
     "traffic.get" => Other, Query, Desktop;
     "traffic.history" => Other, Query, Desktop;
     "traffic.reset" => Other, Once, Desktop;
+    "traffic.resetPriority" => Other, Once, Desktop;
     "tun.adapters.get" => Other, Query, Desktop;
     "tun.adapters.remove" => RemoveAdapter, Once, Desktop;
     "tun.adapters.set" => SetAdapter, Once, Desktop;

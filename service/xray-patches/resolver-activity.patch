@@ -1,52 +1,119 @@
+diff --git a/app/dns/cache_controller.go b/app/dns/cache_controller.go
+index 8695a40..937f58d 100644
+--- a/app/dns/cache_controller.go
++++ b/app/dns/cache_controller.go
+@@ -34,6 +34,7 @@ type CacheController struct {
+ 	highWatermark int
+ 	requestGroup  queryGroup
+ 	queryTimeout  time.Duration
++	metrics       *resolverStats
+ }
+ 
+ func NewCacheController(name string, disableCache bool, serveStale bool, serveExpiredTTL uint32) *CacheController {
 diff --git a/app/dns/nameserver.go b/app/dns/nameserver.go
-index a1cca96..7eac8af 100644
+index a1cca96..466d348 100644
 --- a/app/dns/nameserver.go
 +++ b/app/dns/nameserver.go
-@@ -15,6 +15,7 @@ import (
- 	"github.com/xtls/xray-core/core"
- 	"github.com/xtls/xray-core/features/dns"
- 	"github.com/xtls/xray-core/features/routing"
-+	"github.com/xtls/xray-core/features/stats"
- )
- 
- // Server is the interface for Name Server.
-@@ -31,6 +32,7 @@ type Server interface {
+@@ -31,6 +31,7 @@ type Server interface {
  // Client is the interface for DNS client.
  type Client struct {
  	id            string
-+	attempts      stats.Counter
++	metrics       *resolverStats
  	server        Server
  	skipFallback  bool
  	expectedIPs   geodata.IPMatcher
-@@ -102,6 +104,12 @@ func NewClient(
+@@ -102,6 +103,10 @@ func NewClient(
  	updateRules func(bool),
  ) (*Client, error) {
  	client := &Client{id: ns.Id}
 +	if len(ns.Id) == 26 && strings.HasPrefix(ns.Id, "wra-") &&
 +		strings.Trim(ns.Id[4:], "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_") == "" {
-+		if manager, ok := core.MustFromContext(ctx).GetFeature(stats.ManagerType()).(stats.Manager); ok {
-+			client.attempts, _ = manager.GetOrRegisterCounter("resolver>>>" + ns.Id + ">>>queries>>>attempts")
-+		}
++		client.metrics = new(resolverStats)
 +	}
  	err := core.RequireFeatures(ctx, func(dispatcher routing.Dispatcher) error {
  		// Create a new server for each client for now
  		server, err := NewServer(ctx, ns.Address.AsDestination(), dispatcher, disableCache, serveStale, serveExpiredTTL, clientIP)
+@@ -146,6 +151,9 @@ func NewClient(
+ 		if cached, ok := server.(CachedNameserver); ok {
+ 			cache := cached.getCacheController()
+ 			cache.queryTimeout = max(cache.queryTimeout, timeoutMs)
++			cache.metrics = client.metrics
++		} else if local, ok := server.(*LocalNameServer); ok {
++			local.metrics = client.metrics
+ 		}
+ 
+ 		checkSystem := ns.QueryStrategy == QueryStrategy_USE_SYS
 @@ -189,6 +197,9 @@ func (c *Client) QueryIP(ctx context.Context, domain string, option dns.IPOption
  
  	ctx, cancel := context.WithTimeout(ctx, c.timeoutMs)
  	ctx = session.ContextWithInbound(ctx, &session.Inbound{Tag: c.tag})
-+	if c.attempts != nil && ctx.Err() == nil {
-+		c.attempts.Add(1)
++	if c.metrics != nil && ctx.Err() == nil {
++		c.metrics.attempts.Add(1)
 +	}
  	ips, ttl, err := c.server.QueryIP(ctx, domain, option)
  	cancel()
  
+diff --git a/app/dns/nameserver_cached.go b/app/dns/nameserver_cached.go
+index 0aace3f..dc4a907 100644
+--- a/app/dns/nameserver_cached.go
++++ b/app/dns/nameserver_cached.go
+@@ -29,12 +29,14 @@ func queryIP(ctx context.Context, s CachedNameserver, domain string, option dns.
+ 				if ttl > 0 {
+ 					errors.LogDebugInner(ctx, err, cache.name, " cache HIT ", fqdn, " -> ", ips)
+ 					log.Record(&log.DNSLog{Server: cache.name, Domain: fqdn, Result: ips, Status: log.DNSCacheHit, Elapsed: 0, Error: err})
++					cache.metrics.hit()
+ 					return ips, uint32(ttl), err
+ 				}
+ 				if cache.serveStale && (cache.serveExpiredTTL == 0 || cache.serveExpiredTTL < ttl) {
+ 					errors.LogDebugInner(ctx, err, cache.name, " cache OPTIMISTE ", fqdn, " -> ", ips)
+ 					log.Record(&log.DNSLog{Server: cache.name, Domain: fqdn, Result: ips, Status: log.DNSCacheOptimiste, Elapsed: 0, Error: err})
+ 					refresh(ctx, s, fqdn, option)
++					cache.metrics.hit()
+ 					return ips, 1, err
+ 				}
+ 			}
+@@ -43,7 +45,13 @@ func queryIP(ctx context.Context, s CachedNameserver, domain string, option dns.
+ 		errors.LogDebug(ctx, "DNS cache is disabled. Querying IP for ", fqdn, " at ", cache.name)
+ 	}
+ 
+-	return fetch(ctx, s, fqdn, option)
++	if cache.metrics == nil {
++		return fetch(ctx, s, fqdn, option)
++	}
++	start := time.Now()
++	ips, ttl, err := fetch(ctx, s, fqdn, option)
++	cache.metrics.finish(ctx, start, err)
++	return ips, ttl, err
+ }
+ 
+ func refresh(ctx context.Context, s CachedNameserver, fqdn string, option dns.IPOption) {
+diff --git a/app/dns/nameserver_local.go b/app/dns/nameserver_local.go
+index 54ab031..8d79088 100644
+--- a/app/dns/nameserver_local.go
++++ b/app/dns/nameserver_local.go
+@@ -13,13 +13,15 @@ import (
+ 
+ // LocalNameServer is an wrapper over local DNS feature.
+ type LocalNameServer struct {
+-	client *localdns.Client
++	client  *localdns.Client
++	metrics *resolverStats
+ }
+ 
+ // QueryIP implements Server.
+ func (s *LocalNameServer) QueryIP(ctx context.Context, domain string, option dns.IPOption) (ips []net.IP, ttl uint32, err error) {
+ 	start := time.Now()
+ 	ips, ttl, err = s.client.LookupIP(domain, option)
++	s.metrics.finish(ctx, start, err)
+ 
+ 	if len(ips) > 0 {
+ 		errors.LogInfo(ctx, "Localhost got answer: ", domain, " -> ", ips)
 diff --git a/app/dns/resolver_activity_test.go b/app/dns/resolver_activity_test.go
 new file mode 100644
-index 0000000..6866f47
+index 0000000..cbe2fa8
 --- /dev/null
 +++ b/app/dns/resolver_activity_test.go
-@@ -0,0 +1,131 @@
+@@ -0,0 +1,156 @@
 +package dns_test
 +
 +import (
@@ -80,6 +147,18 @@ index 0000000..6866f47
 +		Handler: wire.HandlerFunc(func(w wire.ResponseWriter, msg *wire.Msg) {
 +			upstream.Add(1)
 +			answer := new(wire.Msg).SetReply(msg)
++			switch msg.Question[0].Name {
++			case "missing.example.":
++				answer.Rcode = wire.RcodeNameError
++				_ = w.WriteMsg(answer)
++				return
++			case "down.example.":
++				answer.Rcode = wire.RcodeServerFailure
++				_ = w.WriteMsg(answer)
++				return
++			case "silent.example.":
++				return
++			}
 +			answer.Answer = []wire.RR{&wire.A{Hdr: wire.RR_Header{
 +				Name: msg.Question[0].Name, Rrtype: wire.TypeA, Class: wire.ClassINET, Ttl: 120,
 +			}, A: net.IPv4(192, 0, 2, 1)}}
@@ -110,7 +189,7 @@ index 0000000..6866f47
 +			{"address":"127.0.0.1","port":%s,"id":%q,"domains":["full:prefer.example"],"expectedIPs":["192.0.2.1"],"skipFallback":true},
 +			{"address":"127.0.0.1","port":%s,"id":%q,"domains":["full:retry.example"],"expectedIPs":["203.0.113.1"],"skipFallback":true},
 +			{"address":"fakedns","id":%q,"domains":["full:fake.example"],"skipFallback":true},
-+			{"address":"127.0.0.1","port":%s,"id":%q},
++			{"address":"127.0.0.1","port":%s,"id":%q,"timeoutMs":500},
 +			{"address":"127.0.0.1","port":%s,"id":%q,"skipFallback":true,"domains":["full:unused.example"]}
 +		]},
 +		"outbounds":[{"protocol":"freedom","tag":"direct"}],
@@ -141,6 +220,12 @@ index 0000000..6866f47
 +		t.Fatalf("expected cache miss, rejected preference, and two fallbacks, got %d", count)
 +	}
 +
++	for _, domain := range []string{"missing.example", "down.example", "silent.example"} {
++		_, _, err := client.LookupIP(domain, feature.IPOption{IPv4Enable: true})
++		if err == nil {
++			t.Fatalf("expected no addresses for %s", domain)
++		}
++	}
 +	transport := &http.Transport{DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
 +		return core.Dial(ctx, instance, xnet.TCPDestination(xnet.DomainAddress("metrics.example"), 80))
 +	}}
@@ -153,7 +238,7 @@ index 0000000..6866f47
 +	defer response.Body.Close()
 +	var metrics struct {
 +		Stats struct {
-+			Resolver map[string]struct{ Attempts int64 }
++			Resolver map[string]struct{ Attempts, Cached, Replies, Failed, Micros int64 }
 +		}
 +	}
 +	if response.StatusCode != http.StatusOK {
@@ -162,8 +247,15 @@ index 0000000..6866f47
 +	if err := json.NewDecoder(response.Body).Decode(&metrics); err != nil {
 +		t.Fatal(err)
 +	}
++	rows := metrics.Stats.Resolver
++	if rows[preference].Cached != 1 || rows[preference].Replies != 1 || rows[preference].Micros <= 0 ||
++		rows[rejected].Replies != 1 || rows[rejected].Failed != 0 ||
++		rows[fallback].Replies != 3 || rows[fallback].Failed != 2 ||
++		rows[synthetic].Replies != 0 || rows[unused].Replies != 0 {
++		t.Fatalf("wrong DNS outcomes: %+v", rows)
++	}
 +	for id, want := range map[string]int64{
-+		preference: 2, rejected: 1, fallback: 2, synthetic: 1, unused: 0,
++		preference: 2, rejected: 1, fallback: 5, synthetic: 1, unused: 0,
 +	} {
 +		counter, found := metrics.Stats.Resolver[id]
 +		if !found || counter.Attempts != want {
@@ -178,3 +270,115 @@ index 0000000..6866f47
 +	}
 +	return ip.Equal(net.ParseIP(expected))
 +}
+diff --git a/app/dns/resolver_stats.go b/app/dns/resolver_stats.go
+new file mode 100644
+index 0000000..e057658
+--- /dev/null
++++ b/app/dns/resolver_stats.go
+@@ -0,0 +1,85 @@
++package dns
++
++import (
++	"context"
++	stderrors "errors"
++	"net"
++	"sync"
++	"sync/atomic"
++	"time"
++
++	"github.com/xtls/xray-core/features/dns"
++	"golang.org/x/net/dns/dnsmessage"
++)
++
++// One observation per completed resolver lookup, even when A and AAAA
++// run together. Cache hits and abandoned parallel requests have no latency.
++type resolverStats struct {
++	attempts, cached atomic.Int64
++	mu               sync.Mutex
++	replies, failed  int64
++	elapsed          time.Duration
++}
++
++func (s *resolverStats) hit() {
++	if s != nil {
++		s.cached.Add(1)
++	}
++}
++
++func (s *resolverStats) finish(ctx context.Context, start time.Time, err error) {
++	if s == nil {
++		return
++	}
++	elapsed := time.Since(start)
++	if err != nil && (ctx.Err() == context.Canceled || stderrors.Is(err, context.Canceled)) {
++		return
++	}
++	// An authoritative negative answer is still a working DNS server.
++	failed := err != nil && !stderrors.Is(err, dns.ErrEmptyResponse) &&
++		!stderrors.Is(err, dns.RCodeError(dnsmessage.RCodeNameError))
++	if failed {
++		if e, ok := stderrors.AsType[*net.DNSError](err); ok && e.IsNotFound {
++			failed = false
++		}
++	}
++	s.mu.Lock()
++	if failed {
++		s.failed++
++	} else {
++		s.replies++
++		s.elapsed += elapsed
++	}
++	s.mu.Unlock()
++}
++
++func (s *resolverStats) snapshot() map[string]int64 {
++	s.mu.Lock()
++	replies, failed, elapsed := s.replies, s.failed, s.elapsed
++	s.mu.Unlock()
++	row := map[string]int64{"attempts": s.attempts.Load()}
++	if replies > 0 {
++		row["replies"] = replies
++		row["micros"] = elapsed.Microseconds()
++	}
++	if failed > 0 {
++		row["failed"] = failed
++	}
++	if hits := s.cached.Load(); hits != 0 {
++		row["cached"] = hits
++	}
++	return row
++}
++
++func (d *DNS) WayrillResolverStats() map[string]map[string]int64 {
++	var rows map[string]map[string]int64
++	for _, c := range d.clients {
++		if c.metrics != nil {
++			if rows == nil {
++				rows = make(map[string]map[string]int64)
++			}
++			rows[c.id] = c.metrics.snapshot()
++		}
++	}
++	return rows
++}
+diff --git a/app/metrics/metrics.go b/app/metrics/metrics.go
+index 9295457..bef7c7f 100644
+--- a/app/metrics/metrics.go
++++ b/app/metrics/metrics.go
+@@ -154,7 +154,15 @@ func (p *MetricsHandler) handleDebugVars(w http.ResponseWriter, r *http.Request)
+ 		}
+ 		vars[kv.Key] = value
+ 	})
+-	vars["stats"] = marshalJSON(p.stats())
++	stats := p.stats()
++	if provider, ok := core.MustFromContext(p.ctx).GetFeature(dns.ClientType()).(interface {
++		WayrillResolverStats() map[string]map[string]int64
++	}); ok {
++		if rows := provider.WayrillResolverStats(); len(rows) != 0 {
++			stats["resolver"] = rows
++		}
++	}
++	vars["stats"] = marshalJSON(stats)
+ 	vars["observatory"] = marshalJSON(p.observatoryStatus())
+ 	// Read-only app telemetry. Shared authorities report through their existing
+ 	// authenticated health channel; ordinary cores report their local allocator.

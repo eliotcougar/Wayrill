@@ -3,12 +3,15 @@ import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { beforeEach, afterEach, expect, it, vi } from 'vitest';
 import * as dnsCompilation from '../graph/dnsCompilation';
+import { resolverActivityId } from '../graph/tags';
+import * as service from '../serviceClient';
+import { compileRuntimeGraph } from '../graph/runtime';
 import * as files from '../exportFile';
 import DnsEditor from './DnsEditor';
 import { makeNode } from '../graph/catalog';
 import { createDnsExample } from '../graph/example';
 import { createFakeDnsExample } from '../graph/fakeDnsExample';
-import { readDnsFilter, dnsFilterSettings } from '../graph/dns';
+import { readDnsFilter, dnsFilterSettings, newDnsRoute } from '../graph/dns';
 import { exportDnsRules } from '../graph/dnsRuleSource';
 import { updateGraphNode } from '../graph/model';
 import type { GraphState } from '../graph/types';
@@ -313,4 +316,74 @@ it('compiles the current DNS draft only on preview and exports the displayed fra
   await act(() => button('Export DNS fragment').click());
   expect(write).toHaveBeenCalledWith('wayrill-dns.xray-fragment.json', text);
   expect(compile).toHaveBeenCalledOnce();
+});
+
+it('combines a resolver used by multiple preferences and resets only the open group', async () => {
+  const graph = createDnsExample();
+  const filter = graph.nodes.find((n) => n.id === 'dns-routes')!;
+  const data = readDnsFilter(filter.data.settings);
+  data.rules.push({
+    ...newDnsRoute('local', 'second'),
+    name: 'Another preference',
+    domains: 'domain:other.test',
+  });
+  Object.assign(filter.data.settings, dnsFilterSettings(data));
+  const node = graph.nodes.find((n) => n.id === 'local-dns')!;
+  const applied = compileRuntimeGraph(graph).resolverActivity;
+  const runtime = {
+    connected: true,
+    capabilities: ['xray.statistics.dns'],
+    snapshot: {
+      serviceVersion: 'test',
+      apiVersion: 1,
+      instanceId: 'qa',
+      ownerSid: 'qa',
+      uptimeSeconds: 5,
+      config: { present: true, revision: 7, sha256: 'test' },
+      core: { state: 'running', generation: 2, pid: null, version: 'test', lastError: null },
+      systemProxy: { managed: false, conflict: false, recoveryPending: false },
+    },
+  };
+  const ids = [resolverActivityId(0), resolverActivityId(1)];
+  const request = { instanceId: 'qa', generation: 2, revision: 7, ids };
+  const call = vi
+    .spyOn(service, 'serviceCall')
+    .mockResolvedValueOnce({
+      pending: false,
+      rows: {
+        [ids[0]]: { sinceMs: 1000, replies: 1, micros: 10000, failed: 1, cached: 100 },
+        [ids[1]]: { sinceMs: 1000, replies: 3, micros: 90000, failed: 0, cached: 0 },
+      },
+    })
+    .mockRejectedValueOnce(new Error('Routing changed.'))
+    .mockResolvedValue({ pending: true });
+  const apply = vi.fn();
+  await act(() =>
+    root.render(
+      <DnsEditor
+        node={node}
+        graph={graph}
+        statistics={{ runtime, applied }}
+        onApply={apply}
+        onClose={vi.fn()}
+      />,
+    ),
+  );
+  expect(call).not.toHaveBeenCalled();
+  await act(async () => button('Statistics').click());
+  expect(call).toHaveBeenCalledWith('traffic.dns', request);
+  const row = host.querySelector('table[aria-label="DNS server statistics"] tbody tr')!;
+  expect([...row.querySelectorAll('td')].map((c) => c.textContent)).toEqual([
+    '5',
+    '100',
+    '25 ms',
+    new Intl.NumberFormat(undefined, { style: 'percent' }).format(0.2) + '1 failed',
+  ]);
+  await act(async () => button('Reset DNS counters').click());
+  expect(host.querySelector('[role=alert]')?.textContent).toContain('Routing changed.');
+  await act(async () => button('Reset DNS counters').click());
+  expect(call).toHaveBeenLastCalledWith('traffic.resetDns', request);
+  expect(button('Reset DNS counters').disabled).toBe(true);
+  expect(host.querySelector('[role=alert]')).toBeNull();
+  expect(apply).not.toHaveBeenCalled();
 });

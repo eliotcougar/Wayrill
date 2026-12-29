@@ -1,6 +1,6 @@
 //! One HTTP/1.0 response from the authenticated metrics bridge. Xray can
 //! leave the virtual stream open after the response, so EOF is never required.
-use super::{is_resolver_id, ResolverCounts, Sample};
+use super::{is_resolver_id, resolvers::Samples as ResolverCounts, Sample};
 use serde::{
     de::{value::MapAccessDeserializer, MapAccess, Visitor},
     Deserialize, Deserializer,
@@ -63,131 +63,10 @@ pub(crate) struct Counters {
     pub(super) outbound: BTreeMap<String, Directions>,
     #[serde(default, deserialize_with = "resolver_counts")]
     pub(super) resolver: Option<ResolverCounts>,
-    #[serde(default, deserialize_with = "pressure_counts")]
-    pub(super) pressure: Pressure,
-}
-
-pub(super) type Pressure = BTreeMap<String, BTreeMap<String, u64>>;
-
-// Use the same monotonic observation interval as the endpoint counters.
-// An absent baseline, a counter reset or a gap has no measurable rate.
-pub(super) fn pressure_sample(
-    current: &Pressure,
-    previous: &Pressure,
-    interval: Option<std::time::Duration>,
-) -> Pressure {
-    const PAYLOADS: [&str; 6] = [
-        "highUpload",
-        "normalUpload",
-        "backgroundUpload",
-        "highDownload",
-        "normalDownload",
-        "backgroundDownload",
-    ];
-    let mut sample = current.clone();
-    for (scope, row) in &mut sample {
-        let Some((elapsed, baseline)) = interval.zip(previous.get(scope)) else {
-            continue;
-        };
-        for key in PAYLOADS {
-            let Some((now, then)) = row.get(key).zip(baseline.get(key)) else {
-                continue;
-            };
-            if let Some(delta) = now.checked_sub(*then) {
-                let Some(rate) =
-                    (u128::from(delta) * 1_000_000_000).checked_div(elapsed.as_nanos())
-                else {
-                    continue;
-                };
-                if let Ok(value) = u64::try_from(rate) {
-                    row.insert(format!("{key}Rate"), value);
-                }
-            }
-        }
-    }
-    sample
-}
-
-// One lookup distribution plus queue, pacing and eight TCP stages per class.
-const TCP_STAGES: usize = 3 * 8;
-const DISTRIBUTIONS: usize = 7 + TCP_STAGES;
-const COUNTERS: usize = 58 + 3; // Includes a DNS error counter per class.
-const MAX_BUCKETS: usize = 15;
-const MAX_RAW: usize = COUNTERS + DISTRIBUTIONS * MAX_BUCKETS;
-const MAX_SUMMARY: usize = COUNTERS + DISTRIBUTIONS * 2 + TCP_STAGES;
-
-// Group once per sample. Each observation increments a single bucket, so
-// derive counts and ranks from the same buckets even during a busy interval.
-fn pressure_row(row: &serde_json::Map<String, Value>) -> Option<BTreeMap<String, u64>> {
-    if row.len() > MAX_RAW {
-        return None;
-    }
-    let mut counters = BTreeMap::new();
-    let mut groups = BTreeMap::<&str, Vec<(u32, u64)>>::new();
-    for (key, value) in row {
-        let Some(count) = value.as_u64() else {
-            continue;
-        };
-        if key.ends_with("Rate")
-            || key.len() > 32
-            || !key.bytes().all(|b| b.is_ascii_alphanumeric())
-        {
-            continue;
-        }
-        if let Some((name, suffix)) = key.split_once("Ms") {
-            let bound = if suffix == "Overflow" {
-                u32::MAX
-            } else {
-                let Ok(bound) = suffix.parse() else { continue };
-                bound
-            };
-            groups.entry(name).or_default().push((bound, count));
-        } else {
-            counters.insert(key.clone(), count);
-        }
-    }
-    if counters.len() > COUNTERS || groups.len() > DISTRIBUTIONS {
-        return None;
-    }
-    for (name, mut buckets) in groups {
-        let total: u128 = buckets.iter().map(|(_, n)| u128::from(*n)).sum();
-        if total == 0 || name.len() + "P99Over".len() > 32 || buckets.len() > MAX_BUCKETS {
-            continue;
-        }
-        if name.contains("Tcp") {
-            counters.insert(format!("{name}Count"), u64::try_from(total).ok()?);
-        }
-        buckets.sort_unstable();
-        for percentile in [95u8, 99] {
-            let mut rank = (total * u128::from(percentile)).div_ceil(100);
-            let mut previous = 0;
-            for &(bound, count) in &buckets {
-                if rank <= u128::from(count) {
-                    let (kind, limit) = if bound == u32::MAX {
-                        ("Over", previous)
-                    } else {
-                        ("Ms", bound)
-                    };
-                    counters.insert(format!("{name}P{percentile}{kind}"), u64::from(limit));
-                    break;
-                }
-                rank -= u128::from(count);
-                previous = bound;
-            }
-        }
-    }
-    (counters.len() <= MAX_SUMMARY).then_some(counters)
-}
-
-fn pressure_counts<'de, D: Deserializer<'de>>(input: D) -> Result<Pressure, D::Error> {
-    let raw = Value::deserialize(input)?;
-    let mut result = Pressure::new();
-    for scope in ["host", "sharing"] {
-        if let Some(counters) = raw[scope].as_object().and_then(pressure_row) {
-            result.insert(scope.into(), counters);
-        }
-    }
-    Ok(result)
+    #[serde(default, deserialize_with = "super::pressure::deserialize")]
+    pub(super) pressure: super::pressure::Pressure,
+    #[serde(skip)]
+    pub(super) requested_at: Option<Instant>,
 }
 
 // Optional diagnostics cannot invalidate an otherwise usable traffic sample.
@@ -201,8 +80,10 @@ fn resolver_counts<'de, D: Deserializer<'de>>(
         servers
             .into_iter()
             .filter_map(|(id, row)| {
-                let count = row["attempts"].as_u64()?;
-                is_resolver_id(&id).then_some((id, count))
+                if !is_resolver_id(&id) || !row.is_object() {
+                    return None;
+                }
+                Some((id, serde_json::from_value(row).ok()?))
             })
             .collect()
     }))
@@ -211,6 +92,12 @@ fn resolver_counts<'de, D: Deserializer<'de>>(
 #[derive(Deserialize)]
 struct Document {
     stats: Object<Counters>,
+    #[serde(
+        default,
+        rename = "routeTraffic",
+        deserialize_with = "super::routes::deserialize"
+    )]
+    routes: Option<super::routes::Totals>,
     #[serde(default)]
     observatory: Value,
     #[serde(default, rename = "fakeDns")]
@@ -272,6 +159,7 @@ pub(super) fn read(mut receive: impl FnMut(&mut [u8]) -> io::Result<usize>) -> i
     let Object(doc): Object<Document> =
         serde_json::from_slice(&response[start..]).map_err(|_| ErrorKind::InvalidData)?;
     Ok(Sample {
+        routes: doc.routes,
         counters: doc.stats.0,
         observatory: crate::observation::sanitize(&doc.observatory),
         fake_dns: crate::fakedns::Usage::from_metrics(&doc.fake_dns),
@@ -368,48 +256,7 @@ mod tests {
     use serde_json::json;
     use std::io::Read;
 
-    #[test]
-    fn priority_rates_require_two_consistent_measurements() {
-        let old: Pressure =
-            serde_json::from_value(json!({"host":{"highUpload":100,"normalDownload":92}})).unwrap();
-        let new: Pressure = serde_json::from_value(
-            json!({"host":{"highUpload":160,"normalDownload":5},"sharing":{"highUpload":90}}),
-        )
-        .unwrap();
-        let sample = pressure_sample(&new, &old, Some(std::time::Duration::from_millis(1500)));
-        assert_eq!(sample["host"]["highUploadRate"], 40);
-        assert!(!sample["host"].contains_key("normalDownloadRate"));
-        assert!(!sample["sharing"].contains_key("highUploadRate"));
-        assert_eq!(pressure_sample(&new, &old, None), new);
-    }
-
     const BODY: &str = r#"{"stats":{"inbound":{},"outbound":{}}}"#;
-
-    #[test]
-    fn delay_ranks_follow_numeric_buckets_and_preserve_the_open_tail() {
-        let sample: Counters = serde_json::from_value(json!({
-            "inbound":{}, "outbound":{}, "pressure":{"host":{
-                "lookupMs4":94, "lookupMs100":3, "lookupMs16":1, "lookupMs2000":0,
-                "lookupMsOverflow":2, "lookups":101, "normalWaitMs4":0,
-                "backgroundPaceMs32":4,
-                "highTcpDialMs1":98, "highTcpDialMs200":2,
-                "highTcpFailedMs10000":3, "backgroundTcpIdentifyMs500":8,
-                "backgroundTcpIdentifyMsOverflow":1
-            }}
-        }))
-        .unwrap();
-        assert_eq!(
-            json!(sample.pressure["host"]),
-            json!({
-                "lookups":101, "lookupP95Ms":16, "lookupP99Over":2000,
-                "backgroundPaceP95Ms":32, "backgroundPaceP99Ms":32,
-                "highTcpDialCount":100, "highTcpDialP95Ms":1, "highTcpDialP99Ms":200,
-                "highTcpFailedCount":3, "highTcpFailedP95Ms":10000, "highTcpFailedP99Ms":10000,
-                "backgroundTcpIdentifyCount":9, "backgroundTcpIdentifyP95Over":500,
-                "backgroundTcpIdentifyP99Over":500
-            })
-        );
-    }
 
     fn decode(mut bytes: &[u8], chunk: usize) -> io::Result<Sample> {
         read(|buf| {
@@ -452,7 +299,9 @@ mod tests {
                     stats.outbound["name [ } \" \\ \u{1F917}"].downlink,
                     Some(456)
                 );
-                assert_eq!(stats.resolver.unwrap(), BTreeMap::from([(id.into(), 17)]));
+                let resolvers = stats.resolver.unwrap();
+                assert_eq!(resolvers.len(), 1);
+                assert_eq!(resolvers[id].attempts, 17);
                 assert_eq!(json!(stats.pressure), json!({"host":{"udpPending":8}}));
                 assert_eq!(
                     sample.observatory,
@@ -467,9 +316,10 @@ mod tests {
     fn bad_optional_diagnostics_do_not_invalidate_traffic() {
         let data = b"HTTP/1.1 200 OK\r\n\r\n\
             {\"stats\":{\"inbound\":{},\"outbound\":{},\"resolver\":[]},\
-            \"observatory\":false,\"fakeDns\":[{\"capacity\":0}]}";
+            \"routeTraffic\":{\"wrr-bad\":[1,null]},\"observatory\":false,\"fakeDns\":[{\"capacity\":0}]}";
         let sample = decode(data, 1).unwrap();
         assert!(sample.counters.resolver.is_none());
+        assert!(sample.routes.is_none());
         assert!(sample.observatory.is_null());
         assert!(sample.fake_dns.is_none());
     }

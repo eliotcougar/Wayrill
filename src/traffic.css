@@ -304,6 +304,20 @@
 .priority-stats .priority-traffic {
   min-width: 672px;
 }
+.priority-tcp th:first-child {
+  width: max(144px, 20%);
+}
+.priority-tcp td {
+  white-space: normal;
+}
+@media (max-width: 840px) {
+  .priority-tcp strong {
+    display: block;
+  }
+  .priority-tcp strong span {
+    display: none;
+  }
+}
 .priority-stats .priority-paced {
   min-width: 768px;
 }
@@ -381,4 +395,43 @@
 .priority-stats + .priority-stats {
   padding-top: var(--space-2);
   border-top: 1px solid var(--border);
+}
+
+.dns-statistics {
+  height: 100%;
+  overflow: auto;
+  padding: var(--space-4) var(--space-5);
+}
+.dns-statistics-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+  margin-bottom: var(--space-3);
+  flex-wrap: wrap;
+  color: var(--text-secondary);
+}
+.dns-statistics-table {
+  table-layout: fixed;
+  min-width: 540px;
+}
+.dns-statistics-table thead th {
+  padding: var(--table-cell-padding);
+}
+.dns-statistics-table th:nth-child(4) {
+  width: 20%;
+}
+.dns-statistics-table th:first-child {
+  width: 32%;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.dns-statistics-table small {
+  display: block;
+  font-size: 11px;
+  font-weight: 400;
+  color: var(--text-secondary);
+}
+.dns-statistics-table td.priority-loss {
+  color: var(--warning);
 }

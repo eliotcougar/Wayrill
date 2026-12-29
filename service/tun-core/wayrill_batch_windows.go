@@ -28,11 +28,11 @@ type wayrillResult struct {
 
 // First observations and retries have independent, bounded IPC capacity.
 type wayrillBatcher struct {
-	ctx    context.Context
-	cancel context.CancelFunc
-	worker sync.WaitGroup
-	udp    lookupQueues
-	tcp    [3]lookupQueues
+	ctx      context.Context
+	cancel   context.CancelFunc
+	worker   sync.WaitGroup
+	udp, dns lookupQueues
+	tcp      [3]lookupQueues
 }
 
 type lookupQueues struct {
@@ -46,7 +46,9 @@ func newWayrillBatcher(m *wayrillAttribution) *wayrillBatcher {
 	b.udp = b.start(4, wayrillUDPPendingLimit, nil)
 	if m != nil && m.priority != nil && m.endpoint != "" {
 		// Separate lanes keep a peer burst from filling the observer ahead of
-		// interactive requests. Together with UDP we use at most 20 of 32 slots.
+		// interactive requests. Together with UDP we use at most 22 of 32 slots.
+		// DNS must still verify ownership, without queuing behind bulk UDP.
+		b.dns = b.start(1, wayrillBatchLimit, nil)
 		for level := range b.tcp {
 			b.tcp[level] = b.start(1+level, maxWaitingPerClass, &m.pressure.lookupQueue)
 		}

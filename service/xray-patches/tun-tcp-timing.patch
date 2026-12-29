@@ -1,3 +1,65 @@
+diff --git a/app/stats/stats.go b/app/stats/stats.go
+index 6df8c49..06ffe2f 100644
+--- a/app/stats/stats.go
++++ b/app/stats/stats.go
+@@ -11,11 +11,12 @@ import (
+ 
+ // Manager is an implementation of stats.Manager.
+ type Manager struct {
+-	access     sync.RWMutex
+-	counters   map[string]*Counter
+-	onlineMaps map[string]*OnlineMap
+-	channels   map[string]*Channel
+-	running    bool
++	wayrillTimings map[string]func(map[string]int64)
++	access         sync.RWMutex
++	counters       map[string]*Counter
++	onlineMaps     map[string]*OnlineMap
++	channels       map[string]*Channel
++	running        bool
+ }
+ 
+ // NewManager creates an instance of Statistics Manager.
+@@ -281,3 +282,23 @@ func init() {
+ 		return NewManager(ctx, config.(*Config))
+ 	}))
+ }
++
++// Publish per-adapter histograms in bulk instead of registering a separate
++// named counter for every stage, class and duration.
++func (m *Manager) RegisterWayrillTimings(scope string, appendTo func(map[string]int64)) {
++	m.access.Lock()
++	defer m.access.Unlock()
++	if m.wayrillTimings == nil {
++		m.wayrillTimings = make(map[string]func(map[string]int64))
++	}
++	m.wayrillTimings[scope] = appendTo
++}
++func (m *Manager) AppendWayrillTimings(rows map[string]map[string]int64) {
++	m.access.RLock()
++	defer m.access.RUnlock()
++	for scope, appendTo := range m.wayrillTimings {
++		if row := rows[scope]; row != nil {
++			appendTo(row)
++		}
++	}
++}
+diff --git a/app/metrics/metrics.go b/app/metrics/metrics.go
+index 9295457..10cea1d 100644
+--- a/app/metrics/metrics.go
++++ b/app/metrics/metrics.go
+@@ -206,6 +206,11 @@ func (p *MetricsHandler) stats() map[string]map[string]map[string]int64 {
+ 		}
+ 		return true
+ 	})
++	if timings, ok := p.statsManager.(interface {
++		AppendWayrillTimings(map[string]map[string]int64)
++	}); ok {
++		timings.AppendWayrillTimings(resp["pressure"])
++	}
+ 	return resp
+ }
+ 
 diff --git a/common/session/session.go b/common/session/session.go
 index 0e7658b..e3ac3d3 100644
 --- a/common/session/session.go

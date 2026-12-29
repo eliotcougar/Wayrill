@@ -1,3 +1,4 @@
+import type { GlowMode } from './trafficDisplay';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   graphActivity,
@@ -49,12 +50,14 @@ export function useGraphActivityPreference() {
  */
 export type GraphActivitySource = {
   enabled: boolean;
+  mode?: GlowMode;
   graph: GraphState;
   compilation: RuntimeCompilation | null;
   runtime: RuntimeController;
 };
 export default function useGraphActivity({
   enabled,
+  mode,
   graph,
   compilation,
   runtime,
@@ -150,6 +153,17 @@ export default function useGraphActivity({
       Date.now() - timestamp < 8000
         ? traffic.endpoints
         : [];
-    return graphActivity(plan, activity?.rules ?? [], endpoints, activity?.resolvers);
-  }, [active, plan, recent, instance, generation, revision, ratesExpired, traffic, timestamp]);
+    return graphActivity(plan, activity, endpoints, mode);
+  }, [
+    active,
+    plan,
+    mode,
+    recent,
+    instance,
+    generation,
+    revision,
+    ratesExpired,
+    traffic,
+    timestamp,
+  ]);
 }

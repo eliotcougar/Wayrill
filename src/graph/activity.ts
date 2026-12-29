@@ -1,3 +1,4 @@
+import type { GlowMode } from '../trafficDisplay';
 import { sourceConnectionKind } from './connectionTypes';
 import { isDisabledInbound, isGraphInbound } from './inboundState';
 import { getOutputPorts } from './catalog';
@@ -8,6 +9,7 @@ import type { RuntimeCompilation } from './runtime';
 
 export const GRAPH_ACTIVITY_KEY = 'wayrill.appearance.trafficGlow';
 
+type PayloadRate = { uploadPerSecond: number; downloadPerSecond: number };
 export type ActivitySnapshot = {
   instanceId: string;
   generation: number | null;
@@ -15,6 +17,8 @@ export type ActivitySnapshot = {
   state: 'collecting' | 'stopped';
   /** Routing matches in the last two seconds, grouped by compiled rule index. */
   rules: { index: number; matches: number }[];
+  /** Sparse measured bytes/s. Missing telemetry is distinct from idle. */
+  rates?: ({ index: number } & PayloadRate)[] | null;
   resolvers?: { id: string; attempts: number }[];
 };
 type ActivityPath = { edges: string[]; ports: string[] };
@@ -22,10 +26,13 @@ export type ActivityPlan = {
   rules: Map<number, ActivityPath>;
   resolvers: Map<string, ActivityPath>;
   inlets: Map<string, string>;
+  trafficEdges: Set<string>;
 };
 export type GraphActivity = {
   edges: ReadonlyMap<string, number>;
   ports: ReadonlyMap<string, number>;
+  rates?: ReadonlyMap<string, PayloadRate>;
+  trafficEdges?: ReadonlySet<string>;
 };
 export const noGraphActivity: GraphActivity = { edges: new Map(), ports: new Map() };
 export const activityPortKey = (node: string, type: string, port: string) =>
@@ -68,7 +75,12 @@ export function graphActivityPlan(
   }
   const routing = jsonRecord(compilation.config.routing) ? compilation.config.routing : {};
   const rules = jsonArray(routing.rules) ? routing.rules : [];
-  const plan: ActivityPlan = { rules: new Map(), resolvers: new Map(), inlets: new Map() };
+  const plan: ActivityPlan = {
+    rules: new Map(),
+    resolvers: new Map(),
+    inlets: new Map(),
+    trafficEdges: new Set(),
+  };
   for (const node of nodes.values()) {
     if (!isGraphInbound(node.data.kind)) continue;
     const ports = getOutputPorts(node.data.kind, node.data);
@@ -99,8 +111,9 @@ export function graphActivityPlan(
     if (input) hops.unshift(input);
     const route = path(hops);
     if (route.edges.length) plan.rules.set(index, route);
+    for (const id of route.edges) plan.trafficEdges.add(id);
   }
-  for (const [id, hops] of Object.entries(compilation.resolverActivity ?? {})) {
+  for (const [id, { hops }] of Object.entries(compilation.resolverActivity ?? {})) {
     const route = path(hops);
     if (route.edges.length) plan.resolvers.set(id, route);
   }
@@ -113,26 +126,78 @@ export const activityIntensity = (matches: number) =>
     ? Math.min(1, Math.log1p(matches * 4) / Math.log1p(200))
     : 0;
 
+const throughputIntensity = (bytes: number) =>
+  Math.min(1, Math.log1p(bytes / 1024) / Math.log1p(100 * 1024));
+
+type Load = PayloadRate & { matches: number; attempts: number };
+function load(totals: Map<string, Load>, key: string) {
+  let row = totals.get(key);
+  if (!row) {
+    row = { matches: 0, attempts: 0, uploadPerSecond: 0, downloadPerSecond: 0 };
+    totals.set(key, row);
+  }
+  return row;
+}
+
+function levels(totals: Map<string, Load>, mode: GlowMode) {
+  const result = new Map<string, number>();
+  for (const [key, row] of totals) {
+    if (row.attempts) {
+      result.set(key, activityIntensity(row.attempts));
+      continue;
+    }
+    const heat =
+      mode === 'connections' ? 0 : throughputIntensity(row.uploadPerSecond + row.downloadPerSecond);
+    const flash = mode === 'throughput' ? 0 : activityIntensity(row.matches);
+    // A new match can brighten an existing transfer without dimming it or
+    // washing out the rate of a busy link with many small connections.
+    const level = heat + (1 - heat) * flash * (mode === 'combined' ? 0.65 : 1);
+    if (level > 0) result.set(key, level);
+  }
+  return result;
+}
+
 export function graphActivity(
   plan: ActivityPlan,
-  rules: ActivitySnapshot['rules'],
+  activity: Pick<ActivitySnapshot, 'rules' | 'resolvers' | 'rates'> | null,
   endpoints: readonly TrafficEndpoint[] = [],
-  resolvers: ActivitySnapshot['resolvers'] = [],
+  mode: GlowMode = 'combined',
 ): GraphActivity {
-  const edges = new Map<string, number>(),
-    ports = new Map<string, number>();
-  const increment = (map: Map<string, number>, key: string, count: number) =>
-    map.set(key, (map.get(key) ?? 0) + count);
-  const add = (route: ActivityPath | undefined, matches: number) => {
-    if (!route || !Number.isFinite(matches) || matches <= 0) return;
-    for (const id of route.edges) increment(edges, id, matches);
-    for (const key of route.ports) increment(ports, key, matches);
-  };
-  for (const { index, matches } of rules) add(plan.rules.get(index), matches);
-  for (const { id, attempts } of resolvers) add(plan.resolvers.get(id), attempts);
-  const levels = new Map([...ports].map(([key, count]) => [key, activityIntensity(count)]));
-  // Only the main source port uses throughput; never smear its bytes across branches.
-  for (const key of plan.inlets.values()) levels.delete(key);
+  const { rules = [], resolvers = [], rates } = activity ?? {};
+  const edges = new Map<string, Load>(),
+    ports = new Map<string, Load>();
+  function add(route: ActivityPath | undefined, apply: (row: Load) => void) {
+    if (!route) return;
+    for (const id of route.edges) apply(load(edges, id));
+    for (const key of route.ports) apply(load(ports, key));
+  }
+  if (mode !== 'throughput') {
+    for (const { index, matches } of rules) {
+      if (Number.isFinite(matches) && matches > 0)
+        add(plan.rules.get(index), (row) => {
+          row.matches += matches;
+        });
+    }
+  }
+  for (const { index, uploadPerSecond: up, downloadPerSecond: down } of rates ?? []) {
+    if (!Number.isFinite(up) || !Number.isFinite(down) || up < 0 || down < 0) continue;
+    add(plan.rules.get(index), (row) => {
+      row.uploadPerSecond += up;
+      row.downloadPerSecond += down;
+    });
+  }
+  // Resolver links represent lookups, including cache hits, in every mode.
+  for (const { id, attempts } of resolvers) {
+    if (Number.isFinite(attempts) && attempts > 0)
+      add(plan.resolvers.get(id), (row) => {
+        row.attempts += attempts;
+      });
+  }
+  const display = mode === 'combined' && !rates ? 'connections' : mode;
+  const edgeLevels = levels(edges, display);
+  const portLevels = levels(ports, display);
+  // Input connector totals are measured directly, never redistributed to branches.
+  for (const key of plan.inlets.values()) portLevels.delete(key);
   for (const endpoint of endpoints) {
     const key = endpoint.scope === 'inbound' ? plan.inlets.get(endpoint.tag) : undefined;
     if (!key) continue;
@@ -140,11 +205,12 @@ export function graphActivity(
       (sum, value) => sum + (value != null && Number.isFinite(value) && value > 0 ? value : 0),
       0,
     );
-    if (rate > 0) levels.set(key, Math.min(1, Math.log1p(rate / 1024) / Math.log1p(100 * 1024)));
+    if (rate > 0) portLevels.set(key, throughputIntensity(rate));
   }
-  if (!edges.size && !levels.size) return noGraphActivity;
   return {
-    edges: new Map([...edges].map(([key, count]) => [key, activityIntensity(count)])),
-    ports: levels,
+    edges: edgeLevels,
+    ports: portLevels,
+    rates: rates ? edges : undefined,
+    trafficEdges: plan.trafficEdges,
   };
 }

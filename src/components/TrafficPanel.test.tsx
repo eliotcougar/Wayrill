@@ -375,6 +375,7 @@ it('keeps both TUN priority rows stable while paused without fetching endpoint p
                   highTcpDnsP95Ms: 200,
                   highTcpDnsP99Over: 20000,
                   highTcpDnsErrors: 2,
+                  highTcpFailedCount: 3,
                 },
                 sharing: { priorityEnabled: 1, normalStarted: 71 },
               },
@@ -394,6 +395,7 @@ it('keeps both TUN priority rows stable while paused without fetching endpoint p
   expect(text('ICS TUN')).not.toContain('Routing DNS');
   expect(text('TUN adapter')).toContain('≤200 / >20000 ms');
   expect(text('TUN adapter')).toContain('58 samples · 2 failed');
+  expect(text('TUN adapter')).toContain('Failed or cancelled');
   const inProgress = [...host.querySelectorAll('dt')].find(
     (entry) => entry.textContent === 'In progress',
   );
@@ -407,6 +409,65 @@ it('keeps both TUN priority rows stable while paused without fetching endpoint p
   expect(text('TUN adapter')).toContain('59');
   expect(text('TUN adapter')).toContain('59 samples');
   expect(serviceCall).not.toHaveBeenCalledWith('traffic.endpoints', expect.anything());
+});
+
+it('resets only priority counters and keeps real averages separate from percentile ceilings', async () => {
+  const run = vi.fn().mockResolvedValue(undefined);
+  const sinceMs = Date.now() - 120000;
+  const pressure = {
+    host: {
+      priorityEnabled: 1,
+      sinceMs,
+      highTcpTimeoutCount: 3,
+      highTcpTimeoutMicros: 48006000,
+      highTcpTimeoutP95Ms: 20000,
+      highTcpTimeoutP99Ms: 20000,
+      highTcpCancelledCount: 1,
+      highTcpCancelledMicros: 2000,
+      highTcpCancelledP95Ms: 4,
+      highTcpCancelledP99Ms: 4,
+      highTcpFailedCount: 2,
+      highTcpFailedMicros: 60000,
+      highTcpFailedP95Ms: 50,
+      highTcpFailedP99Ms: 50,
+    },
+  };
+  await act(async () =>
+    root.render(
+      <TrafficMonitor
+        runtime={{
+          ...runtime({
+            ...traffic,
+            lastSample: { ...sample(2), timestampMs: Date.now() },
+            connectionPressure: pressure,
+          }),
+          run,
+          capabilities: [
+            'xray.statistics',
+            'xray.statistics.resetPriority',
+            'xray.statistics.reset',
+          ],
+        }}
+        open
+        onClose={vi.fn()}
+      />,
+    ),
+  );
+  await click('Priority');
+  expect(host.querySelector('time')?.dateTime).toBe(new Date(sinceMs).toISOString());
+  const rows = [...host.querySelectorAll('table[aria-label="TUN adapter TCP setup"] tbody tr')].map(
+    (tr) => tr.textContent,
+  );
+  expect(rows).toEqual([
+    expect.stringContaining('Connect timeout16.00 s · ≤20 / ≤20 s'),
+    expect.stringContaining('Connect cancelled2.00 ms'),
+    expect.stringContaining('Connect error30.00 ms'),
+  ]);
+  await click('Reset priority counters');
+  expect(run).toHaveBeenCalledExactlyOnceWith('traffic.resetPriority');
+  await click('Overview');
+  await click('Reset counters');
+  expect(run).toHaveBeenLastCalledWith('traffic.reset');
 });
 
 it('separates completed waits from live gauges and only shows pacing for configured directions', async () => {

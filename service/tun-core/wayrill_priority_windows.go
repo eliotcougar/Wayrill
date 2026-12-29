@@ -95,7 +95,14 @@ var workerPriority = sync.OnceValues(func() (*trafficPriority, error) {
 	return p, nil
 })
 
+// DNS, DoT and DoQ can block a new connection in any class. HTTPS is
+// intentionally not promoted: port 443 does not identify a DoH request.
+func dnsPort(port uint16) bool { return port == 53 || port == 853 }
+
 func (p *trafficPriority) level(shared bool, email string, port uint16) priorityLevel {
+	if dnsPort(port) {
+		return high
+	}
 	if shared {
 		switch p.Rules.Sharing {
 		case "high":

@@ -56,7 +56,13 @@ a Wi-Fi or adapter change.
 
 Open **TUN adapter → Traffic priority**. Under **Background**, choose **Add apps…**, select your torrent client and click **Done**. Use **High** for an interactive app. You can also enter destination ports such as `443, 5000-5010`. Ports apply to both TCP and UDP. Prefer an application rule when several apps use the same port.
 
-An application match takes precedence over a port. High wins if the same process matches both application lists. All other host connections use normal priority. For devices using Internet sharing, choose **Traffic priority for shared devices** in **ICS TUN**. Apply the graph to activate the changes.
+When traffic priority is active, TCP and UDP to destination ports 53 and 853
+always use **High**, including queries from Background apps and shared devices.
+This covers standard DNS, DNS over TLS and DNS over QUIC. DNS over HTTPS on
+port 443 follows the usual rules because it shares that port with web traffic.
+Xray's own resolver requests bypass the TUN scheduler.
+
+For other traffic, an application match takes precedence over a port. High wins if the same process matches both application lists. All other host connections use normal priority. For devices using Internet sharing, choose **Traffic priority for shared devices** in **ICS TUN**. Apply the graph to activate the changes.
 
 Background starts initially share a budget of about 240 new TCP connections and 500 new UDP destinations per second across both adapters. Wayrill can admit more when lookups are fast and slow down when applications wait. If many peers are slow to answer, Wayrill also limits how many Background TCP connections can be opening at once. Established transfers, UDP and higher priorities do not consume these slots. This works even with both bandwidth limits blank. Priority never changes a routing rule or outbound.
 
@@ -68,7 +74,13 @@ In **Traffic statistics → Priority**, compare **Queued starts** and **Avg. wai
 
 **Rejected** includes starts turned away by a full queue. For Background TCP, it also counts unanswered attempts cancelled to make room for new ones and starts refused to leave Windows ports available for other apps. Wayrill eases these limits automatically as ports become available. If reachable peers often fail to connect, lower the connection rate in your torrent client.
 
-Expand **Queue diagnostics** for application lookups, long waits and UDP drops. For example, **p95 / p99** of **≤16 / ≤50 ms** means at least 95% of the recorded waits finished within 16 ms and at least 99% within 50 ms. Setup waits exclude application lookup time. Bandwidth waits appear only when a limit is set. Priority counters cover the current TUN session and reset when routing restarts. To turn scheduling off, clear both limits and the host lists and ports, then return sharing to **Normal** and apply.
+Expand **Queue diagnostics** for application lookups, long waits and UDP drops. For example, **p95 / p99** of **≤16 / ≤50 ms** means at least 95% of the recorded waits finished within 16 ms and at least 99% within 50 ms. Setup waits exclude application lookup time. Bandwidth waits appear only when a limit is set.
+
+**Since** shows when the current priority measurements began. Before reproducing
+a slowdown, click **Reset priority counters**. The next fresh sample
+starts a new period for both adapters. Active connections, queued work,
+traffic totals and chart history are preserved. Restarting routing also
+starts a new period.
 
 When new pages stall, expand **TCP setup** under the affected adapter. Compare
 the **High** and **Background** columns. A long **Application lookup** means
@@ -76,11 +88,24 @@ Wayrill waited for Windows to identify the app. If **Route selection** is
 slow, compare **Routing DNS** to see how much time lookups took. DNS is
 already included in route selection.
 
-**TCP connect** covers successful socket attempts. Failed and cancelled
-attempts appear separately. **Time to first reply** includes all setup and
-any wait for the client to send data or the server to answer. Only connections
-that returned data contribute. Each row has its own sample count, so the
-percentiles cannot be added together.
+Each cell shows the average followed by upper bounds for p95 and p99.
+A 16-second timeout falls in the **≤20 s** bucket. The average uses the
+measured durations, so it can distinguish two sets of attempts in that bucket.
+
+**Connected**, **Connect timeout**, **Connect cancelled** and **Connect error**
+count completed socket attempts. A cancelled attempt ended early, for example
+when an app stopped waiting for a peer. A refusal counts as an error. Retries
+can produce several attempts for one request, while a reused tunnel can carry
+many requests without opening a new socket. A high count of unsuccessful peer
+attempts alone cannot tell you how many pages failed to load.
+
+**Time to first reply** includes setup and any wait for the client to send
+data or the server to answer. Only connections that returned data contribute.
+Chained filters can make several routing decisions per connection. Each row
+has its own sample count, so the percentiles cannot be added together.
+
+To turn scheduling off, clear both limits and the host lists and ports, then
+return sharing to **Normal** and apply.
 
 ### Retain or remove adapters
 

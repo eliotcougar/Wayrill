@@ -635,7 +635,10 @@ export function dnsProblems(
 
 export interface DnsFragment {
   dns: Record<string, unknown> & { servers: Record<string, unknown>[] };
-  resolverActivity?: Record<string, RoutingInput[]>;
+  resolverActivity?: Record<
+    string,
+    { hops: RoutingInput[]; server?: { nodeId: string; entryId: string } }
+  >;
   queryInputs?: Record<string, RoutingInput>;
   outbounds: Record<string, unknown>[];
   routing: { rules: Record<string, unknown>[]; balancers?: Record<string, unknown>[] };
@@ -736,11 +739,11 @@ export function compileDnsGraph(graph: GraphState, options: DnsCompileOptions = 
   const resolverActivity: DnsFragment['resolverActivity'] = options.includeResolverActivity
     ? {}
     : undefined;
-  const trackResolver = (output?: string) => {
+  const trackResolver = (output?: string, server?: { nodeId: string; entryId: string }) => {
     if (!resolverActivity) return;
     const hops = [{ nodeId: handler.id, port: 'resolver' }];
     if (output !== undefined) hops.push({ nodeId: selector.id, port: output });
-    resolverActivity[resolverActivityId(servers.length)] = hops;
+    resolverActivity[resolverActivityId(servers.length)] = { hops, server };
   };
   const addGroup = (id: string, output?: string, rule?: DnsRoute) => {
     const group = graph.nodes.find((n) => n.id === id);
@@ -797,7 +800,7 @@ export function compileDnsGraph(graph: GraphState, options: DnsCompileOptions = 
         throw new Error(
           `${group.data.label}: localhost uses Windows DNS, which returns to this captured handler. Use a real DNS server, or a local service address such as 127.0.0.1.`,
         );
-      trackResolver(output);
+      trackResolver(output, { nodeId: id, entryId: entry.id });
       servers.push({
         address: entry.address,
         ...(literal(entry.address) ? { port: entry.port } : {}),

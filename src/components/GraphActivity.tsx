@@ -4,6 +4,10 @@ import {
   useCallback,
   useContext,
   useLayoutEffect,
+  useImperativeHandle,
+  useEffect,
+  useRef,
+  type Ref,
   useMemo,
   useState,
   useSyncExternalStore,
@@ -11,12 +15,15 @@ import {
   type CSSProperties,
   type ReactNode,
 } from 'react';
+import { createPortal } from 'react-dom';
+import { formatRate } from '../traffic';
+import { useTrafficDisplay } from '../trafficDisplay';
 import { Handle } from '@xyflow/react';
 import { activityPortKey, noGraphActivity, type GraphActivity } from '../graph/activity';
 import useGraphActivity, { type GraphActivitySource } from '../useGraphActivity';
 import { useLiveSnapshot } from '../useRuntime';
 
-type DecorationKind = keyof GraphActivity;
+type DecorationKind = 'edges' | 'ports';
 type Listener = () => void;
 
 class ActivityStore {
@@ -71,18 +78,100 @@ export function useGraphActivityLevel(kind: DecorationKind, id: string): number 
   return useSyncExternalStore(subscribe, () => store?.level(kind, id), idleLevel);
 }
 
+type PointerPosition = Pick<MouseEvent, 'clientX' | 'clientY'>;
+export type LinkHover = {
+  enter: (id: string, point: PointerPosition) => void;
+  move: (point: PointerPosition) => void;
+  leave: () => void;
+};
+
+/** Keep pointer motion out of React Flow and layout. Only the tooltip moves. */
+function position(tip: HTMLDivElement, { clientX: x, clientY: y }: PointerPosition) {
+  const dx = x > window.innerWidth - 220 ? 'calc(-100% - 14px)' : '14px';
+  const dy = y > window.innerHeight - 86 ? 'calc(-100% - 16px)' : '16px';
+  tip.style.transform = `translate(${x}px, ${y}px) translate(${dx}, ${dy})`;
+}
+
 /** Polling state belongs to the decorations, not the entire editor. */
 export function GraphActivityProvider({
   children,
+  hoverRef,
   ...source
-}: GraphActivitySource & { children: ReactNode }) {
-  const snapshot = useLiveSnapshot(source.runtime.snapshot, source.enabled);
-  const activity = useGraphActivity({ ...source, runtime: { ...source.runtime, snapshot } });
+}: GraphActivitySource & { children: ReactNode; hoverRef?: Ref<LinkHover> }) {
+  const [hovered, setHovered] = useState<string | null>(null);
+  const [inspecting, setInspecting] = useState(false);
+  const point = useRef<PointerPosition>({ clientX: 0, clientY: 0 });
+  const tip = useRef<HTMLDivElement>(null);
+  useImperativeHandle(
+    hoverRef,
+    () => ({
+      enter(id, { clientX, clientY }) {
+        point.current = { clientX, clientY };
+        setHovered(id);
+      },
+      move({ clientX, clientY }) {
+        point.current = { clientX, clientY };
+        if (tip.current) position(tip.current, point.current);
+      },
+      leave() {
+        setHovered(null);
+      },
+    }),
+    [],
+  );
+  useEffect(() => {
+    if (!hovered) return;
+    const clear = () => setHovered(null);
+    if (!source.compilation || !source.graph.edges.some((edge) => edge.id === hovered)) {
+      clear();
+      return;
+    }
+    // With glow off, crossing a wire should not start a polling session.
+    const delay = !source.enabled ? setTimeout(() => setInspecting(true), 180) : undefined;
+    window.addEventListener('blur', clear);
+    window.addEventListener('pointerdown', clear);
+    document.addEventListener('visibilitychange', clear);
+    return () => {
+      clearTimeout(delay);
+      setInspecting(false);
+      window.removeEventListener('blur', clear);
+      window.removeEventListener('pointerdown', clear);
+      document.removeEventListener('visibilitychange', clear);
+    };
+  }, [hovered, source.graph.edges, source.compilation, source.enabled]);
+  const { rate, glowMode } = useTrafficDisplay();
+  const enabled = source.enabled || (hovered !== null && inspecting);
+  const snapshot = useLiveSnapshot(source.runtime.snapshot, enabled);
+  const activity = useGraphActivity({
+    ...source,
+    enabled,
+    mode: glowMode,
+    runtime: { ...source.runtime, snapshot },
+  });
   const [store] = useState(() => new ActivityStore());
   useLayoutEffect(() => store.update(activity), [store, activity]);
+  const show = !!hovered && activity.trafficEdges?.has(hovered);
+  const rates = hovered ? activity.rates?.get(hovered) : null;
+  useLayoutEffect(() => {
+    if (tip.current) position(tip.current, point.current);
+  }, [show, hovered]);
   return (
     <GraphActivityContext.Provider value={source.enabled ? store : null}>
       {children}
+      {show &&
+        createPortal(
+          <div ref={tip} role="tooltip" className="link-rates">
+            <span className="traffic-up">↑ Upload</span>
+            <strong>
+              {formatRate(activity.rates ? (rates?.uploadPerSecond ?? 0) : null, rate)}
+            </strong>
+            <span className="traffic-down">↓ Download</span>
+            <strong>
+              {formatRate(activity.rates ? (rates?.downloadPerSecond ?? 0) : null, rate)}
+            </strong>
+          </div>,
+          document.body,
+        )}
     </GraphActivityContext.Provider>
   );
 }

@@ -4,6 +4,8 @@ package tun
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -30,6 +32,27 @@ func TestWayrillPriorityMatchesVerifiedBitsBeforePorts(t *testing.T) {
 	} {
 		if got := p.level(tc.shared, tc.email, tc.port); got != tc.want {
 			t.Errorf("%+v: got %d", tc, got)
+		}
+	}
+}
+
+func TestWayrillDNSPriority(t *testing.T) {
+	p := &trafficPriority{Rules: priorityPolicy{Sharing: "background", Background: priorityClass{Ports: [][2]uint16{{1, 65535}}}}}
+	p.streams.capacity = [3]int{1, 1, 1}
+	m := wayrillAttribution{priority: p}
+	for _, shared := range []bool{false, true} {
+		in := &session.Inbound{User: &protocol.MemoryUser{}, WayrillShared: shared}
+		flow := m.bandwidth(t.Context(), in, 443)
+		if flow.level != background || flow.class(53) != high || flow.class(853) != high || !p.measuresTCP(shared, high) {
+			t.Fatal("wrong DNS alias or timing class", shared)
+		}
+		lease, err := m.admit(t.Context(), in, net.TCPDestination(net.LocalHostIP, 53))
+		if err != nil {
+			t.Fatal(err)
+		}
+		lease.finish()
+		if in.WayrillTrackDial != nil {
+			t.Fatal("DNS dial entered background cancellation pool")
 		}
 	}
 }
@@ -256,14 +279,15 @@ func TestWayrillQueuePressureTracksHandoffAndDrain(t *testing.T) {
 }
 
 func TestWayrillTCPStageIsolation(t *testing.T) {
+	m := new(wayrillAttribution)
+	sm, err := stats.NewManager(t.Context(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := new(trafficPriority)
+	p.Rules.Sharing = "high"
+	m.pressure.register(sm, true, p)
 	synctest.Test(t, func(t *testing.T) {
-		m := new(wayrillAttribution)
-		highStats := &m.pressure.tcp[high]
-		for _, h := range []*delayHistogram{&highStats.reply, &highStats.dial, &highStats.failed, &highStats.identify} {
-			for i := range h {
-				h[i] = new(stats.Counter)
-			}
-		}
 		in := &session.Inbound{WayrillShared: true}
 		w := new(TCPWriter)
 		now := time.Now()
@@ -274,10 +298,16 @@ func TestWayrillTCPStageIsolation(t *testing.T) {
 		in.TimeTCP(session.WayrillDial).End(nil)
 		w.reply.observe()
 		w.reply.observe()
-		if highStats.identify[0].Value() != 0 || highStats.dial[0].Value() != 1 ||
-			highStats.failed[0].Value() != 0 || highStats.dial[11].Value() != 0 ||
-			highStats.failed[11].Value() != 1 || highStats.reply[11].Value() != 1 {
-			t.Fatal("shared traffic invented an app lookup, mixed retries, or counted more than one reply")
+		in.WayrillTCP.ObserveTCP(session.WayrillDial, 16*time.Second, fmt.Errorf("dial: %w", context.DeadlineExceeded))
+		in.WayrillTCP.ObserveTCP(session.WayrillDial, 2300*time.Microsecond, errors.New("refused"))
+		in.WayrillTCP.ObserveTCP(session.WayrillDNS, 55*time.Millisecond, context.Canceled)
+		row := map[string]int64{}
+		sm.AppendWayrillTimings(map[string]map[string]int64{"sharing": row})
+		if row["highTcpIdentifyMs1"] != 0 || row["highTcpDialMs1"] != 1 ||
+			row["highTcpCancelledMs5000"] != 1 || row["highTcpCancelledMicros"] != 3000000 ||
+			row["highTcpTimeoutMicros"] != 16000000 || row["highTcpFailedMicros"] != 2300 ||
+			row["highTcpReplyMs5000"] != 1 || row["highTcpDnsErrors"] != 1 {
+			t.Fatal("unexpected TCP observations", row)
 		}
 	})
 }

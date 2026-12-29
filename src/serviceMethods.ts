@@ -109,10 +109,13 @@ export type ServiceMethod =
   | 'system.capture.set'
   | 'system.capture.setScope'
   | 'timezone.probeStart'
+  | 'traffic.dns'
+  | 'traffic.resetDns'
   | 'traffic.endpoints'
   | 'traffic.get'
   | 'traffic.history'
   | 'traffic.reset'
+  | 'traffic.resetPriority'
   | 'tun.adapters.get'
   | 'tun.adapters.remove'
   | 'tun.adapters.set'
@@ -218,6 +221,32 @@ export type Contracts = {
   'resources.uploadChunk': [{ upload: string; offset: number; hex: string }, Received];
   'resources.uploadCommit': [{ upload: string }, ResourceStatus];
   'resources.uploadCancel': [{ upload: string }, ImportResult];
+  'traffic.dns': [
+    { instanceId: string; generation: number; revision: number; ids: Array<string> },
+    (
+      | { pending: true }
+      | {
+          pending: false;
+          rows: Record<
+            string,
+            { sinceMs: number; replies: number; micros: number; failed: number; cached: number }
+          >;
+        }
+    ),
+  ];
+  'traffic.resetDns': [
+    { instanceId: string; generation: number; revision: number; ids: Array<string> },
+    (
+      | { pending: true }
+      | {
+          pending: false;
+          rows: Record<
+            string,
+            { sinceMs: number; replies: number; micros: number; failed: number; cached: number }
+          >;
+        }
+    ),
+  ];
   'tun.sharing.health': [Record<string, never>, Health];
   'tun.sharing.repair': [{ expectedSession: string; routeOnly: boolean }, Health];
   'tun.sharing.restore': [Record<string, never>, ServiceSnapshot];

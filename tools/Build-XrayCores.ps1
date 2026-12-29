@@ -115,6 +115,7 @@ try {
         $taskPin.build.windowsInterfacePatch=$taskPin.build.windowsInterfacePatchSha256
         $taskPin.build.routingFallbackPatch=$taskPin.build.routingFallbackPatchSha256
         $taskPin.build.routingDecisionsPatch=$taskPin.build.routingDecisionsPatchSha256
+        $taskPin.build.routeTrafficPatch=$taskPin.build.routeTrafficPatchSha256
     }
     Invoke-CorePatches -Source $taskSource -Patches $taskPatches
     # App-owned executable initialization uses Xray's public listener hook.
@@ -181,7 +182,7 @@ try {
         if(@($taskRuntimePackages | Where-Object { $_ -match '^gvisor\.dev/gvisor(?:/|$)' }).Count){throw 'Obsolete gVisor code is linked into the TUN runtime.'}
         if(-not $SkipTests){
             $taskTunTests=@(Get-ChildItem (Join-Path $taskProject 'service/tun-core') -Filter '*_test.go' | ForEach-Object {Join-Path $taskSource ('proxy/tun/'+$_.Name)})
-            foreach ($package in 'proxy/freedom','app/dns','app/router') {
+            foreach ($package in 'proxy/freedom','app/dns','app/router','app/dispatcher') {
                 $taskTunTests+=@(Get-ChildItem (Join-Path $taskSource $package) -Filter 'wayrill_*_test.go' | ForEach-Object FullName)
             }
             $taskTunTests+=@(Get-ChildItem (Join-Path $taskProject 'service/core-control') -Filter '*_test.go' | ForEach-Object {Join-Path $taskSource ('main/wayrill_control_'+$_.Name)})

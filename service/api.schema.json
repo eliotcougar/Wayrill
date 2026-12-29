@@ -1529,6 +1529,54 @@
         {
           "type": "object",
           "properties": {
+            "apiVersion": { "const": 1 },
+            "id": { "type": "integer", "minimum": 0, "maximum": 18446744073709552000 },
+            "method": { "enum": ["traffic.dns", "traffic.resetDns"] },
+            "params": {
+              "type": "object",
+              "properties": {
+                "instanceId": { "type": "string", "minLength": 1 },
+                "generation": { "type": "integer", "minimum": 0 },
+                "revision": { "type": "integer", "minimum": 0 },
+                "ids": {
+                  "type": "array", "minItems": 1, "maxItems": 1024,
+                  "items": { "type": "string", "pattern": "^wra-[a-zA-Z0-9_-]{22}$" }
+                }
+              },
+              "required": ["instanceId", "generation", "revision", "ids"],
+              "additionalProperties": false
+            }
+          },
+          "required": ["apiVersion", "id", "method", "params"],
+          "additionalProperties": false,
+          "x-result": "{ pending: true } | { pending: false; rows: Record<string, { sinceMs: number; replies: number; micros: number; failed: number; cached: number }> }"
+        },
+        {
+          "type": "object",
+          "properties": {
+            "apiVersion": {
+              "const": 1
+            },
+            "id": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 18446744073709552000
+            },
+            "method": {
+              "const": "traffic.resetPriority"
+            },
+            "params": {
+              "type": "object",
+              "properties": {},
+              "additionalProperties": false
+            }
+          },
+          "required": ["apiVersion", "id", "method"],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
             "apiVersion": {
               "const": 1
             },
@@ -2669,7 +2717,7 @@
           "propertyNames": { "enum": ["host", "sharing"] },
           "additionalProperties": {
             "type": "object",
-            "maxProperties": 153,
+            "maxProperties": 202,
             "propertyNames": { "pattern": "^[A-Za-z0-9]{1,32}$" },
             "additionalProperties": { "type": "integer", "minimum": 0 }
           }

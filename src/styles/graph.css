@@ -230,6 +230,29 @@
     display: none;
   }
 }
+.link-rates {
+  position: fixed;
+  top: 0;
+  left: 0;
+  pointer-events: none;
+  z-index: 100;
+  display: grid;
+  grid-template-columns: auto 1fr;
+  align-items: center;
+  gap: 4px 10px;
+  min-width: 168px;
+  padding: 8px 10px;
+  border: 1px solid var(--border-strong);
+  border-radius: 7px;
+  background: var(--surface-raised);
+  box-shadow: 0 4px 14px var(--shadow);
+  font-size: 11px;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+.link-rates strong {
+  text-align: right;
+}
 .canvas-controls {
   bottom: 7px !important;
   right: 7px !important;

@@ -1,10 +1,14 @@
 // @vitest-environment jsdom
-import { act } from 'react';
+import { act, createRef } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import useGraphActivity, { useGraphActivityPreference } from './useGraphActivity';
 import { activityPortKey, GRAPH_ACTIVITY_KEY } from './graph/activity';
-import { GraphActivityProvider, useGraphActivityLevel } from './components/GraphActivity';
+import {
+  type LinkHover,
+  GraphActivityProvider,
+  useGraphActivityLevel,
+} from './components/GraphActivity';
 import { serviceCall } from './serviceClient';
 import type { RuntimeController } from './useRuntime';
 import { createProxyStarter } from './graph/examples';
@@ -169,7 +173,7 @@ it('lights a retained DNS profile after upgrade without repainting the editor', 
   const dnsGraph = createDnsExample();
   const compilation = compileRuntimeGraph(dnsGraph);
   const edge = dnsGraph.edges.find((item) => item.id === 'dns-local')!;
-  const resolver = Object.entries(compilation.resolverActivity!).find(([, hops]) =>
+  const resolver = Object.entries(compilation.resolverActivity!).find(([, { hops }]) =>
     hops.some(({ nodeId, port }) => nodeId === edge.source && port === edge.sourceHandle),
   )![0];
   const target = activityPortKey(edge.target, 'target', edge.targetHandle ?? 'in');
@@ -240,4 +244,53 @@ it('lights a retained DNS profile after upgrade without repainting the editor', 
   expect(editorRenders).toBe(1);
   expect([lit, repeated, cleared]).toEqual([2, 0, 2]);
   expect(rendered.get('unrelated')).toBe(1);
+});
+
+it('reads rates on demand while glow is off and stops polling when a hovered link disappears', async () => {
+  const hover = createRef<LinkHover>();
+  const runtime = {
+    connected: true,
+    capabilities: ['routing.activity'],
+    savedRevision: 1,
+    snapshot: { instanceId: 'service', core: { state: 'running', generation: 1 } },
+  } as RuntimeController;
+  const view = (edges = graph.edges) => (
+    <GraphActivityProvider
+      enabled={false}
+      hoverRef={hover}
+      runtime={runtime}
+      graph={{ ...graph, edges }}
+      compilation={compiled}
+    >
+      <span />
+    </GraphActivityProvider>
+  );
+  const tooltip = () => document.body.querySelector('[role="tooltip"]')?.textContent;
+  const report = (rates: ActivitySnapshot['rates']) =>
+    vi.mocked(serviceCall).mockResolvedValue({ ...snapshot(), rules: [], rates });
+  report(null);
+  await act(async () => root.render(view()));
+  expect(serviceCall).not.toHaveBeenCalled();
+  await act(async () => hover.current!.enter('proxy-data', { clientX: 30, clientY: 20 }));
+  await tick(100);
+  await act(async () => hover.current!.leave());
+  await tick(500);
+  expect(serviceCall).not.toHaveBeenCalled();
+  await act(async () => hover.current!.enter('proxy-data', { clientX: 30, clientY: 20 }));
+  await tick(250);
+  expect(tooltip()).toContain('—');
+  report([{ index, uploadPerSecond: 2048, downloadPerSecond: 1048576 }]);
+  await tick(1000);
+  expect(tooltip()).toContain('2.0 KiB/s');
+  expect(tooltip()).toContain('1.0 MiB/s');
+  for (let i = 0; i < 100; i++) hover.current!.move({ clientX: i, clientY: 20 });
+  expect(serviceCall).toHaveBeenCalledTimes(2);
+  report([]);
+  await tick(1000);
+  expect(tooltip()).toContain('0.0 KiB/s');
+  await act(async () => root.render(view([])));
+  expect(tooltip()).toBeUndefined();
+  const count = vi.mocked(serviceCall).mock.calls.length;
+  await tick(5000);
+  expect(serviceCall).toHaveBeenCalledTimes(count);
 });

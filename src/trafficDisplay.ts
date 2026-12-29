@@ -2,15 +2,24 @@ import { useSyncExternalStore } from 'react';
 import { jsonRecord, parseJson } from './graph/xrayJson';
 export type RateUnit = 'bits' | 'bytes' | 'binary';
 export type AmountUnit = 'bytes' | 'binary';
+export type GlowMode = 'connections' | 'throughput' | 'combined';
+export const validGlowMode = (value: unknown): value is GlowMode =>
+  value === 'connections' || value === 'throughput' || value === 'combined';
 export type GraphStyle = 'bars' | 'sawtooth' | 'smooth';
 interface TrafficDisplay {
   rate: RateUnit;
   amount: AmountUnit;
   graphStyle: GraphStyle;
+  glowMode: GlowMode;
 }
 // Keep the original key so existing unit preferences and backups still work.
 export const TRAFFIC_DISPLAY_KEY = 'wayrill.traffic.units';
-const defaults: TrafficDisplay = { rate: 'binary', amount: 'binary', graphStyle: 'bars' };
+const defaults: TrafficDisplay = {
+  rate: 'binary',
+  amount: 'binary',
+  graphStyle: 'bars',
+  glowMode: 'combined',
+};
 const validRate = (v: unknown): v is RateUnit =>
   typeof v === 'string' && ['bits', 'bytes', 'binary'].includes(v);
 const validAmount = (v: unknown): v is AmountUnit =>
@@ -22,6 +31,7 @@ export function validTrafficDisplay(value: Record<string, unknown>) {
   return (
     validRate(value.rate) &&
     validAmount(value.amount) &&
+    (value.glowMode === undefined || validGlowMode(value.glowMode)) &&
     (value.graphStyle === undefined || validStyle(value.graphStyle))
   );
 }
@@ -30,6 +40,7 @@ function displayWith(value: Record<string, unknown>, fallback: TrafficDisplay): 
   return {
     rate: validRate(value.rate) ? value.rate : fallback.rate,
     amount: validAmount(value.amount) ? value.amount : fallback.amount,
+    glowMode: validGlowMode(value.glowMode) ? value.glowMode : fallback.glowMode,
     graphStyle: validStyle(value.graphStyle) ? value.graphStyle : fallback.graphStyle,
   };
 }

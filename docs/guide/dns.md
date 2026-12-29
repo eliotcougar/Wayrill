@@ -87,6 +87,26 @@ wrong resolver. It can also explain why a name fails even though the fallback
 resolver works. Keep a connected real fallback for an ordinary general-purpose
 setup. Managed FakeDNS requires it for real-IP lookups.
 
+## Compare DNS servers
+
+Open **DNS server(s) → Statistics** on the running graph. Choose **Reset DNS
+counters**, wait for the next sample, then reproduce the slowdown. The reset
+affects only this group. Routing, the DNS cache and other statistics stay intact.
+Counters start over when the core restarts.
+
+- **Lookups** counts completed uncached lookups, including failures. Each
+  server gets its own result, even when another server answers on fallback.
+  The same entry used by several preferences has one combined row.
+- **Avg. response** measures how long Xray waited for a valid reply. A reply
+  saying the name does not exist (NXDOMAIN) counts as a response.
+- **Failure rate** shows the share of lookups that timed out or returned a
+  resolver error. Cancelled parallel requests are excluded.
+- **Cache hits** appear separately. If only this number changes, try a new
+  name that matches the same preference to exercise the server.
+
+A dash means there are no qualifying samples. Check the DNS handler and
+filter if a server you expected to see has no activity.
+
 ## Make sure DNS reaches the handler
 
 Connecting a DNS node does not redirect every DNS request made by Windows.

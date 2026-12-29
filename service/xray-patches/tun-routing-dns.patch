@@ -1,5 +1,5 @@
 diff --git a/app/dns/cache_controller.go b/app/dns/cache_controller.go
-index 8695a40..6ef97de 100644
+index 937f58d..c3b0e6d 100644
 --- a/app/dns/cache_controller.go
 +++ b/app/dns/cache_controller.go
 @@ -21,6 +21,7 @@ const (
@@ -11,22 +11,22 @@ index 8695a40..6ef97de 100644
  	disableCache    bool
  	serveStale      bool
 diff --git a/app/dns/nameserver.go b/app/dns/nameserver.go
-index 7eac8af..9f0bbb8 100644
+index 466d348..c55e9a3 100644
 --- a/app/dns/nameserver.go
 +++ b/app/dns/nameserver.go
-@@ -153,6 +153,7 @@ func NewClient(
+@@ -150,6 +150,7 @@ func NewClient(
  		}
  		if cached, ok := server.(CachedNameserver); ok {
  			cache := cached.getCacheController()
 +			cache.listener = loopbackListener(server)
  			cache.queryTimeout = max(cache.queryTimeout, timeoutMs)
- 		}
- 
+ 			cache.metrics = client.metrics
+ 		} else if local, ok := server.(*LocalNameServer); ok {
 diff --git a/app/dns/nameserver_cached.go b/app/dns/nameserver_cached.go
-index 0aace3f..bd08fb7 100644
+index dc4a907..27a21d3 100644
 --- a/app/dns/nameserver_cached.go
 +++ b/app/dns/nameserver_cached.go
-@@ -34,7 +34,9 @@ func queryIP(ctx context.Context, s CachedNameserver, domain string, option dns.
+@@ -35,7 +35,9 @@ func queryIP(ctx context.Context, s CachedNameserver, domain string, option dns.
  				if cache.serveStale && (cache.serveExpiredTTL == 0 || cache.serveExpiredTTL < ttl) {
  					errors.LogDebugInner(ctx, err, cache.name, " cache OPTIMISTE ", fqdn, " -> ", ips)
  					log.Record(&log.DNSLog{Server: cache.name, Domain: fqdn, Result: ips, Status: log.DNSCacheOptimiste, Elapsed: 0, Error: err})
@@ -34,10 +34,10 @@ index 0aace3f..bd08fb7 100644
 +					if !cache.listener.ownsFlow(ctx) {
 +						refresh(ctx, s, fqdn, option)
 +					}
+ 					cache.metrics.hit()
  					return ips, 1, err
  				}
- 			}
-@@ -43,6 +45,11 @@ func queryIP(ctx context.Context, s CachedNameserver, domain string, option dns.
+@@ -45,6 +47,11 @@ func queryIP(ctx context.Context, s CachedNameserver, domain string, option dns.
  		errors.LogDebug(ctx, "DNS cache is disabled. Querying IP for ", fqdn, " at ", cache.name)
  	}
  
@@ -46,9 +46,9 @@ index 0aace3f..bd08fb7 100644
 +	if cache.listener.ownsFlow(ctx) {
 +		return nil, 0, errors.New("local resolver cannot query itself")
 +	}
- 	return fetch(ctx, s, fqdn, option)
- }
- 
+ 	if cache.metrics == nil {
+ 		return fetch(ctx, s, fqdn, option)
+ 	}
 diff --git a/app/dns/wayrill_route.go b/app/dns/wayrill_route.go
 new file mode 100644
 index 0000000..19777bf

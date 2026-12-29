@@ -1,8 +1,12 @@
 //! Read-only Xray metrics through an authenticated, service-owned loopback SOCKS bridge.
 //! Runtime instrumentation is separate from the saved/exported user configuration.
 mod metrics;
+mod pressure;
+mod resolvers;
+mod routes;
 use crate::{display_names::DisplayNames, storage};
 use metrics::{Counters, Directions};
+pub(crate) use resolvers::Request as DnsRequest;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{cmp::Ordering, sync::Arc};
@@ -19,9 +23,7 @@ use wayrill_protocol::{ApiError, Result};
 pub const SAMPLE_INTERVAL: Duration = Duration::from_secs(2);
 const MIN_RATE_INTERVAL: Duration = Duration::from_secs(1);
 const HISTORY_LIMIT: usize = 300;
-const RESOLVER_WINDOW: Duration = Duration::from_secs(4);
-
-type ResolverCounts = BTreeMap<String, u64>;
+const ACTIVITY_WINDOW: Duration = Duration::from_secs(4);
 
 pub(crate) fn instrument_resolvers(config: &mut Value) {
     let Some(dns) = config.get_mut("dns").and_then(Value::as_object_mut) else {
@@ -56,52 +58,10 @@ fn is_resolver_id(id: &str) -> bool {
         })
 }
 
-#[derive(Default)]
-struct ResolverActivity {
-    previous: Option<ResolverCounts>,
-    recent: ResolverCounts,
-    observed_at: Option<Instant>,
-}
-
-impl ResolverActivity {
-    fn record(&mut self, samples: Option<ResolverCounts>, now: Instant) {
-        self.recent.clear();
-        let consecutive = self
-            .observed_at
-            .is_some_and(|last| now.saturating_duration_since(last) < RESOLVER_WINDOW);
-        if consecutive {
-            if let (Some(previous), Some(current)) = (&self.previous, &samples) {
-                for (id, count) in current {
-                    let delta = count.saturating_sub(previous.get(id).copied().unwrap_or(*count));
-                    if delta > 0 {
-                        self.recent.insert(id.clone(), delta);
-                    }
-                }
-            }
-        }
-        // A failed sample requires a fresh baseline on recovery.
-        self.previous = samples;
-        self.observed_at = Some(now);
-    }
-
-    fn snapshot(&self, now: Instant) -> Value {
-        if self
-            .observed_at
-            .is_none_or(|at| now.saturating_duration_since(at) >= RESOLVER_WINDOW)
-        {
-            return json!([]);
-        }
-        json!(self
-            .recent
-            .iter()
-            .map(|(id, attempts)| json!({"id":id,"attempts":attempts}))
-            .collect::<Vec<_>>())
-    }
-}
-
 /// Stamp acquisition before handing counters back to the lifecycle coordinator.
 /// Waiting for its lock is not part of the measured traffic interval.
 pub struct Sample {
+    routes: Option<routes::Totals>,
     pub counters: Counters,
     pub observatory: Value,
     pub fake_dns: Option<crate::fakedns::Usage>,
@@ -294,15 +254,18 @@ impl MetricsEndpoint {
         };
         let mut bound = vec![0; count + 2];
         read_exact(&mut stream, deadline, &mut bound)?;
+        let requested_at = Instant::now();
         // HTTP/1.0 avoids chunked responses. No URL, destination or raw body is exposed to clients.
         write_all(
             &mut stream, deadline,
             b"GET /debug/vars HTTP/1.0\r\nHost: wayrill-metrics.internal\r\nConnection: close\r\n\r\n",
         )?;
-        metrics::read(|buf| {
+        let mut sample = metrics::read(|buf| {
             budget(&stream, deadline)?;
             stream.read(buf)
-        })
+        })?;
+        sample.counters.requested_at = Some(requested_at);
+        Ok(sample)
     }
 }
 
@@ -318,25 +281,16 @@ pub(crate) struct MetricsReading {
     pub revision: u64,
     pub counter_epoch: u64,
     pub traffic: Result<Sample>,
-    pub observed_at: Instant,
-    pub resolvers: Option<ResolverCounts>,
 }
 
 impl MetricsRequest {
     pub fn read(self) -> MetricsReading {
         let deadline = Instant::now() + READ_BUDGET;
-        let mut traffic = self.main.read_until(deadline);
-        let resolvers = traffic
-            .as_mut()
-            .ok()
-            .and_then(|sample| sample.counters.resolver.take());
         MetricsReading {
             generation: self.generation,
             revision: self.revision,
             counter_epoch: self.counter_epoch,
-            traffic,
-            observed_at: Instant::now(),
-            resolvers,
+            traffic: self.main.read_until(deadline),
         }
     }
 }
@@ -606,8 +560,9 @@ pub struct Traffic {
     accumulated_since_ms: Option<u64>,
     session: Counts,
     counters: [BTreeMap<String, Endpoint>; 2],
-    resolver_activity: ResolverActivity,
-    pressure: metrics::Pressure,
+    resolvers: resolvers::Resolvers,
+    routes: Option<routes::Window>,
+    pressure: pressure::Window,
     last: Option<Instant>,
     started: Instant,
     history: VecDeque<Point>,
@@ -636,8 +591,9 @@ impl Traffic {
             accumulated_since_ms,
             session: Counts::default(),
             counters: Default::default(),
-            resolver_activity: ResolverActivity::default(),
-            pressure: metrics::Pressure::default(),
+            resolvers: resolvers::Resolvers::default(),
+            routes: None,
+            pressure: pressure::Window::default(),
             last: None,
             started: now,
             history: VecDeque::new(),
@@ -666,8 +622,9 @@ impl Traffic {
             self.dirty = true;
         }
         self.generation = generation;
-        self.resolver_activity = ResolverActivity::default();
-        self.pressure.clear();
+        self.resolvers.begin();
+        self.routes = None;
+        self.pressure.begin();
         self.skip_next_point = false;
         self.revision = revision;
         self.session = Counts::default();
@@ -701,23 +658,53 @@ impl Traffic {
     }
     pub fn revision(&mut self, revision: u64) {
         if self.revision != revision {
-            self.resolver_activity = ResolverActivity::default();
-            self.pressure.clear();
+            self.resolvers.invalidate();
+            self.routes = None;
+            self.pressure.sample.clear();
         }
         self.revision = revision;
     }
-    pub(crate) fn record_resolvers(
-        &mut self,
-        revision: u64,
-        samples: Option<ResolverCounts>,
-        observed_at: Instant,
-    ) {
-        if self.revision == revision {
-            self.resolver_activity.record(samples, observed_at);
+    pub(crate) fn record_activity(&mut self, reading: &mut MetricsReading) {
+        if self.revision != reading.revision {
+            return;
+        }
+        if let Ok(sample) = &mut reading.traffic {
+            self.routes = sample.routes.take().map(|totals| {
+                routes::Window::next(self.routes.as_ref(), totals, sample.observed_at)
+            });
+            self.resolvers.record(
+                sample.counters.resolver.take(),
+                sample.observed_at,
+                sample.counters.requested_at.unwrap_or(sample.observed_at),
+                sample.timestamp_ms,
+            );
+        } else {
+            self.resolvers.invalidate();
+            self.routes = None;
         }
     }
+    pub(crate) fn route_rates(&self) -> Option<&[(String, [f64; 2])]> {
+        self.routes.as_ref()?.active(Instant::now())
+    }
     pub(crate) fn resolver_activity(&self) -> Value {
-        self.resolver_activity.snapshot(Instant::now())
+        self.resolvers.snapshot(Instant::now())
+    }
+    pub(crate) fn dns_statistics(
+        &mut self,
+        instance: &str,
+        request: DnsRequest,
+        reset: bool,
+    ) -> Result<Value> {
+        if request.instance_id != instance
+            || request.generation != self.generation
+            || request.revision != self.revision
+        {
+            return Err(ApiError::new(
+                "STALE_REVISION",
+                "Routing changed. Reopen the DNS server group.",
+            ));
+        }
+        self.resolvers.statistics(request.ids, reset)
     }
     pub fn include_outbound(&mut self, tag: &str) {
         self.counters[EndpointScope::Outbound as usize]
@@ -738,7 +725,12 @@ impl Traffic {
             .last
             .map(|last| now.duration_since(last))
             .filter(|d| *d >= MIN_RATE_INTERVAL && *d < Duration::from_secs(30));
-        self.pressure = metrics::pressure_sample(&value.pressure, &self.pressure, interval);
+        self.pressure.record(
+            &value.pressure,
+            value.requested_at.unwrap_or(now),
+            timestamp,
+            interval,
+        );
         let seconds = interval.map(|duration| duration.as_secs_f64());
         let mut delta = Counts::default();
         let (mut upload_valid, mut download_valid) = (seconds.is_some(), seconds.is_some());
@@ -805,6 +797,16 @@ impl Traffic {
             },
         )
     }
+    pub fn reset_priority(&mut self) -> Result<()> {
+        if self.pressure.sample.is_empty() {
+            return Err(ApiError::new(
+                "UNAVAILABLE",
+                "Priority counters require a running TUN adapter.",
+            ));
+        }
+        self.pressure.reset();
+        Ok(())
+    }
     pub fn reset(&mut self) -> Result<()> {
         if self.storage_blocked {
             return Err(ApiError::new("STATE_INTEGRITY", "Saved traffic totals could not be loaded. Repair the existing statistics file before resetting counters."));
@@ -837,8 +839,8 @@ impl Traffic {
     }
     pub fn stopped(&mut self) {
         self.state = "stopped";
-        self.resolver_activity = ResolverActivity::default();
-        self.pressure.clear();
+        self.resolvers = resolvers::Resolvers::default();
+        self.pressure = pressure::Window::default();
         self.error = None;
         self.last = None;
         let _ = self.persist();
@@ -888,8 +890,8 @@ impl Traffic {
             "endpointsTruncated":inbound + outbound > wayrill_protocol::MAX_SNAPSHOT_ENDPOINTS,
             "error":self.error,"persistenceError":self.persistence_error,
         });
-        if !self.pressure.is_empty() {
-            snapshot["connectionPressure"] = json!(self.pressure);
+        if !self.pressure.sample.is_empty() {
+            snapshot["connectionPressure"] = json!(self.pressure.sample);
         }
         snapshot["endpoints"] = Value::Array(rows.collect());
         snapshot
@@ -1361,6 +1363,77 @@ mod tests {
         json!({"inbounds":[{"tag":"client"}],"outbounds":[{"tag":"direct"},{"tag":"hop"}],"routing":{"rules":[{"outboundTag":"direct"}]}})
     }
     #[test]
+    fn priority_reset_subtracts_buckets_without_touching_rates_history_or_gauges() {
+        let mut t = tracker();
+        let start = Instant::now();
+        let reading = |n: u64, requested| {
+            let mut sample = counters(n, n);
+            sample.requested_at = Some(requested);
+            sample.pressure = serde_json::from_value(json!({
+                "host":{"priorityEnabled":1,"uploadLimit":100,"highUpload":2*n,"highActive":3,
+                   "highWaiting":2,"udpPending":1,"identifying":2,"highBacklog":12,
+                   "highTcpDialMs1000":400,"highTcpDialMs4":n,"highTcpDialMicros":400000000+2000*n,
+                   "lookupMs500":55,"lookupMs4":n,"lookups":55+n},
+                "sharing":{"normalStarted":n,"udpQueueDrops":n}
+            }))
+            .unwrap();
+            sample
+        };
+        t.record(&reading(10, start), start, 1000);
+        let before = t.history();
+        t.reset_priority().unwrap();
+        assert_eq!(t.history(), before);
+        assert_eq!(t.snapshot()["uploadBytes"], "10");
+        assert!(t.snapshot()["connectionPressure"]["host"]["highTcpDialCount"].is_null());
+        // An in-flight poll must not race the new measurement period.
+        t.record(&reading(20, start), start + Duration::from_secs(2), 3000);
+        let next = Instant::now();
+        t.record(&reading(30, next), start + Duration::from_secs(4), 5000);
+        t.revision(2);
+        t.record(&reading(40, next), start + Duration::from_secs(6), 7000);
+        t.record(&reading(50, next), start + Duration::from_secs(8), 9000);
+        let snapshot = t.snapshot();
+        let row = &snapshot["connectionPressure"]["host"];
+        assert_eq!(row["sinceMs"], 5000);
+        assert_eq!(row["highTcpDialCount"], 20);
+        assert_eq!(row["highTcpDialMicros"], 40000);
+        assert_eq!(row["highTcpDialP99Ms"], 4);
+        assert_eq!(row["lookupP95Ms"], 4);
+        assert_eq!(row["highUploadRate"], 10);
+        assert_eq!(row["highUpload"], 40);
+        for key in [
+            "highActive",
+            "highWaiting",
+            "highBacklog",
+            "udpPending",
+            "identifying",
+            "priorityEnabled",
+            "uploadLimit",
+        ] {
+            assert_eq!(row[key], reading(50, next).pressure["host"][key]);
+        }
+        assert_eq!(
+            snapshot["connectionPressure"]["sharing"]["udpQueueDrops"],
+            20
+        );
+        assert_eq!(snapshot["uploadBytes"], "50");
+        assert_eq!(snapshot["counterEpoch"], 0);
+        assert_eq!(snapshot["sampleId"], 5);
+        t.reset().unwrap();
+        t.record(&reading(60, next), start + Duration::from_secs(10), 11000);
+        assert_eq!(
+            t.snapshot()["connectionPressure"]["host"]["highTcpDialCount"],
+            30
+        );
+        t.begin(3, 3, &json!({}));
+        t.record(&reading(2, next), start + Duration::from_secs(12), 13000);
+        assert_eq!(
+            t.snapshot()["connectionPressure"]["host"]["highTcpDialCount"],
+            402
+        );
+    }
+
+    #[test]
     fn reset_is_durable_and_rebaselines_without_recounting_old_bytes() {
         let mut t = tracker();
         t.accumulated_since_ms = Some(1000);
@@ -1486,6 +1559,7 @@ mod tests {
         // The coordinator is busy for ten seconds. Both reads still carry their
         // actual acquisition times instead of the near-identical delivery times.
         let first = Sample {
+            routes: None,
             observatory: Value::Null,
             fake_dns: None,
             counters: counters(300, 800),
@@ -1493,6 +1567,7 @@ mod tests {
             timestamp_ms: 3000,
         };
         let second = Sample {
+            routes: None,
             observatory: Value::Null,
             fake_dns: None,
             counters: counters(1100, 3200),
@@ -1726,39 +1801,5 @@ mod tests {
         let saved = scripted.clone();
         instrument_resolvers(&mut scripted);
         assert_eq!(scripted, saved);
-    }
-
-    #[test]
-    fn resolver_activity_keeps_independent_baselines_and_expires() {
-        let at = Instant::now();
-        let preference = "wra-AAAAAAAAAAAAAAAAAAAAAA";
-        let fallback = "wra-BBBBBBBBBBBBBBBBBBBBBB";
-        let source = |a, b| {
-            Some(BTreeMap::from([
-                (preference.into(), a),
-                (fallback.into(), b),
-            ]))
-        };
-        let mut activity = ResolverActivity::default();
-        activity.record(source(50, 25), at);
-        assert_eq!(activity.snapshot(at), json!([]));
-        activity.record(source(52, 25), at + SAMPLE_INTERVAL);
-        assert_eq!(
-            activity.snapshot(at + SAMPLE_INTERVAL),
-            json!([{"id":preference,"attempts":2}])
-        );
-        activity.record(source(52, 26), at + SAMPLE_INTERVAL * 2);
-        assert_eq!(
-            activity.snapshot(at + SAMPLE_INTERVAL * 2),
-            json!([{"id":fallback,"attempts":1}])
-        );
-        assert_eq!(
-            activity.snapshot(at + SAMPLE_INTERVAL * 2 + RESOLVER_WINDOW),
-            json!([])
-        );
-        let later = at + RESOLVER_WINDOW + SAMPLE_INTERVAL * 3;
-        activity.record(None, later);
-        activity.record(source(100, 27), later + SAMPLE_INTERVAL);
-        assert_eq!(activity.snapshot(later + SAMPLE_INTERVAL), json!([]));
     }
 }

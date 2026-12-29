@@ -1,0 +1,403 @@
+diff --git a/app/dispatcher/default.go b/app/dispatcher/default.go
+index 8048187..e8b5603 100644
+--- a/app/dispatcher/default.go
++++ b/app/dispatcher/default.go
+@@ -444,6 +444,7 @@ func (d *DefaultDispatcher) routedDispatch(ctx context.Context, link *transport.
+ 
+ 	var handler outbound.Handler
+ 	var wayrillRule string
++	var meter *routing.WayrillTraffic
+ 
+ 	routingLink := routing_session.AsRoutingContext(ctx)
+ 	inTag := routingLink.GetInboundTag()
+@@ -466,6 +467,11 @@ func (d *DefaultDispatcher) routedDispatch(ctx context.Context, link *transport.
+ 			if h := d.ohm.GetHandler(outTag); h != nil {
+ 				isPickRoute = 2
+ 				wayrillRule = route.GetRuleTag()
++				if counted, ok := route.(interface {
++					WayrillMeter() *routing.WayrillTraffic
++				}); ok {
++					meter = counted.WayrillMeter()
++				}
+ 				if route.GetRuleTag() == "" {
+ 					errors.LogInfo(ctx, "taking detour [", outTag, "] for [", destination, "]")
+ 				} else {
+@@ -500,6 +506,16 @@ func (d *DefaultDispatcher) routedDispatch(ctx context.Context, link *transport.
+ 	ob.Tag = handler.Tag()
+ 	if isPickRoute == 0 || wayrillRule != "" {
+ 		reportDecision(ctx, wayrillRule, ob.Tag, destination)
++		if isPickRoute == 0 {
++			if r, ok := d.router.(interface {
++				WayrillFallback() *routing.WayrillTraffic
++			}); ok {
++				meter = r.WayrillFallback()
++			}
++		}
++		if meter != nil && decisions != nil {
++			measureWayrillLink(link, meter)
++		}
+ 	}
+ 	if accessMessage := log.AccessMessageFromContext(ctx); accessMessage != nil {
+ 		if tag := handler.Tag(); tag != "" {
+diff --git a/app/dispatcher/wayrill_traffic.go b/app/dispatcher/wayrill_traffic.go
+new file mode 100644
+index 0000000..b79a7e6
+--- /dev/null
++++ b/app/dispatcher/wayrill_traffic.go
+@@ -0,0 +1,59 @@
++package dispatcher
++
++import (
++	"sync/atomic"
++	"time"
++
++	"github.com/xtls/xray-core/common"
++	"github.com/xtls/xray-core/common/buf"
++	"github.com/xtls/xray-core/features/routing"
++	"github.com/xtls/xray-core/transport"
++	"github.com/xtls/xray-core/transport/pipe"
++)
++
++// Meter the routed payload after sniffing and before multiplexing, framing
++// or encryption. A cached prefix counts once, when the handler consumes it.
++func measureWayrillLink(link *transport.Link, meter *routing.WayrillTraffic) {
++	switch reader := link.Reader.(type) {
++	case *pipe.Reader:
++		link.Reader = reader.WithWayrillMeter(&meter.Upload)
++	case buf.TimeoutReader:
++		link.Reader = &routeReader{reader, &meter.Upload}
++	}
++	link.Writer = &routeWriter{link.Writer, &meter.Download}
++}
++
++type routeReader struct {
++	buf.TimeoutReader
++	bytes *atomic.Uint64
++}
++
++func (r *routeReader) Interrupt() { common.Interrupt(r.TimeoutReader) }
++func (r *routeReader) account(mb buf.MultiBuffer, err error) (buf.MultiBuffer, error) {
++	if len(mb) > 0 {
++		r.bytes.Add(uint64(mb.Len()))
++	}
++	return mb, err
++}
++func (r *routeReader) ReadMultiBuffer() (buf.MultiBuffer, error) {
++	return r.account(r.TimeoutReader.ReadMultiBuffer())
++}
++func (r *routeReader) ReadMultiBufferTimeout(d time.Duration) (buf.MultiBuffer, error) {
++	return r.account(r.TimeoutReader.ReadMultiBufferTimeout(d))
++}
++
++type routeWriter struct {
++	buf.Writer
++	bytes *atomic.Uint64
++}
++
++func (w *routeWriter) Close() error { return common.Close(w.Writer) }
++func (w *routeWriter) Interrupt()   { common.Interrupt(w.Writer) }
++func (w *routeWriter) WriteMultiBuffer(mb buf.MultiBuffer) error {
++	n := mb.Len()
++	if err := w.Writer.WriteMultiBuffer(mb); err != nil {
++		return err
++	}
++	w.bytes.Add(uint64(n))
++	return nil
++}
+diff --git a/app/dispatcher/wayrill_traffic_test.go b/app/dispatcher/wayrill_traffic_test.go
+new file mode 100644
+index 0000000..938a43b
+--- /dev/null
++++ b/app/dispatcher/wayrill_traffic_test.go
+@@ -0,0 +1,69 @@
++package dispatcher
++
++import (
++	"errors"
++	"github.com/xtls/xray-core/common"
++	"github.com/xtls/xray-core/common/buf"
++	"github.com/xtls/xray-core/features/routing"
++	"github.com/xtls/xray-core/transport"
++	"github.com/xtls/xray-core/transport/pipe"
++	"testing"
++	"time"
++)
++
++func TestWayrillRoutedPayload(t *testing.T) {
++	for _, sniff := range []bool{false, true} {
++		r, w := pipe.New()
++		out, back := pipe.New()
++		link := &transport.Link{Reader: r, Writer: back}
++		put := func(w buf.Writer, n int) {
++			b := buf.New()
++			b.Extend(int32(n))
++			if err := w.WriteMultiBuffer(buf.MultiBuffer{b}); err != nil {
++				t.Fatal(err)
++			}
++		}
++		put(w, 83)
++		if sniff {
++			cache := &cachedReader{reader: r}
++			prefix := buf.New()
++			if err := cache.Cache(prefix, time.Second); err != nil {
++				t.Fatal(err)
++			}
++			prefix.Release()
++			link.Reader = cache
++		}
++		var meter routing.WayrillTraffic
++		measureWayrillLink(link, &meter)
++		if _, piped := link.Reader.(*pipe.Reader); piped == sniff {
++			t.Fatal("mux reader identity changed")
++		}
++		mb, err := link.Reader.(buf.TimeoutReader).ReadMultiBufferTimeout(time.Second)
++		if err != nil {
++			t.Fatal(err)
++		}
++		buf.ReleaseMulti(mb)
++		put(w, 119)
++		mb, err = link.Reader.ReadMultiBuffer()
++		if err != nil {
++			t.Fatal(err)
++		}
++		buf.ReleaseMulti(mb)
++		put(link.Writer, 17)
++		if err := common.Close(link.Writer); err != nil {
++			t.Fatal(err)
++		}
++		mb, err = out.ReadMultiBuffer()
++		if mb.Len() != 17 || err != nil {
++			t.Fatal("reply lost", err)
++		}
++		buf.ReleaseMulti(mb)
++		if _, err = out.ReadMultiBufferTimeout(time.Second); err == nil || errors.Is(err, buf.ErrReadTimeout) {
++			t.Fatal("writer did not close")
++		}
++		common.Interrupt(link.Reader)
++		if meter.Upload.Load() != 202 || meter.Download.Load() != 17 {
++			t.Fatal("wrong payload counts")
++		}
++	}
++}
+diff --git a/app/metrics/metrics.go b/app/metrics/metrics.go
+index bef7c7f..74a65d4 100644
+--- a/app/metrics/metrics.go
++++ b/app/metrics/metrics.go
+@@ -19,6 +19,7 @@ import (
+ 	"github.com/xtls/xray-core/features/dns"
+ 	"github.com/xtls/xray-core/features/extension"
+ 	"github.com/xtls/xray-core/features/outbound"
++	"github.com/xtls/xray-core/features/routing"
+ 	feature_stats "github.com/xtls/xray-core/features/stats"
+ )
+ 
+@@ -162,6 +163,9 @@ func (p *MetricsHandler) handleDebugVars(w http.ResponseWriter, r *http.Request)
+ 			stats["resolver"] = rows
+ 		}
+ 	}
++	if source, ok := core.MustFromContext(p.ctx).GetFeature(routing.RouterType()).(interface{ WayrillRouteTraffic() map[string][2]uint64 }); ok {
++		vars["routeTraffic"] = marshalJSON(source.WayrillRouteTraffic())
++	}
+ 	vars["stats"] = marshalJSON(stats)
+ 	vars["observatory"] = marshalJSON(p.observatoryStatus())
+ 	// Read-only app telemetry. Shared authorities report through their existing
+diff --git a/app/router/config.go b/app/router/config.go
+index 6a4afc9..eb10551 100644
+--- a/app/router/config.go
++++ b/app/router/config.go
+@@ -11,6 +11,7 @@ import (
+ )
+ 
+ type Rule struct {
++	traffic     *routing.WayrillTraffic
+ 	Tag         string
+ 	RuleTag     string
+ 	Balancer    *Balancer
+diff --git a/app/router/router.go b/app/router/router.go
+index 14f3a5a..c509036 100644
+--- a/app/router/router.go
++++ b/app/router/router.go
+@@ -19,6 +19,7 @@ import (
+ 
+ // Router is an implementation of routing.Router.
+ type Router struct {
++	fallback       atomic.Pointer[routing.WayrillTraffic]
+ 	domainStrategy Config_DomainStrategy
+ 	rules          atomic.Pointer[[]*Rule]
+ 	script         *scriptEngine
+@@ -33,6 +34,7 @@ type Router struct {
+ 
+ // Route is an implementation of routing.Route.
+ type Route struct {
++	traffic *routing.WayrillTraffic
+ 	routing.Context
+ 	outboundGroupTags []string
+ 	outboundTag       string
+@@ -78,7 +80,7 @@ func (r *Router) PickRoute(ctx routing.Context) (routing.Route, error) {
+ 	if rule.Webhook != nil {
+ 		rule.Webhook.Fire(originalCtx, tag)
+ 	}
+-	return &Route{Context: ctx, outboundTag: tag, ruleTag: rule.RuleTag}, nil
++	return &Route{Context: ctx, outboundTag: tag, ruleTag: rule.RuleTag, traffic: rule.traffic}, nil
+ }
+ 
+ // AddRule implements routing.Router.
+@@ -139,6 +141,9 @@ func (r *Router) ReloadRules(config *Config, shouldAppend bool) error {
+ 			return errors.New("duplicate ruleTag ", rr.RuleTag)
+ 		}
+ 		existTags[rr.RuleTag] = true
++		if wayrillTagged(rr.RuleTag) {
++			rr.traffic = new(routing.WayrillTraffic)
++		}
+ 		if wh := rule.GetWebhook(); wh != nil {
+ 			notifier, err := NewWebhookNotifier(wh)
+ 			if err != nil {
+@@ -156,6 +161,9 @@ func (r *Router) ReloadRules(config *Config, shouldAppend bool) error {
+ 		newRules = append(newRules, rr)
+ 	}
+ 
++	if !shouldAppend {
++		r.fallback.Store(new(routing.WayrillTraffic))
++	}
+ 	r.balancers.Store(&newBalancers)
+ 	r.rules.Store(&newRules)
+ 	if !shouldAppend {
+diff --git a/app/router/wayrill_traffic.go b/app/router/wayrill_traffic.go
+new file mode 100644
+index 0000000..3cbba7e
+--- /dev/null
++++ b/app/router/wayrill_traffic.go
+@@ -0,0 +1,31 @@
++package router
++
++import (
++	"github.com/xtls/xray-core/features/routing"
++	"strings"
++)
++
++func wayrillTagged(tag string) bool { return len(tag) <= 96 && strings.HasPrefix(tag, "wrr-") }
++
++func (r *Route) WayrillMeter() *routing.WayrillTraffic     { return r.traffic }
++func (r *Router) WayrillFallback() *routing.WayrillTraffic { return r.fallback.Load() }
++
++// Only publish the current rule set. A long-lived stream from an earlier
++// configuration keeps its own meter and cannot light a replacement rule.
++func (r *Router) WayrillRouteTraffic() map[string][2]uint64 {
++	rows := make(map[string][2]uint64)
++	appendRow := func(key string, m *routing.WayrillTraffic) {
++		if m == nil {
++			return
++		}
++		up, down := m.Upload.Load(), m.Download.Load()
++		if up|down != 0 {
++			rows[key] = [2]uint64{up, down}
++		}
++	}
++	for _, rule := range *r.rules.Load() {
++		appendRow(rule.RuleTag, rule.traffic)
++	}
++	appendRow("", r.WayrillFallback())
++	return rows
++}
+diff --git a/app/router/wayrill_traffic_test.go b/app/router/wayrill_traffic_test.go
+new file mode 100644
+index 0000000..cd51699
+--- /dev/null
++++ b/app/router/wayrill_traffic_test.go
+@@ -0,0 +1,24 @@
++package router
++
++import (
++	"github.com/xtls/xray-core/features/routing"
++	"testing"
++)
++
++func TestWayrillRouteReplacement(t *testing.T) {
++	r := new(Router)
++	old := new(routing.WayrillTraffic)
++	old.Upload.Add(9)
++	r.rules.Store(&[]*Rule{{RuleTag: "wrr-old", traffic: old}})
++	if r.WayrillRouteTraffic()["wrr-old"][0] != 9 {
++		t.Fatal("missing active stream")
++	}
++	fresh := new(routing.WayrillTraffic)
++	r.rules.Store(&[]*Rule{{RuleTag: "wrr-new", traffic: fresh}})
++	old.Upload.Add(2048)
++	fresh.Download.Add(45)
++	rows := r.WayrillRouteTraffic()
++	if len(rows) != 1 || rows["wrr-new"] != [2]uint64{0, 45} {
++		t.Fatal(rows)
++	}
++}
+diff --git a/features/routing/wayrill_traffic.go b/features/routing/wayrill_traffic.go
+new file mode 100644
+index 0000000..8d48806
+--- /dev/null
++++ b/features/routing/wayrill_traffic.go
+@@ -0,0 +1,9 @@
++package routing
++
++import "sync/atomic"
++
++// A route's payload counters outlive individual dispatches. Readers only
++// retain the counters, never the rule, its matchers or its configuration.
++type WayrillTraffic struct {
++	Upload, Download atomic.Uint64
++}
+diff --git a/transport/pipe/reader.go b/transport/pipe/reader.go
+index 13d6ee2..9b91e17 100644
+--- a/transport/pipe/reader.go
++++ b/transport/pipe/reader.go
+@@ -1,6 +1,7 @@
+ package pipe
+ 
+ import (
++	"sync/atomic"
+ 	"time"
+ 
+ 	"github.com/xtls/xray-core/common/buf"
+@@ -9,12 +10,24 @@ import (
+ 
+ // Reader is a buf.Reader that reads content from a pipe.
+ type Reader struct {
+-	pipe *pipe
++	pipe    *pipe
++	wayrill *atomic.Uint64
++}
++
++// Mux and reverse dispatch depend on the concrete *pipe.Reader type.
++func (r *Reader) WithWayrillMeter(counter *atomic.Uint64) *Reader {
++	return &Reader{pipe: r.pipe, wayrill: counter}
++}
++func (r *Reader) account(mb buf.MultiBuffer, err error) (buf.MultiBuffer, error) {
++	if r.wayrill != nil && len(mb) > 0 {
++		r.wayrill.Add(uint64(mb.Len()))
++	}
++	return mb, err
+ }
+ 
+ // ReadMultiBuffer implements buf.Reader.
+ func (r *Reader) ReadMultiBuffer() (buf.MultiBuffer, error) {
+-	return r.pipe.readMultiBuffer(nil)
++	return r.account(r.pipe.readMultiBuffer(nil))
+ }
+ 
+ // ReadMultiBufferUntil stops this read without closing or draining the pipe.
+@@ -26,7 +39,7 @@ func (r *Reader) ReadMultiBufferUntil(stop <-chan struct{}) (buf.MultiBuffer, er
+ 		r.pipe.readSignal.Signal()
+ 	default:
+ 	}
+-	return packets, err
++	return r.account(packets, err)
+ }
+ 
+ // Detach makes the handoff atomic with dequeue. A previously dequeued buffer
+@@ -39,7 +52,7 @@ func (r *Reader) Detach(stop *done.Instance) {
+ 
+ // ReadMultiBufferTimeout reads content from a pipe within the given duration, or returns buf.ErrTimeout otherwise.
+ func (r *Reader) ReadMultiBufferTimeout(d time.Duration) (buf.MultiBuffer, error) {
+-	return r.pipe.ReadMultiBufferTimeout(d)
++	return r.account(r.pipe.ReadMultiBufferTimeout(d))
+ }
+ 
+ // Interrupt implements common.Interruptible.

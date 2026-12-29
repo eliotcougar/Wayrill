@@ -2,7 +2,7 @@
   "version": 1,
   "coreVersion": "26.11.9",
   "sourceCommit": "676eaf66f8f05d4d558ee7a74b4736623d3feeb9",
-  "executableSha256": "7598568e06312bcc9e8026ad09c9eff9aadcd753ecb434277215f6c681776881",
+  "executableSha256": "6c5ed56f442cb80618754285422db01c87cbb1efd581b5e34af51c6a4908ede2",
   "platform": "windows/amd64",
   "auditedFiles": {
     "app/dispatcher/default.go": "55048347ef9ad6f87dacc4f52e225e18ac788208058ac85e96676db8103bf081",

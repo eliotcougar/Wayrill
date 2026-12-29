@@ -34,17 +34,19 @@ func (h *delayHistogram) observe(elapsed time.Duration) {
 	if h[0] == nil {
 		return
 	}
+	count(h[delayBucket(elapsed)], 1)
+}
+func delayBucket(elapsed time.Duration) int {
 	for i, upper := range delayBounds {
 		if elapsed <= time.Duration(upper)*time.Millisecond {
-			count(h[i], 1)
-			return
+			return i
 		}
 	}
-	count(h[len(delayBounds)], 1)
+	return len(delayBounds)
 }
 
 type flowPressure struct {
-	tcp                                                   [3]tcpTimings
+	tcp                                                   [3]*tcpTimings
 	lookupDelay                                           delayHistogram
 	band                                                  [3]bandStats
 	lookupQueue                                           admissionStats
@@ -67,12 +69,13 @@ func (p *flowPressure) register(manager stats.Manager, shared bool, priority *tr
 		count(counter("uploadLimit"), priority.pacing[up].rate)
 		count(counter("downloadLimit"), priority.pacing[down].rate)
 	}
-	for i, name := range []string{"background", "normal", "high", "observer"} {
+	names := [...]string{"background", "normal", "high", "observer"}
+	for i, name := range names {
 		stats := &p.lookupQueue
 		if i < 3 {
 			stats = &p.classes[i]
 			if priority.measuresTCP(shared, priorityLevel(i)) {
-				p.tcp[i].register(counter, name+"Tcp", !shared)
+				p.tcp[i] = new(tcpTimings)
 			}
 			b := &p.band[i]
 			if priority != nil {
@@ -94,6 +97,18 @@ func (p *flowPressure) register(manager stats.Manager, shared bool, priority *tr
 		stats.queued = counter(name + "Queued")
 		stats.waitMicros = counter(name + "WaitMicros")
 		stats.full = counter(name + "Rejected")
+	}
+	if reporter, ok := manager.(interface {
+		RegisterWayrillTimings(string, func(map[string]int64))
+	}); ok {
+		timings := p.tcp
+		reporter.RegisterWayrillTimings(scope, func(row map[string]int64) {
+			for i, t := range timings {
+				if t != nil {
+					t.appendTo(row, names[i]+"Tcp")
+				}
+			}
+		})
 	}
 	if !shared {
 		p.lookupDelay.register(counter, "lookup")

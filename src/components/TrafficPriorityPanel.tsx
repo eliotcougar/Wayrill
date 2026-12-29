@@ -14,9 +14,10 @@ const levels = [
 const numbers = new Intl.NumberFormat();
 const count = (value: number | undefined) => (value == null ? '—' : numbers.format(value));
 function average(micros: number | undefined, total: number | undefined) {
-  return total && micros != null && Number.isFinite(micros)
-    ? (micros / total / 1000).toFixed(2) + ' ms'
-    : '—';
+  if (!total || micros == null || !Number.isFinite(micros)) return '—';
+  const ms = micros / total / 1000;
+  if (ms > 0 && ms < 0.01) return '<0.01 ms';
+  return ms >= 1000 ? (ms / 1000).toFixed(2) + ' s' : ms.toFixed(2) + ' ms';
 }
 
 type Sample = { row: PressureCounters; name: string; live: boolean };
@@ -32,18 +33,18 @@ function PriorityTable({ row, name, live, bytes, rate }: Sample & Format) {
         <thead>
           <tr>
             <th scope="col">Priority</th>
-            <th scope="col" title="Current upload rate and session total">
+            <th scope="col" title="Current upload rate and total for this period">
               Upload
             </th>
-            <th scope="col" title="Current download rate and session total">
+            <th scope="col" title="Current download rate and total for this period">
               Download
             </th>
-            <th scope="col" title="TCP connections and UDP flows admitted this session">
+            <th scope="col" title="TCP connections and UDP flows admitted in this period">
               Starts
             </th>
             <th
               scope="col"
-              title="Starts that left the queue this session, including cancellations"
+              title="Starts that left the queue in this period, including cancellations"
             >
               Queued starts
             </th>
@@ -106,14 +107,16 @@ function PriorityTable({ row, name, live, bytes, rate }: Sample & Format) {
 }
 
 function percentiles(row: PressureCounters, key: string) {
+  const seconds = (row[key + 'P95Over'] ?? row[key + 'P95Ms'] ?? 0) >= 1000;
+  const divisor = seconds ? 1000 : 1;
   const bounds = [95, 99].map((rank) => {
     const name = key + 'P' + rank;
     const over = row[name + 'Over'];
     const upper = row[name + 'Ms'];
-    if (over != null) return '>' + over;
-    return upper != null ? '≤' + upper : undefined;
+    if (over != null) return '>' + over / divisor;
+    return upper != null ? '≤' + upper / divisor : undefined;
   });
-  return bounds[0] && bounds[1] ? bounds.join(' / ') + ' ms' : '—';
+  return bounds[0] && bounds[1] ? bounds.join(' / ') + (seconds ? ' s' : ' ms') : '—';
 }
 
 function DelayTable({ row, name, live }: Sample) {
@@ -133,7 +136,7 @@ function DelayTable({ row, name, live }: Sample) {
             </th>
             {paced && (
               <>
-                <th scope="col" title="Times a transfer waited for bandwidth this session">
+                <th scope="col" title="Times a transfer waited for bandwidth in this period">
                   Bandwidth waits
                 </th>
                 <th scope="col" title="Mean delay for transfers that waited for bandwidth">
@@ -188,13 +191,31 @@ const tcpStages = [
   ['Identify', 'Application lookup', 'Time to identify the owner of an admitted TCP connection'],
   ['Setup', 'Local setup', 'Admission wait and preparation for dispatch'],
   ['Sniff', 'Protocol detection', 'Includes waiting for the first bytes from the client'],
-  ['Route', 'Route selection', 'Time per routing decision, including routing DNS'],
+  [
+    'Route',
+    'Route selection',
+    'Per routing decision, including routing DNS. Chained filters can make several decisions per connection.',
+  ],
   ['Dns', 'Routing DNS', 'Part of route selection, only when a rule requests a lookup'],
-  ['Dial', 'TCP connect', 'Successful Windows TCP connect attempts'],
+  [
+    'Dial',
+    'Connected',
+    'Successful Windows TCP socket attempts. Reused tunnels may need no new socket.',
+  ],
+  [
+    'Timeout',
+    'Connect timeout',
+    'Elapsed time until the socket attempt timed out or reached its deadline.',
+  ],
+  [
+    'Cancelled',
+    'Connect cancelled',
+    'Time before a pending socket attempt was cancelled, for example when the client disconnected.',
+  ],
   [
     'Failed',
-    'Failed or cancelled',
-    'Unsuccessful Windows TCP connect attempts, including cancellations',
+    'Connect error',
+    'Other socket failures, such as a refused connection. Attempts include retries.',
   ],
   [
     'Reply',
@@ -207,54 +228,66 @@ function TcpTimings({ row, name }: Pick<Sample, 'row' | 'name'>) {
   const columns = levels.filter(({ key }) =>
     tcpStages.some(([stage]) => row[key + 'Tcp' + stage + 'Count']),
   );
-  if (!columns.length) return null;
+  const combined = !row.sinceMs && columns.length > 0;
   return (
     <details className="disclosure">
-      <summary>TCP setup · p95 / p99</summary>
-      <div className="traffic-table-scroll">
-        <table aria-label={name + ' TCP setup'} className="data-table traffic-table">
-          <thead>
-            <tr>
-              <th scope="col">Stage</th>
-              {columns.map(({ key, label }) => (
-                <th key={key} scope="col">
-                  {row.priorityEnabled ? label : 'All TCP'}
-                </th>
-              ))}
-            </tr>
-          </thead>
-          <tbody>
-            {tcpStages.map(([stage, label, hint]) => {
-              if (!columns.some(({ key }) => row[key + 'Tcp' + stage + 'Count'])) return null;
-              return (
-                <tr key={stage}>
-                  <th scope="row" title={hint}>
-                    {label}
+      <summary>TCP setup · {combined ? '' : 'average · '}p95 / p99</summary>
+      {columns.length === 0 ? (
+        <p className="priority-status">Waiting for TCP activity…</p>
+      ) : (
+        <div className="traffic-table-scroll">
+          <table aria-label={name + ' TCP setup'} className="data-table traffic-table priority-tcp">
+            <thead>
+              <tr>
+                <th scope="col">Stage</th>
+                {columns.map(({ key, label }) => (
+                  <th key={key} scope="col">
+                    {row.priorityEnabled ? label : 'All TCP'}
                   </th>
-                  {columns.map(({ key }) => {
-                    const prefix = key + 'Tcp' + stage;
-                    const samples = row[prefix + 'Count'];
-                    const errors = row[prefix + 'Errors'];
-                    return (
-                      <td key={key}>
-                        {percentiles(row, prefix)}
-                        {!!samples && (
-                          <small>
-                            {count(samples)} {samples === 1 ? 'sample' : 'samples'}
-                            {!!errors && (
-                              <span className="priority-loss"> · {count(errors)} failed</span>
-                            )}
-                          </small>
-                        )}
-                      </td>
-                    );
-                  })}
-                </tr>
-              );
-            })}
-          </tbody>
-        </table>
-      </div>
+                ))}
+              </tr>
+            </thead>
+            <tbody>
+              {tcpStages.map(([stage, label, hint]) => {
+                if (!columns.some(({ key }) => row[key + 'Tcp' + stage + 'Count'])) return null;
+                const legacyFailure = combined && stage === 'Failed';
+                return (
+                  <tr key={stage}>
+                    <th scope="row" title={legacyFailure ? undefined : hint}>
+                      {legacyFailure ? 'Failed or cancelled' : label}
+                    </th>
+                    {columns.map(({ key }) => {
+                      const prefix = key + 'Tcp' + stage;
+                      const samples = row[prefix + 'Count'];
+                      const errors = row[prefix + 'Errors'];
+                      const micros = row[prefix + 'Micros'];
+                      return (
+                        <td key={key}>
+                          {!!samples && micros != null && (
+                            <strong>
+                              {average(micros, samples)}
+                              <span> · </span>
+                            </strong>
+                          )}
+                          {percentiles(row, prefix)}
+                          {!!samples && (
+                            <small>
+                              {count(samples)} {samples === 1 ? 'sample' : 'samples'}
+                              {!!errors && (
+                                <span className="priority-loss"> · {count(errors)} failed</span>
+                              )}
+                            </small>
+                          )}
+                        </td>
+                      );
+                    })}
+                  </tr>
+                );
+              })}
+            </tbody>
+          </table>
+        </div>
+      )}
     </details>
   );
 }

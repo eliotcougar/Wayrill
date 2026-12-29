@@ -29,7 +29,7 @@ that a fix has landed in the bundled base.
 | X13 | [Routing decisions](../../service/xray-patches/routing-decisions.patch) | Shared | Sends selected routes and implicit defaults to the service over a bounded, one-way pipe. The worker identifies shared clients and supplies process evidence. |
 | X14 | uTLS handshake deadline | Shared | Uses the implementation from unmerged [#7427](https://github.com/XTLS/Xray-core/pull/7427) |
 | X15 | Per-destination UDP routing with route-scoped FullCone | Worker | Adapts [#7346](https://github.com/XTLS/Xray-core/pull/7346) to the attributed Wayrill dispatcher |
-| X16 | DNS resolver attempt counters | Shared | Uses the existing stats manager and metrics handler. The query counter is a private hook. |
+| X16 | [Resolver statistics](../../service/xray-patches/resolver-activity.patch) | Shared | Xray reports per-entry attempts for graph activity, cache hits, timed replies and failures through the existing metrics handler. The service resets selected entries at the next fresh sample without changing activity deltas. |
 | X17 | XUDP resumption boundaries and large Direct UDP replies | Shared | Source-pinned fixes for the XUDP server and Freedom packet reader |
 | X18 | Direct IPv6 route availability on Windows | Shared | Checks the native route at Direct egress and resumes after route recovery |
 | X19 | Recovery after a Windows TUN read failure | Worker | Connects unexpected reader termination to Wayrill's existing worker supervision |
@@ -40,6 +40,7 @@ that a fix has landed in the bundled base.
 | X24 | [BitTorrent peer classification](../../service/tun-core/wayrill_bittorrent_windows.go) | Worker | Separate µTP streams from [DHT queries](../../service/tun-core/wayrill_dht_windows.go) on a shared socket during routing and queue trimming. The [TCP fallback](../../service/xray-patches/tun-bittorrent.patch) requires a recent µTP SYN or peer query, the same process generation and endpoint, and a compatible encrypted opening. |
 | X25 | [Routing DNS dependencies](../../service/xray-patches/tun-routing-dns.patch) | Worker | Check the source, local address and domain before resolving a rule's target IP. On a cache miss, skip a loopback resolver for its own route-only connection only when the [attribution helper](../../service/capture/src/native/owners.rs) confirms the listener PID and process start time. |
 | X26 | [TCP setup observations](../../service/xray-patches/tun-tcp-timing.patch) | Worker | Attribute setup delays to the original TUN priority class without changing dispatch, DNS or dial decisions. |
+| X27 | [Per-route payload counters](../../service/xray-patches/route-traffic.patch) | Shared | Count bytes after route selection for Xray and TUN. Export active rule totals through the existing metrics endpoint. |
 
 Each pipe belongs to one core generation. Version 1 carries the selected outbound,
 destination and rule tag. An empty rule denotes the implicit default. A decision
@@ -162,8 +163,9 @@ Cleanup limits how many dispatches can be closing at once because each
 slow Windows socket close can block a worker thread.
 
 Compare the service's `traffic.connectionPressure` samples within one core
-generation. The host and sharing rows report queued bytes, pending work,
-attribution times, queue waits and drops. Wait times are cumulative microseconds.
+generation and measurement period (`sinceMs`). The host and sharing rows report
+queued bytes, pending work, attribution times, queue waits and drops. Wait
+times are cumulative microseconds.
 The service converts disjoint session histogram buckets into p95 and p99
 millisecond bounds before sending the snapshot to the desktop.
 Shared IPv6 uses the host adapter's counters and the shared priority setting.
@@ -174,7 +176,12 @@ connections. A chain may make several route decisions or dial attempts, and
 a multiplexed stream may need no new socket. DNS is timed inside route
 selection. Time to first reply starts before attribution and stops on the
 first nonempty write to the TUN client, independently of admission expiry.
-The worker retains only aggregate counters.
+TCP timers keep a fixed set of disjoint buckets and a duration sum per stage
+and priority. The metrics handler reads these together and skips empty buckets,
+retaining the last finite bound for overflow. No per-connection history is kept.
+The service takes the first fresh sample after `traffic.resetPriority` as a
+baseline. It subtracts cumulative counters and buckets before computing
+percentiles, leaving live gauges and the traffic history untouched.
 
 ### X24 — BitTorrent upstream plan
 

@@ -61,6 +61,7 @@ export const runtimeCommands = {
   'config.validate': undefined,
   'startup.set': undefined,
   'traffic.reset': undefined,
+  'traffic.resetPriority': undefined,
   'tun.adapters.set': undefined,
   'tun.adapters.remove': undefined,
 } as const satisfies Record<import('./serviceMethods').RoutingMethod, RuntimeOperation> &

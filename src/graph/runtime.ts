@@ -20,7 +20,7 @@ import { isProtocolInbound, isProtocolOutbound } from './protocols';
 import { compilePolicies } from './policyCompilation';
 import { displayNames, type DisplayNames } from './displayNames';
 import { getDefinition } from './catalog';
-import { isNativeDnsHandler } from './dns';
+import { isNativeDnsHandler, type DnsFragment } from './dns';
 import { compileDnsGraph } from './dnsCompilation';
 import { inboundPreview, isInboundKind, listenerEndpointKeys, inboundPreFilters } from './inbounds';
 import { diagnoseGraph, validatedGraph } from './model';
@@ -39,7 +39,7 @@ import { stringArray } from './xrayJson';
 export interface RuntimeCompilation {
   /** Editor-only provenance, retained across analysis-worker structured cloning. */
   activityInputs?: Record<string, RoutingInput>;
-  resolverActivity?: Record<string, RoutingInput[]>;
+  resolverActivity?: DnsFragment['resolverActivity'];
   resources?: ResourceFilePlan[];
   displayNames?: DisplayNames;
   capture?: CapturePlan;

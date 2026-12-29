@@ -63,18 +63,39 @@ it('lights only matched branches, even with a shared outbound, and retains prove
       downloadPerSecond: 65536,
     },
   ];
-  const glow = graphActivity(plan, [{ index, matches: 3 }], endpoints);
+  const glow = graphActivity(plan, { rules: [{ index, matches: 3 }] }, endpoints);
   expect([...glow.edges.keys()].sort()).toEqual(['input', 'web']);
   expect(glow.ports.get(activityPortKey('filter', 'source', 'rest'))).toBeUndefined();
   expect(glow.ports.get(activityPortKey('direct', 'target', 'in'))).toBe(activityIntensity(3));
   expect(glow.ports.get(activityPortKey('proxy', 'source', 'data'))).toBeGreaterThan(0);
+  const rates = [{ index, uploadPerSecond: 100, downloadPerSecond: 900 }];
+  const continuous = graphActivity(plan, { rules: [], rates }, endpoints);
+  expect([...continuous.edges.keys()].sort()).toEqual(['input', 'web']);
+  const rest = [...plan.rules].find(([, path]) => path.edges.includes('rest'))![0];
+  const matches = [{ index: rest, matches: 2 }];
+  const transfers = graphActivity(plan, { rules: matches, rates }, endpoints, 'throughput');
+  expect(transfers.edges).toEqual(continuous.edges);
+  const connections = graphActivity(plan, { rules: matches, rates }, endpoints, 'connections');
+  expect([...connections.edges.keys()].sort()).toEqual(['input', 'rest']);
+  expect(connections.rates?.get('web')?.downloadPerSecond).toBe(900);
+  const combined = graphActivity(plan, { rules: matches, rates }, endpoints);
+  expect([...combined.edges.keys()].sort()).toEqual(['input', 'rest', 'web']);
+  expect(combined.edges.get('input')).toBeGreaterThan(continuous.edges.get('input')!);
+  const both = graphActivity(
+    plan,
+    { rules: [], rates: [...rates, { index: rest, uploadPerSecond: 200, downloadPerSecond: 300 }] },
+    endpoints,
+  );
+  expect(both.rates?.get('input')).toMatchObject({ uploadPerSecond: 300, downloadPerSecond: 1200 });
+  expect(both.rates?.get('web')?.uploadPerSecond).toBe(100);
+  expect(both.rates?.get('rest')?.downloadPerSecond).toBe(300);
   // High byte counters must never invent a routing match on any branch.
-  const throughputOnly = graphActivity(plan, [], endpoints);
+  const throughputOnly = graphActivity(plan, null, endpoints);
   expect(throughputOnly.edges.size).toBe(0);
   expect(throughputOnly.ports.get(activityPortKey('proxy', 'source', 'data'))).toBeGreaterThan(0);
   const idle = graphActivity(
     plan,
-    [],
+    null,
     endpoints.map((e) => ({ ...e, uploadPerSecond: 0, downloadPerSecond: 0 })),
   );
   expect([...idle.ports.values()].every((v) => v === 0)).toBe(true);
@@ -82,7 +103,9 @@ it('lights only matched branches, even with a shared outbound, and retains prove
   disabled.nodes.find((n) => n.id === 'proxy')!.data.enabled = false;
   const inactivePlan = graphActivityPlan(disabled, compilation);
   expect(inactivePlan.inlets.size).toBe(0);
-  expect(graphActivity(inactivePlan, [{ index, matches: 3 }]).edges.has('input')).toBe(false);
+  expect(graphActivity(inactivePlan, { rules: [{ index, matches: 3 }] }).edges.has('input')).toBe(
+    false,
+  );
 });
 
 it('keeps Data and DNS input paths distinct when both connect to the same outbound', () => {
@@ -95,10 +118,10 @@ it('keeps Data and DNS input paths distinct when both connect to the same outbou
   const dns = Number(
     Object.entries(compiled.activityInputs!).find(([, input]) => input.port === 'dns')![0],
   );
-  expect([...graphActivity(plan, [{ index: data, matches: 1 }]).edges.keys()]).toEqual([
+  expect([...graphActivity(plan, { rules: [{ index: data, matches: 1 }] }).edges.keys()]).toEqual([
     'proxy-data',
   ]);
-  expect([...graphActivity(plan, [{ index: dns, matches: 1 }]).edges.keys()]).toEqual([
+  expect([...graphActivity(plan, { rules: [{ index: dns, matches: 1 }] }).edges.keys()]).toEqual([
     'proxy-dns',
   ]);
 });
@@ -114,7 +137,7 @@ it('lights routed DNS queries without lighting another resolver that shares the 
     matches: 1,
   }));
   expect(remote.every((rule) => rule.index >= 0)).toBe(true);
-  const glow = graphActivity(graphActivityPlan(graph, compiled), remote);
+  const glow = graphActivity(graphActivityPlan(graph, compiled), { rules: remote });
   expect([...glow.edges.keys()]).toEqual(['remote-query']);
   expect(glow.ports.get(activityPortKey('remote-dns', 'source', 'queries'))).toBe(
     activityIntensity(2),
@@ -150,7 +173,12 @@ it('distinguishes resolver preferences, fallback, and FakeDNS even when the same
     [sameServer[1], 'dns-remote'],
     [fake, 'synthetic'],
   ] as const) {
-    const glow = graphActivity(plan, [], [], [{ id: resolverActivityId(index), attempts: 2 }]);
+    const glow = graphActivity(
+      plan,
+      { rules: [], resolvers: [{ id: resolverActivityId(index), attempts: 2 }], rates: [] },
+      [],
+      'throughput',
+    );
     expect([...glow.edges.keys()].sort()).toEqual([edge, 'handler-resolver'].sort());
     expect(glow.ports.get(activityPortKey('remote-dns', 'source', 'queries'))).toBeUndefined();
   }
@@ -188,6 +216,8 @@ it('retains the dedicated ICS path added to an imported Xray graph', () => {
   const rules = (compiled.config.routing as { rules: { inboundTag?: string[] }[] }).rules;
   const index = rules.findIndex((r) => r.inboundTag?.includes(String(source.data.settings.tag)));
   expect(index).toBeGreaterThanOrEqual(0);
-  const glow = graphActivity(graphActivityPlan(graph, compiled), [{ index, matches: 1 }]);
+  const glow = graphActivity(graphActivityPlan(graph, compiled), {
+    rules: [{ index, matches: 1 }],
+  });
   expect([...glow.edges.keys()]).toEqual([graph.edges.find((e) => e.source === source.id)!.id]);
 });

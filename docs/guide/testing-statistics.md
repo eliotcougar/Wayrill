@@ -132,6 +132,8 @@ Older counters without a recorded start date show **Total** until you reset them
 **Pause display** holds the display while collection continues. **Reset counters**
 starts a new counting period, clears chart history and resets the session and
 endpoint counters. Windows counters and your provider's quota are unaffected.
+[Priority measurements](capture.md) have their own **Reset priority counters**
+button on the **Priority** tab. Either reset leaves the other set of counters intact.
 
 If a rate looks implausible, record the time and whether routing was restarting
 or counters were reset, then save [diagnostics](troubleshooting.md). For one

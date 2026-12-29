@@ -883,7 +883,7 @@ impl Kernel {
         })
     }
     pub(crate) fn hello(&self) -> Value {
-        json!({"serviceVersion":env!("CARGO_PKG_VERSION"),"apiVersion":1,"instanceId":self.events.instance_id,"capabilities":["service.sync","subscriptions.service","subscriptions.replace","pool.managed","service.startup","resources.management","resources.browse","xray.lifecycle","routing.commandReceipts","xray.routingLive","routing.diagnostics","config.refreshOutbounds","windows.tun","windows.tun.adapters","windows.tun.applications","windows.tun.fakedns","windows.tun.nat","windows.tun.sharing","windows.ics.graph","xray.observatory","xray.statistics","xray.routingLog","routing.activity","companion.routes","xray.statistics.pages","xray.statistics.sorting","xray.statistics.reset","outbounds.testing","outbounds.interfaces","xray.nativeImport","xray.protocols","config.validate","config.apply","config.applyAndStart","config.rebuildRouting","config.displayNames","events.replay","windows.catalog","windows.loopback","system.capture","system.capture.diagnostics","system.capture.scope"],"notImplemented":["firewallRules","coreAutoUpdate","fullGraphCompilation"],"protocols":{"inbound":wayrill_protocol::INBOUND_PROTOCOLS,"outbound":wayrill_protocol::OUTBOUND_PROTOCOLS,"adapterRuntime":true},"maxFrameBytes":wayrill_protocol::MAX_FRAME,"maxConfigBytes":wayrill_protocol::MAX_CONFIG,"maxOutbounds":wayrill_protocol::MAX_OUTBOUNDS,"maxRoutingRules":wayrill_protocol::MAX_ROUTING_RULES})
+        json!({"serviceVersion":env!("CARGO_PKG_VERSION"),"apiVersion":1,"instanceId":self.events.instance_id,"capabilities":["service.sync","subscriptions.service","subscriptions.replace","pool.managed","service.startup","resources.management","resources.browse","xray.lifecycle","routing.commandReceipts","xray.routingLive","routing.diagnostics","config.refreshOutbounds","windows.tun","windows.tun.adapters","windows.tun.applications","windows.tun.fakedns","windows.tun.nat","windows.tun.sharing","windows.ics.graph","xray.observatory","xray.statistics","xray.routingLog","routing.activity","companion.routes","xray.statistics.pages","xray.statistics.sorting","xray.statistics.reset","xray.statistics.resetPriority","xray.statistics.dns","outbounds.testing","outbounds.interfaces","xray.nativeImport","xray.protocols","config.validate","config.apply","config.applyAndStart","config.rebuildRouting","config.displayNames","events.replay","windows.catalog","windows.loopback","system.capture","system.capture.diagnostics","system.capture.scope"],"notImplemented":["firewallRules","coreAutoUpdate","fullGraphCompilation"],"protocols":{"inbound":wayrill_protocol::INBOUND_PROTOCOLS,"outbound":wayrill_protocol::OUTBOUND_PROTOCOLS,"adapterRuntime":true},"maxFrameBytes":wayrill_protocol::MAX_FRAME,"maxConfigBytes":wayrill_protocol::MAX_CONFIG,"maxOutbounds":wayrill_protocol::MAX_OUTBOUNDS,"maxRoutingRules":wayrill_protocol::MAX_ROUTING_RULES})
     }
     fn config_view(&self) -> Value {
         json!({"revision":self.revision(),"config":self.profile.as_ref().map(|p|&p.config),"capture":self.profile.as_ref().and_then(|p|p.capture.as_ref()),"displayNames":self.profile.as_ref().map(|p|&p.display_names)})
@@ -1330,7 +1330,10 @@ impl Kernel {
             }
             "routing.activity" => {
                 let _: Empty = params(input)?;
-                let mut activity = self.events.routing.activity(&self.events.instance_id);
+                let mut activity = self
+                    .events
+                    .routing
+                    .activity(&self.events.instance_id, self.statistics.route_rates());
                 activity["resolvers"] = self.statistics.resolver_activity();
                 Ok(activity)
             }
@@ -1429,6 +1432,14 @@ impl Kernel {
                 }
                 Ok(result)
             }
+            "traffic.dns" | "traffic.resetDns" => {
+                let request: crate::traffic::DnsRequest = params(input)?;
+                self.statistics.dns_statistics(
+                    &self.events.instance_id,
+                    request,
+                    method == "traffic.resetDns",
+                )
+            }
             "traffic.get" => {
                 let _: Empty = params(input)?;
                 Ok(self.statistics.snapshot())
@@ -1441,6 +1452,12 @@ impl Kernel {
                         .as_ref()
                         .map(|profile| (profile.revision, &profile.display_names)),
                 )
+            }
+            "traffic.resetPriority" => {
+                let _: Empty = params(input)?;
+                self.statistics.reset_priority()?;
+                self.changed("traffic.resetPriority");
+                Ok(self.statistics.snapshot())
             }
             "traffic.reset" => {
                 let _: Empty = params(input)?;
@@ -3248,7 +3265,7 @@ impl Kernel {
             main: self.statistics_bridge.as_ref()?.clone(),
         })
     }
-    pub(crate) fn accept_traffic(&mut self, reading: MetricsReading) {
+    pub(crate) fn accept_traffic(&mut self, mut reading: MetricsReading) {
         let generation = reading.generation;
         if self.generation != generation
             || self.statistics.counter_epoch() != reading.counter_epoch
@@ -3264,8 +3281,7 @@ impl Kernel {
         {
             return;
         }
-        self.statistics
-            .record_resolvers(reading.revision, reading.resolvers, reading.observed_at);
+        self.statistics.record_activity(&mut reading);
         match reading.traffic {
             Ok(value) => {
                 self.fake_dns_usage = value

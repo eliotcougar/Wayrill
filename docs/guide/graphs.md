@@ -51,16 +51,19 @@ Inbounds and Local capture nodes can be disabled without losing their settings
 or links. Their cards are hatched and their links subdued. Check and execution
 use enabled sources.
 
-Turn on **Traffic glow** beside the zoom controls or **Traffic glow on graph** under **Settings → Appearance**. Read the highlights according to the connection type.
+Toggle **Traffic glow** beside the zoom controls. Choose the **Glow mode** under **Settings → Appearance**.
 
-| Highlight | What just happened |
+| Mode | What lights a traffic path |
 | --- | --- |
-| Data output on a source | Bytes passed through that inbound or capture source. |
-| Filter path | A connection matched that route. Other branches leading to the same outbound can remain dark. |
-| Purple Resolver path | The core reported activity on that resolver branch. A fallback attempt can light another branch. |
-| Observation | Health checks have no traffic glow. Read the observed values on the node. |
+| **Combined** (default) | A new routing match briefly brightens the path. Sustained transfers keep it lit. |
+| **Connections** | Recent routing matches. The glow fades even if a long download continues. |
+| **Throughput** | The combined upload and download rate through that path. |
 
-A large transfer over an existing connection can keep the source bright while the rule’s glow fades. An answer from cache may need no upstream query. Check [statistics](testing-statistics.md) for rates and the [Traffic log](traffic-rules.md#inspect-the-traffic-log) for the decision. Activity depends on matching the canvas to the applied configuration.
+Hover over a traffic link to see its upload and download rates, even with glow off. The rates cover payload bytes and refresh about every two seconds. A dash means a measurement is unavailable. Branches leading to the same outbound stay separate. A link shared by several routes shows their sum.
+
+Source connectors show inbound throughput in every mode. Purple Resolver paths show DNS lookup activity, including fallback attempts. A cached answer may need no upstream query. Observation links stay unlit.
+
+Live readings require the graph to match the applied configuration. See [statistics](testing-statistics.md) for totals and the [Traffic log](traffic-rules.md#inspect-the-traffic-log) for individual decisions.
 
 ## Save an editor, then activate the graph
 

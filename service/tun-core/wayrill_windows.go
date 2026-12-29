@@ -208,7 +208,11 @@ func (m *wayrillAttribution) identity(ctx context.Context, source, destination n
 	var response wayrillIdentity
 	var err error
 	if batcher, ok := ctx.Value(wayrillUDPBatchKey{}).(*wayrillBatcher); ok && network == "udp" {
-		response, err = batcher.lookup(ctx, m.endpoint, m.secret, request, batcher.udp)
+		queues := batcher.udp
+		if batcher.dns.first != nil && dnsPort(request.DestinationPort) {
+			queues = batcher.dns
+		}
+		response, err = batcher.lookup(ctx, m.endpoint, m.secret, request, queues)
 	} else if network == "tcp" && m.batches != nil && inbound != nil {
 		level := m.priority.level(false, "", request.DestinationPort)
 		response, err = m.batches.lookup(ctx, m.endpoint, m.secret, request, m.batches.tcp[level])
