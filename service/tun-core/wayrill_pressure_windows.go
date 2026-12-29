@@ -20,7 +20,7 @@ const slowLookup = 50 * time.Millisecond
 
 // Disjoint buckets keep observation to one atomic increment. Bounds travel
 // with the counters so readers need no copy of the bucket layout.
-var delayBounds = [...]int{1, 4, 8, 16, 32, 50, 100, 200, 500, 1000, 2000}
+var delayBounds = [...]int{1, 4, 8, 16, 32, 50, 100, 200, 500, 1000, 2000, 5000, 10000, 20000}
 
 type delayHistogram [len(delayBounds) + 1]stats.Counter
 
@@ -44,6 +44,7 @@ func (h *delayHistogram) observe(elapsed time.Duration) {
 }
 
 type flowPressure struct {
+	tcp                                                   [3]tcpTimings
 	lookupDelay                                           delayHistogram
 	band                                                  [3]bandStats
 	lookupQueue                                           admissionStats
@@ -70,6 +71,9 @@ func (p *flowPressure) register(manager stats.Manager, shared bool, priority *tr
 		stats := &p.lookupQueue
 		if i < 3 {
 			stats = &p.classes[i]
+			if priority.measuresTCP(shared, priorityLevel(i)) {
+				p.tcp[i].register(counter, name+"Tcp", !shared)
+			}
 			b := &p.band[i]
 			if priority != nil {
 				stats.delay.register(counter, name+"Wait")

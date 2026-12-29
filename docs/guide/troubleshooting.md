@@ -118,8 +118,10 @@ needed.
 
 **Open folder** opens the relevant component's log directory. **Save diagnostics…**
 exports retained history matching the selected sources and levels. For a full
-report, select All in both filters first. Folder access and diagnostics export
-are available even when the service connection is unavailable.
+report, select All in both filters first. When connected, the full report
+also includes available TUN and ICS queue counters and TCP setup timings.
+Filtered exports contain only the matching log entries. You can still open
+folders and export retained logs while the service is unavailable.
 
 | Component | Windows folder |
 | --- | --- |

@@ -2243,6 +2243,7 @@ function GraphEditor({ layer, simulation }: AppProps) {
                       {logsOpen && (
                         <DiagnosticsDialog
                           onClose={() => setLogsOpen(false)}
+                          traffic={runtime.connected ? runtime.snapshot?.traffic : undefined}
                           maskAddress={String(
                             effectiveDefaults(editor.graph.defaults ?? factoryDefaults())
                               .maskAddress,

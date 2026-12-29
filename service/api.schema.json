@@ -2669,7 +2669,7 @@
           "propertyNames": { "enum": ["host", "sharing"] },
           "additionalProperties": {
             "type": "object",
-            "maxProperties": 78,
+            "maxProperties": 153,
             "propertyNames": { "pattern": "^[A-Za-z0-9]{1,32}$" },
             "additionalProperties": { "type": "integer", "minimum": 0 }
           }

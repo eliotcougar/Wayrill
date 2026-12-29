@@ -431,3 +431,216 @@ index 6a71f4b..6af95c9 100644
  func (q *packetQueue) close() {
  	q.mu.Lock()
  	defer q.mu.Unlock()
+diff --git a/transport/internet/wayrill_datagram_windows.go b/transport/internet/wayrill_datagram_windows.go
+new file mode 100644
+index 0000000..2b431d3
+--- /dev/null
++++ b/transport/internet/wayrill_datagram_windows.go
+@@ -0,0 +1,30 @@
++package internet
++
++import "net"
++
++// WaitForDirectDatagram parks the sole reader of a Direct UDP socket before
++// it borrows a full-size receive buffer. Other transports retain their own
++// ReadFrom semantics, including any internally buffered data.
++func WaitForDirectDatagram(conn net.PacketConn) error {
++	if guarded, ok := conn.(*directIPv6PacketConn); ok {
++		conn = guarded.PacketConn
++	}
++	udp, ok := conn.(*net.UDPConn)
++	if !ok {
++		return nil
++	}
++	raw, err := udp.SyscallConn()
++	if err != nil {
++		return err
++	}
++	// On Windows Go's UDP poller uses a zero-length MSG_PEEK between
++	// callbacks. It respects deadlines and Close without consuming the packet.
++	polling := false
++	return raw.Read(func(uintptr) bool {
++		if polling {
++			return true
++		}
++		polling = true
++		return false
++	})
++}
+diff --git a/proxy/freedom/freedom.go b/proxy/freedom/freedom.go
+index 8aaa5d2..9d9ef9a 100644
+--- a/proxy/freedom/freedom.go
++++ b/proxy/freedom/freedom.go
+@@ -557,55 +557,66 @@ var (
+ const wsaMessageTooLong syscall.Errno = 10040 // WSAEMSGSIZE
+ 
+ func (r *PacketReader) ReadMultiBuffer() (buf.MultiBuffer, error) {
+-	if r.fullDatagrams {
+-		raw := udpNativeReads.Get().(*[1 << 16]byte)
+-		defer udpNativeReads.Put(raw)
+-		return r.readPacket(raw[:], len(raw))
++	for {
++		packets, err := r.readDatagram()
++		if packets != nil || err != nil {
++			return packets, err
++		}
+ 	}
+-	raw := udpLimitedReads.Get().(*[buf.Size + 1]byte)
+-	defer udpLimitedReads.Put(raw)
+-	return r.readPacket(raw[:], buf.Size)
+ }
+ 
+-func (r *PacketReader) readPacket(raw []byte, limit int) (buf.MultiBuffer, error) {
+-	for {
+-		n, d, err := r.PacketConnWrapper.ReadFrom(raw)
+-		if err != nil {
+-			if runtime.GOOS == "windows" && stderrors.Is(err, wsaMessageTooLong) {
+-				continue
+-			}
++// Drop at most one datagram per call. A rejected reply must also return its
++// buffer before we wait again.
++func (r *PacketReader) readDatagram() (buf.MultiBuffer, error) {
++	var raw []byte
++	if r.fullDatagrams {
++		if err := internet.WaitForDirectDatagram(r.PacketConn); err != nil {
+ 			return nil, err
+ 		}
+-		// Some tunnel writers still use the stream buffer as their frame limit.
+-		// Discard one oversized datagram while keeping their association usable.
+-		if n > limit {
+-			continue
+-		}
+-		udpAddr := d.(*net.UDPAddr)
+-		sourceAddr := net.IPAddress(udpAddr.IP)
+-		if rule := r.Handler.matchFinalRule(net.Network_UDP, sourceAddr, net.Port(udpAddr.Port), r.DefaultRule); rule != nil && rule.action == RuleAction_Block {
+-			continue
++		b := udpNativeReads.Get().(*[1 << 16]byte)
++		defer udpNativeReads.Put(b)
++		raw = b[:]
++	} else {
++		b := udpLimitedReads.Get().(*[buf.Size + 1]byte)
++		defer udpLimitedReads.Put(b)
++		raw = b[:]
++	}
++	n, d, err := r.PacketConnWrapper.ReadFrom(raw)
++	if err != nil {
++		if runtime.GOOS == "windows" && stderrors.Is(err, wsaMessageTooLong) {
++			return nil, nil
+ 		}
+-		b := buf.NewWithSize(int32(n))
+-		b.Write(raw[:n])
++		return nil, err
++	}
++	// Some tunnel writers still use the stream buffer as their frame limit.
++	// Discard one oversized datagram while keeping their association usable.
++	if !r.fullDatagrams && n > buf.Size {
++		return nil, nil
++	}
++	udpAddr := d.(*net.UDPAddr)
++	sourceAddr := net.IPAddress(udpAddr.IP)
++	if rule := r.Handler.matchFinalRule(net.Network_UDP, sourceAddr, net.Port(udpAddr.Port), r.DefaultRule); rule != nil && rule.action == RuleAction_Block {
++		return nil, nil
++	}
++	b := buf.NewWithSize(int32(n))
++	b.Write(raw[:n])
+ 
+-		// if udp dest addr is changed, we are unable to get the correct src addr
+-		// so we don't attach src info to udp packet, break cone behavior, assuming the dial dest is the expected scr addr
+-		if !r.IsOverridden {
+-			if r.InitChangedAddr == sourceAddr {
+-				sourceAddr = r.InitUnchangedAddr
+-			}
+-			b.UDP = &net.Destination{
+-				Address: sourceAddr,
+-				Port:    net.Port(udpAddr.Port),
+-				Network: net.Network_UDP,
+-			}
++	// if udp dest addr is changed, we are unable to get the correct src addr
++	// so we don't attach src info to udp packet, break cone behavior, assuming the dial dest is the expected scr addr
++	if !r.IsOverridden {
++		if r.InitChangedAddr == sourceAddr {
++			sourceAddr = r.InitUnchangedAddr
+ 		}
+-		if r.Counter != nil {
+-			r.Counter.Add(int64(n))
++		b.UDP = &net.Destination{
++			Address: sourceAddr,
++			Port:    net.Port(udpAddr.Port),
++			Network: net.Network_UDP,
+ 		}
+-		return buf.MultiBuffer{b}, nil
+ 	}
++	if r.Counter != nil {
++		r.Counter.Add(int64(n))
++	}
++	return buf.MultiBuffer{b}, nil
+ }
+ 
+ // DialDest means the dial target used in the dialer when creating conn
+diff --git a/proxy/freedom/wayrill_datagram_windows_test.go b/proxy/freedom/wayrill_datagram_windows_test.go
+new file mode 100644
+index 0000000..62decf7
+--- /dev/null
++++ b/proxy/freedom/wayrill_datagram_windows_test.go
+@@ -0,0 +1,61 @@
++package freedom
++
++import (
++	"bytes"
++	"errors"
++	"net"
++	"os"
++	"testing"
++	"time"
++
++	"github.com/xtls/xray-core/common/buf"
++	xnet "github.com/xtls/xray-core/common/net"
++)
++
++func TestWayrillDatagramReadiness(t *testing.T) {
++	local := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)}
++	socket := func() *net.UDPConn {
++		c, err := net.ListenUDP("udp4", local)
++		if err != nil {
++			t.Fatal(err)
++		}
++		t.Cleanup(func() { c.Close() })
++		return c
++	}
++	rx, tx := socket(), socket()
++	peer := tx.LocalAddr()
++	dst := xnet.DestinationFromAddr(peer)
++	r := NewPacketReader(&xnet.PacketConnWrapper{PacketConn: rx, Dest: peer}, &Handler{}, nil, xnet.Destination{}, dst).(*PacketReader)
++	r.fullDatagrams = true
++	rx.SetReadDeadline(time.Now().Add(20 * time.Millisecond))
++	if _, err := r.ReadMultiBuffer(); !errors.Is(err, os.ErrDeadlineExceeded) {
++		t.Fatalf("idle receive: %v", err)
++	}
++	rx.SetReadDeadline(time.Now().Add(3 * time.Second))
++	for _, size := range []int{0, 1, 65507, 17} {
++		payload := bytes.Repeat([]byte{0x42}, size)
++		if _, err := tx.WriteTo(payload, rx.LocalAddr()); err != nil {
++			t.Fatal(err)
++		}
++		packets, err := r.ReadMultiBuffer()
++		if err != nil {
++			t.Fatal(err)
++		}
++		ok := len(packets) == 1 && packets[0].UDP != nil && *packets[0].UDP == dst && bytes.Equal(packets[0].Bytes(), payload)
++		buf.ReleaseMulti(packets)
++		if !ok {
++			t.Fatalf("changed payload or sender for %d bytes", size)
++		}
++	}
++	done := make(chan error, 1)
++	go func() { _, err := r.ReadMultiBuffer(); done <- err }()
++	rx.Close()
++	select {
++	case err := <-done:
++		if !errors.Is(err, net.ErrClosed) {
++			t.Fatalf("closed receive: %v", err)
++		}
++	case <-time.After(time.Second):
++		t.Fatal("reader did not stop")
++	}
++}

@@ -371,6 +371,10 @@ it('keeps both TUN priority rows stable while paused without fetching endpoint p
                   uploadLimit: 1500000,
                   identifying: 13,
                   observerWaiting: 2,
+                  highTcpDnsCount: started,
+                  highTcpDnsP95Ms: 200,
+                  highTcpDnsP99Over: 20000,
+                  highTcpDnsErrors: 2,
                 },
                 sharing: { priorityEnabled: 1, normalStarted: 71 },
               },
@@ -387,6 +391,9 @@ it('keeps both TUN priority rows stable while paused without fetching endpoint p
   const text = (label: string) =>
     host.querySelector('section[aria-label="' + label + '"]')?.textContent;
   expect(text('ICS TUN')).toContain('71');
+  expect(text('ICS TUN')).not.toContain('Routing DNS');
+  expect(text('TUN adapter')).toContain('≤200 / >20000 ms');
+  expect(text('TUN adapter')).toContain('58 samples · 2 failed');
   const inProgress = [...host.querySelectorAll('dt')].find(
     (entry) => entry.textContent === 'In progress',
   );
@@ -395,8 +402,10 @@ it('keeps both TUN priority rows stable while paused without fetching endpoint p
   await click('Pause display');
   await render(59);
   expect(text('TUN adapter')).toContain('58');
+  expect(text('TUN adapter')).toContain('58 samples');
   await click('Resume display');
   expect(text('TUN adapter')).toContain('59');
+  expect(text('TUN adapter')).toContain('59 samples');
   expect(serviceCall).not.toHaveBeenCalledWith('traffic.endpoints', expect.anything());
 });
 

@@ -39,6 +39,7 @@ that a fix has landed in the bundled base.
 | X23 | [Windows interface lookup](../../service/xray-patches/windows-interface.patch) | Shared | Resolve the selected adapter by its exact name for socket binding and Direct IPv6 route checks. Avoid enumerating every adapter per connection or caching a reusable interface index. |
 | X24 | [BitTorrent peer classification](../../service/tun-core/wayrill_bittorrent_windows.go) | Worker | Separate µTP streams from [DHT queries](../../service/tun-core/wayrill_dht_windows.go) on a shared socket during routing and queue trimming. The [TCP fallback](../../service/xray-patches/tun-bittorrent.patch) requires a recent µTP SYN or peer query, the same process generation and endpoint, and a compatible encrypted opening. |
 | X25 | [Routing DNS dependencies](../../service/xray-patches/tun-routing-dns.patch) | Worker | Check the source, local address and domain before resolving a rule's target IP. On a cache miss, skip a loopback resolver for its own route-only connection only when the [attribution helper](../../service/capture/src/native/owners.rs) confirms the listener PID and process start time. |
+| X26 | [TCP setup observations](../../service/xray-patches/tun-tcp-timing.patch) | Worker | Attribute setup delays to the original TUN priority class without changing dispatch, DNS or dial decisions. |
 
 Each pipe belongs to one core generation. Version 1 carries the selected outbound,
 destination and rule tag. An empty rule denotes the implicit default. A decision
@@ -76,6 +77,12 @@ verified owner cannot justify reusing its first destination's routing decision.
 Expiring a destination alias must not close a socket still used by another peer.
 Exercise both ordinary and shared traffic after any change to the
 [dispatcher](../../service/xray-patches/tun-udp-routes.patch).
+
+On Windows, a Direct socket waits for readability before borrowing a 64 KiB
+receive buffer. Go's UDP poller peeks without consuming the datagram. This
+matters when redirects require a separate socket per destination. Keep the
+full-size read and the single-reader invariant, including after a rejected
+reply. A short receive buffer would lose the rest of a large datagram.
 
 ### X20 — TUN and the adapter boundary
 
@@ -160,6 +167,14 @@ attribution times, queue waits and drops. Wait times are cumulative microseconds
 The service converts disjoint session histogram buckets into p95 and p99
 millisecond bounds before sending the snapshot to the desktop.
 Shared IPv6 uses the host adapter's counters and the shared priority setting.
+
+The [TCP timers](../../service/tun-core/wayrill_timing_windows.go) measure
+completed operations. Application lookup and local setup cover admitted
+connections. A chain may make several route decisions or dial attempts, and
+a multiplexed stream may need no new socket. DNS is timed inside route
+selection. Time to first reply starts before attribution and stops on the
+first nonempty write to the TUN client, independently of admission expiry.
+The worker retains only aggregate counters.
 
 ### X24 — BitTorrent upstream plan
 

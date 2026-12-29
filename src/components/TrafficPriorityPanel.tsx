@@ -184,6 +184,81 @@ function DelayTable({ row, name, live }: Sample) {
   );
 }
 
+const tcpStages = [
+  ['Identify', 'Application lookup', 'Time to identify the owner of an admitted TCP connection'],
+  ['Setup', 'Local setup', 'Admission wait and preparation for dispatch'],
+  ['Sniff', 'Protocol detection', 'Includes waiting for the first bytes from the client'],
+  ['Route', 'Route selection', 'Time per routing decision, including routing DNS'],
+  ['Dns', 'Routing DNS', 'Part of route selection, only when a rule requests a lookup'],
+  ['Dial', 'TCP connect', 'Successful Windows TCP connect attempts'],
+  [
+    'Failed',
+    'Failed or cancelled',
+    'Unsuccessful Windows TCP connect attempts, including cancellations',
+  ],
+  [
+    'Reply',
+    'Time to first reply',
+    'From TUN dispatch start to the first response bytes, including client and server waits',
+  ],
+] as const;
+
+function TcpTimings({ row, name }: Pick<Sample, 'row' | 'name'>) {
+  const columns = levels.filter(({ key }) =>
+    tcpStages.some(([stage]) => row[key + 'Tcp' + stage + 'Count']),
+  );
+  if (!columns.length) return null;
+  return (
+    <details className="disclosure">
+      <summary>TCP setup · p95 / p99</summary>
+      <div className="traffic-table-scroll">
+        <table aria-label={name + ' TCP setup'} className="data-table traffic-table">
+          <thead>
+            <tr>
+              <th scope="col">Stage</th>
+              {columns.map(({ key, label }) => (
+                <th key={key} scope="col">
+                  {row.priorityEnabled ? label : 'All TCP'}
+                </th>
+              ))}
+            </tr>
+          </thead>
+          <tbody>
+            {tcpStages.map(([stage, label, hint]) => {
+              if (!columns.some(({ key }) => row[key + 'Tcp' + stage + 'Count'])) return null;
+              return (
+                <tr key={stage}>
+                  <th scope="row" title={hint}>
+                    {label}
+                  </th>
+                  {columns.map(({ key }) => {
+                    const prefix = key + 'Tcp' + stage;
+                    const samples = row[prefix + 'Count'];
+                    const errors = row[prefix + 'Errors'];
+                    return (
+                      <td key={key}>
+                        {percentiles(row, prefix)}
+                        {!!samples && (
+                          <small>
+                            {count(samples)} {samples === 1 ? 'sample' : 'samples'}
+                            {!!errors && (
+                              <span className="priority-loss"> · {count(errors)} failed</span>
+                            )}
+                          </small>
+                        )}
+                      </td>
+                    );
+                  })}
+                </tr>
+              );
+            })}
+          </tbody>
+        </table>
+      </div>
+    </details>
+  );
+}
+
 function QueueDetails({ row, name, live, bytes }: Sample & Pick<Format, 'bytes'>) {
   const current = live ? row : undefined;
   return (
@@ -269,6 +344,7 @@ export default function TrafficPriorityPanel({
           <section key={scope} className="priority-stats" aria-label={name}>
             <h3>{name}</h3>
             {!!row.priorityEnabled && <PriorityTable row={row} name={name} {...format} />}
+            <TcpTimings row={row} name={name} />
             <QueueDetails row={row} name={name} live={format.live} bytes={format.bytes} />
           </section>
         );

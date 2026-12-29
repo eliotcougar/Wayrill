@@ -255,6 +255,33 @@ func TestWayrillQueuePressureTracksHandoffAndDrain(t *testing.T) {
 	}
 }
 
+func TestWayrillTCPStageIsolation(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		m := new(wayrillAttribution)
+		highStats := &m.pressure.tcp[high]
+		for _, h := range []*delayHistogram{&highStats.reply, &highStats.dial, &highStats.failed, &highStats.identify} {
+			for i := range h {
+				h[i] = new(stats.Counter)
+			}
+		}
+		in := &session.Inbound{WayrillShared: true}
+		w := new(TCPWriter)
+		now := time.Now()
+		m.observeSetup(in, &bandwidthFlow{level: high}, now, now, &w.reply)
+		attempt := in.TimeTCP(session.WayrillDial)
+		time.Sleep(3 * time.Second)
+		attempt.End(context.Canceled)
+		in.TimeTCP(session.WayrillDial).End(nil)
+		w.reply.observe()
+		w.reply.observe()
+		if highStats.identify[0].Value() != 0 || highStats.dial[0].Value() != 1 ||
+			highStats.failed[0].Value() != 0 || highStats.dial[11].Value() != 0 ||
+			highStats.failed[11].Value() != 1 || highStats.reply[11].Value() != 1 {
+			t.Fatal("shared traffic invented an app lookup, mixed retries, or counted more than one reply")
+		}
+	})
+}
+
 func TestWayrillAdmissionAdaptsOnlyWithSustainedDemand(t *testing.T) {
 	var gate admission
 	now := time.Now()

@@ -1,0 +1,201 @@
+diff --git a/common/session/session.go b/common/session/session.go
+index 0e7658b..e3ac3d3 100644
+--- a/common/session/session.go
++++ b/common/session/session.go
+@@ -39,13 +39,14 @@ type WayrillResolver interface {
+ 
+ // Inbound is the metadata of an inbound connection.
+ type Inbound struct {
++	WayrillTCP              WayrillTCPObserver
+ 	WayrillResolver         WayrillResolver
+ 	WayrillApplicationProof string
+ 	WayrillSocketOwner      WayrillSocketOwner
+ 	WayrillPeer             interface {
+ 		SniffPeer(context.Context, []byte) (bool, error)
+ 	}
+-	WayrillShared           bool
++	WayrillShared bool
+ 	// Source address of the inbound connection.
+ 	Source net.Destination
+ 	// Local address of the inbound connection.
+diff --git a/common/session/wayrill_tcp.go b/common/session/wayrill_tcp.go
+new file mode 100644
+index 0000000..a8456b9
+--- /dev/null
++++ b/common/session/wayrill_tcp.go
+@@ -0,0 +1,37 @@
++package session
++
++import "time"
++
++// Observations belong to the originating TUN priority class. No observer is
++// installed for datagrams or for traffic originating outside the TUN.
++type WayrillTCPStage uint8
++
++const (
++	WayrillSniff WayrillTCPStage = iota
++	WayrillRoute
++	WayrillDNS
++	WayrillDial
++)
++
++type WayrillTCPObserver interface {
++	ObserveTCP(WayrillTCPStage, time.Duration, error)
++}
++
++type tcpTimer struct {
++	observer WayrillTCPObserver
++	stage    WayrillTCPStage
++	start    time.Time
++}
++
++func (in *Inbound) TimeTCP(stage WayrillTCPStage) tcpTimer {
++	if in == nil || in.WayrillTCP == nil {
++		return tcpTimer{}
++	}
++	return tcpTimer{in.WayrillTCP, stage, time.Now()}
++}
++
++func (t tcpTimer) End(err error) {
++	if t.observer != nil {
++		t.observer.ObserveTCP(t.stage, time.Since(t.start), err)
++	}
++}
+diff --git a/app/dispatcher/default.go b/app/dispatcher/default.go
+index c439605..f3d5796 100644
+--- a/app/dispatcher/default.go
++++ b/app/dispatcher/default.go
+@@ -361,7 +361,9 @@ func (d *DefaultDispatcher) DispatchLink(ctx context.Context, destination net.De
+ 			cReader.peekWayrillPackets = udp.Peek
+ 		}
+ 		outbound.Reader = cReader
++		timer := session.InboundFromContext(ctx).TimeTCP(session.WayrillSniff)
+ 		result, err := sniffer(ctx, cReader, sniffingRequest.MetadataOnly, destination.Network)
++		timer.End(err)
+ 		if err == nil {
+ 			content.Protocol = result.Protocol()
+ 		}
+@@ -489,7 +491,10 @@ func (d *DefaultDispatcher) routedDispatch(ctx context.Context, link *transport.
+ 			return
+ 		}
+ 	} else if d.router != nil {
+-		if route, err := d.router.PickRoute(routingLink); err == nil {
++		timer := session.InboundFromContext(ctx).TimeTCP(session.WayrillRoute)
++		route, err := d.router.PickRoute(routingLink)
++		timer.End(err)
++		if err == nil {
+ 			outTag := route.GetOutboundTag()
+ 			if h := d.ohm.GetHandler(outTag); h != nil {
+ 				isPickRoute = 2
+diff --git a/features/routing/dns/context.go b/features/routing/dns/context.go
+index d2f26d5..4d1c663 100644
+--- a/features/routing/dns/context.go
++++ b/features/routing/dns/context.go
+@@ -30,11 +30,17 @@ func (ctx *ResolvableContext) GetTargetIPs() []net.IP {
+ 	}
+ 
+ 	if domain := ctx.GetTargetDomain(); len(domain) != 0 {
++		var inbound *session.Inbound
++		if flow, ok := ctx.Context.(*routing_session.Context); ok {
++			inbound = flow.Inbound
++		}
++		timer := inbound.TimeTCP(session.WayrillDNS)
+ 		ips, _, err := ctx.lookup(domain, dns.IPOption{
+ 			IPv4Enable: true,
+ 			IPv6Enable: true,
+ 			FakeEnable: false,
+ 		})
++		timer.End(err)
+ 		if err == nil {
+ 			ctx.cacheIPs = ips
+ 			return ips
+diff --git a/transport/internet/system_dialer.go b/transport/internet/system_dialer.go
+index 6acf11d..bb22cfc 100644
+--- a/transport/internet/system_dialer.go
++++ b/transport/internet/system_dialer.go
+@@ -173,12 +173,19 @@ func (d *DefaultSystemDialer) Dial(ctx context.Context, src net.Address, dest ne
+ 		}
+ 	}
+ 
+-	if in := session.InboundFromContext(ctx); in != nil && in.WayrillTrackDial != nil && dest.Network == net.Network_TCP {
++	in := session.InboundFromContext(ctx)
++	if dest.Network != net.Network_TCP {
++		in = nil
++	}
++	if in != nil && in.WayrillTrackDial != nil {
+ 		var done context.CancelFunc
+ 		ctx, done = in.WayrillTrackDial(ctx)
+ 		defer done()
+ 	}
+-	return dialer.DialContext(ctx, dest.Network.SystemString(), dest.NetAddr())
++	timer := in.TimeTCP(session.WayrillDial)
++	conn, err := dialer.DialContext(ctx, dest.Network.SystemString(), dest.NetAddr())
++	timer.End(err)
++	return conn, err
+ }
+ 
+ func (d *DefaultSystemDialer) DestIpAddress() net.IP {
+diff --git a/proxy/tun/handler.go b/proxy/tun/handler.go
+index 6faa827..ab96be9 100644
+--- a/proxy/tun/handler.go
++++ b/proxy/tun/handler.go
+@@ -5,6 +5,7 @@ import (
+ 	"net/netip"
+ 	"strings"
+ 	"syscall"
++	"time"
+ 
+ 	"github.com/xtls/xray-core/common"
+ 	"github.com/xtls/xray-core/common/buf"
+@@ -61,7 +62,8 @@ func (w *tunUDPStatsWriter) WriteMultiBuffer(mb buf.MultiBuffer) error {
+ // TCPWriter is the writing side of a TCP connection of the stack for the dispatcher. It has no Close: the outbound
+ // closes its writer when the other side has no more to send, and the system may still be sending
+ type TCPWriter struct {
+-	setup *setupLease
++	setup  *setupLease
++	reply  firstTCPReply
+ 	Writer buf.Writer
+ 	// Counter counts what is written, if there is one
+ 	Counter stats.Counter
+@@ -70,6 +72,9 @@ type TCPWriter struct {
+ func (w *TCPWriter) WriteMultiBuffer(mb buf.MultiBuffer) error {
+ 	w.setup.finish()
+ 	size := mb.Len()
++	if size > 0 {
++		w.reply.observe()
++	}
+ 	if err := w.Writer.WriteMultiBuffer(mb); err != nil {
+ 		return err
+ 	}
+@@ -273,6 +278,10 @@ func (t *Handler) HandleConnection(conn net.Conn, destination net.Destination) {
+ 		},
+ 	}
+ 
++	var started, identified time.Time
++	if destination.Network == net.Network_TCP {
++		started = time.Now()
++	}
+ 	email, err := t.metadata.identity(ctx, source, destination, &inbound)
+ 	if err != nil {
+ 		errors.LogError(ctx, "TUN application attribution rejected connection: ", err)
+@@ -286,6 +295,9 @@ func (t *Handler) HandleConnection(conn net.Conn, destination net.Destination) {
+ 	} else if t.metadata.peers != nil && inbound.WayrillSocketOwner.PID != 0 {
+ 		inbound.WayrillPeer = t.metadata.peers
+ 	}
++	if destination.Network == net.Network_TCP {
++		identified = time.Now()
++	}
+ 	setup, err = t.metadata.admit(ctx, &inbound, destination)
+ 	if err != nil {
+ 		return
+@@ -318,7 +330,9 @@ func (t *Handler) HandleConnection(conn net.Conn, destination net.Destination) {
+ 			reader.Reader = &pacedReader{Reader: reader.Reader, flow: flow}
+ 			writer = &pacedWriter{Writer: writer, flow: flow}
+ 		}
+-		writer = &TCPWriter{Writer: writer, Counter: t.downlinkCounter, setup: setup}
++		tcpWriter := &TCPWriter{Writer: writer, Counter: t.downlinkCounter, setup: setup}
++		t.metadata.observeSetup(&inbound, flow, started, identified, &tcpWriter.reply)
++		writer = tcpWriter
+ 	} else if udp, ok := conn.(*udpConn); ok && udp.wayrill != nil {
+ 		udp.wayrill.bandwidth = flow
+ 		udp.wayrill.replies = &t.udpReplies

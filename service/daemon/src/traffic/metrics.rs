@@ -108,34 +108,54 @@ pub(super) fn pressure_sample(
     sample
 }
 
-// Each wait increments a single bucket. Rank against those buckets alone:
-// the separate session total can be sampled one event earlier or later.
-fn summarize_delays(counters: &mut BTreeMap<String, u64>) {
-    for name in [
-        "lookup",
-        "highWait",
-        "normalWait",
-        "backgroundWait",
-        "highPace",
-        "normalPace",
-        "backgroundPace",
-    ] {
-        let prefix = format!("{name}Ms");
-        let mut buckets = Vec::new();
-        counters.retain(|key, count| {
-            let Some(suffix) = key.strip_prefix(&prefix) else {
-                return true;
-            };
-            if let Ok(bound) = suffix.parse::<u32>() {
-                buckets.push((bound, *count));
-            } else if suffix == "Overflow" {
-                buckets.push((u32::MAX, *count));
-            }
-            false
-        });
-        let total: u128 = buckets.iter().map(|(_, n)| u128::from(*n)).sum();
-        if total == 0 {
+// One lookup distribution plus queue, pacing and eight TCP stages per class.
+const TCP_STAGES: usize = 3 * 8;
+const DISTRIBUTIONS: usize = 7 + TCP_STAGES;
+const COUNTERS: usize = 58 + 3; // Includes a DNS error counter per class.
+const MAX_BUCKETS: usize = 15;
+const MAX_RAW: usize = COUNTERS + DISTRIBUTIONS * MAX_BUCKETS;
+const MAX_SUMMARY: usize = COUNTERS + DISTRIBUTIONS * 2 + TCP_STAGES;
+
+// Group once per sample. Each observation increments a single bucket, so
+// derive counts and ranks from the same buckets even during a busy interval.
+fn pressure_row(row: &serde_json::Map<String, Value>) -> Option<BTreeMap<String, u64>> {
+    if row.len() > MAX_RAW {
+        return None;
+    }
+    let mut counters = BTreeMap::new();
+    let mut groups = BTreeMap::<&str, Vec<(u32, u64)>>::new();
+    for (key, value) in row {
+        let Some(count) = value.as_u64() else {
             continue;
+        };
+        if key.ends_with("Rate")
+            || key.len() > 32
+            || !key.bytes().all(|b| b.is_ascii_alphanumeric())
+        {
+            continue;
+        }
+        if let Some((name, suffix)) = key.split_once("Ms") {
+            let bound = if suffix == "Overflow" {
+                u32::MAX
+            } else {
+                let Ok(bound) = suffix.parse() else { continue };
+                bound
+            };
+            groups.entry(name).or_default().push((bound, count));
+        } else {
+            counters.insert(key.clone(), count);
+        }
+    }
+    if counters.len() > COUNTERS || groups.len() > DISTRIBUTIONS {
+        return None;
+    }
+    for (name, mut buckets) in groups {
+        let total: u128 = buckets.iter().map(|(_, n)| u128::from(*n)).sum();
+        if total == 0 || name.len() + "P99Over".len() > 32 || buckets.len() > MAX_BUCKETS {
+            continue;
+        }
+        if name.contains("Tcp") {
+            counters.insert(format!("{name}Count"), u64::try_from(total).ok()?);
         }
         buckets.sort_unstable();
         for percentile in [95u8, 99] {
@@ -156,31 +176,15 @@ fn summarize_delays(counters: &mut BTreeMap<String, u64>) {
             }
         }
     }
+    (counters.len() <= MAX_SUMMARY).then_some(counters)
 }
 
 fn pressure_counts<'de, D: Deserializer<'de>>(input: D) -> Result<Pressure, D::Error> {
     let raw = Value::deserialize(input)?;
     let mut result = Pressure::new();
     for scope in ["host", "sharing"] {
-        // Up to seven 12-bin distributions. Only their two percentiles
-        // accompany the ordinary counters in desktop status snapshots.
-        if let Some(row) = raw[scope]
-            .as_object()
-            .filter(|row| row.len() <= 58 + 7 * 12)
-        {
-            let mut counters = row
-                .iter()
-                .filter_map(|(key, value)| {
-                    (!key.ends_with("Rate")
-                        && key.len() <= 32
-                        && key.bytes().all(|b| b.is_ascii_alphanumeric()))
-                    .then_some((key.clone(), value.as_u64()?))
-                })
-                .collect();
-            summarize_delays(&mut counters);
-            if counters.len() <= 58 + 7 * 2 {
-                result.insert(scope.into(), counters);
-            }
+        if let Some(counters) = raw[scope].as_object().and_then(pressure_row) {
+            result.insert(scope.into(), counters);
         }
     }
     Ok(result)
@@ -387,7 +391,10 @@ mod tests {
             "inbound":{}, "outbound":{}, "pressure":{"host":{
                 "lookupMs4":94, "lookupMs100":3, "lookupMs16":1, "lookupMs2000":0,
                 "lookupMsOverflow":2, "lookups":101, "normalWaitMs4":0,
-                "backgroundPaceMs32":4
+                "backgroundPaceMs32":4,
+                "highTcpDialMs1":98, "highTcpDialMs200":2,
+                "highTcpFailedMs10000":3, "backgroundTcpIdentifyMs500":8,
+                "backgroundTcpIdentifyMsOverflow":1
             }}
         }))
         .unwrap();
@@ -395,7 +402,11 @@ mod tests {
             json!(sample.pressure["host"]),
             json!({
                 "lookups":101, "lookupP95Ms":16, "lookupP99Over":2000,
-                "backgroundPaceP95Ms":32, "backgroundPaceP99Ms":32
+                "backgroundPaceP95Ms":32, "backgroundPaceP99Ms":32,
+                "highTcpDialCount":100, "highTcpDialP95Ms":1, "highTcpDialP99Ms":200,
+                "highTcpFailedCount":3, "highTcpFailedP95Ms":10000, "highTcpFailedP99Ms":10000,
+                "backgroundTcpIdentifyCount":9, "backgroundTcpIdentifyP95Over":500,
+                "backgroundTcpIdentifyP99Over":500
             })
         );
     }

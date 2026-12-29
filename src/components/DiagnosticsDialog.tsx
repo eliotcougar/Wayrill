@@ -13,6 +13,7 @@ import {
 } from '../diagnostics';
 import { desktopServiceAvailable, errorText } from '../serviceClient';
 import { exportFile } from '../exportFile';
+import type { TrafficSnapshot } from '../traffic';
 import RoutingLogFilter, { allLogItems, logItemVisible } from './RoutingLogFilter';
 
 type Snapshot = { sources: DiagnosticSource[]; timeMs: number };
@@ -21,9 +22,11 @@ const levels = ['error', 'warning', 'info', 'debug', 'trace'];
 export default function DiagnosticsDialog({
   onClose,
   maskAddress,
+  traffic,
 }: {
   onClose: () => void;
   maskAddress: string;
+  traffic?: Pick<TrafficSnapshot, 'generation' | 'revision' | 'lastSample' | 'connectionPressure'>;
 }) {
   const dialog = useRef<HTMLDialogElement>(null),
     output = useRef<HTMLTextAreaElement>(null);
@@ -151,6 +154,15 @@ export default function DiagnosticsDialog({
         JSON.stringify(
           {
             exportedAt: new Date().toISOString(),
+            traffic:
+              !filtered && traffic?.connectionPressure
+                ? {
+                    generation: traffic.generation,
+                    revision: traffic.revision,
+                    sampledAtMs: traffic.lastSample?.timestampMs,
+                    connectionPressure: traffic.connectionPressure,
+                  }
+                : undefined,
             sources: [...grouped].map(([source, lines]) => ({
               source,
               text: maskDiagnosticText(lines.join('\n') + '\n', maskAddress),

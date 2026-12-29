@@ -123,6 +123,26 @@ it('keeps collecting while paused, holds the visible text, and immediately catch
   expect(output().value).toContain('new live event');
   expect(output().value).not.toContain('recent event');
 });
+it('adds setup counters only to a full export, without copying unrelated traffic details', async () => {
+  const traffic = {
+    generation: 3,
+    revision: 4,
+    lastSample: null,
+    connectionPressure: { host: { highTcpRouteP95Ms: 500 } },
+    endpoints: [{ tag: 'private-outbound' }],
+  };
+  await act(async () =>
+    root.render(<DiagnosticsDialog maskAddress="full" onClose={() => {}} traffic={traffic} />),
+  );
+  await click(button('Save diagnostics'));
+  const report = () => vi.mocked(exportFile).mock.calls.at(-1)?.[1];
+  expect(report()).toContain('highTcpRouteP95Ms');
+  expect(report()).not.toContain('private-outbound');
+  await click(check('levels', 'Error'));
+  await click(button('Save diagnostics'));
+  expect(exportFile).toHaveBeenCalledTimes(2);
+  expect(report()).not.toContain('connectionPressure');
+});
 it('retries failed live reads without erasing entries or an export error', async () => {
   await render();
   vi.mocked(invoke).mockRejectedValueOnce(new Error('temporary file read failure'));

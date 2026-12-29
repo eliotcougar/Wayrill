@@ -70,6 +70,18 @@ In **Traffic statistics → Priority**, compare **Queued starts** and **Avg. wai
 
 Expand **Queue diagnostics** for application lookups, long waits and UDP drops. For example, **p95 / p99** of **≤16 / ≤50 ms** means at least 95% of the recorded waits finished within 16 ms and at least 99% within 50 ms. Setup waits exclude application lookup time. Bandwidth waits appear only when a limit is set. Priority counters cover the current TUN session and reset when routing restarts. To turn scheduling off, clear both limits and the host lists and ports, then return sharing to **Normal** and apply.
 
+When new pages stall, expand **TCP setup** under the affected adapter. Compare
+the **High** and **Background** columns. A long **Application lookup** means
+Wayrill waited for Windows to identify the app. If **Route selection** is
+slow, compare **Routing DNS** to see how much time lookups took. DNS is
+already included in route selection.
+
+**TCP connect** covers successful socket attempts. Failed and cancelled
+attempts appear separately. **Time to first reply** includes all setup and
+any wait for the client to send data or the server to answer. Only connections
+that returned data contribute. Each row has its own sample count, so the
+percentiles cannot be added together.
+
 ### Retain or remove adapters
 
 Open **Settings → TUN adapters…**. **Keep and reuse** disables retained adapters
