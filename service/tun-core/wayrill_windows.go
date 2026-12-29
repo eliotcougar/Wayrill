@@ -254,8 +254,28 @@ func (m *wayrillAttribution) identity(ctx context.Context, source, destination n
 	}
 	if inbound != nil {
 		inbound.WayrillSocketOwner = response.SocketOwner
+		inbound.WayrillResolver = m
 	}
 	return "wr-" + value + "-" + m.suffix, nil
+}
+
+// The resolver may run under a different Windows account. Ask the same
+// authenticated helper that verified the flow, without elevating the core.
+func (m *wayrillAttribution) ListenerOwner(ctx context.Context, dest net.Destination) session.WayrillSocketOwner {
+	ctx, cancel := context.WithTimeout(ctx, 150*time.Millisecond)
+	defer cancel()
+	request := struct {
+		Listener string `json:"listener"`
+		TCP      bool   `json:"tcp"`
+	}{dest.NetAddr(), dest.Network == net.Network_TCP}
+	var owner session.WayrillSocketOwner
+	err := wayrillAttributionExchange(ctx, m.endpoint, m.secret, request, func(r *bufio.Reader, auth wayrillResponseAuthenticator) error {
+		return readWayrillIdentity(r, auth, &owner)
+	})
+	if err != nil {
+		return session.WayrillSocketOwner{}
+	}
+	return owner
 }
 
 func wayrillMAC(secret [32]byte, domain string, fields ...[]byte) [32]byte {

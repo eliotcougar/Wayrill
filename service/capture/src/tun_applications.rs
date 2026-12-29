@@ -931,10 +931,18 @@ struct Batch {
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ResolverQuery {
+    listener: std::net::SocketAddr,
+    tcp: bool,
+}
+
+#[derive(Deserialize)]
 #[serde(untagged)]
 enum Request {
     Single(Query),
     Batch(Batch),
+    Resolver(ResolverQuery),
 }
 
 #[derive(Deserialize)]
@@ -1008,6 +1016,13 @@ struct RequestProof {
 }
 
 impl RequestProof {
+    async fn reply(&self, stream: &mut TcpStream, payload: &[u8]) -> Result<()> {
+        let mut authenticated = Vec::with_capacity(payload.len() + 96);
+        self.append_response(&mut authenticated, payload);
+        stream.write_all(&authenticated).await?;
+        Ok(())
+    }
+
     fn append_response(&self, output: &mut Vec<u8>, payload: &[u8]) {
         let auth = hmac_sha256(
             &self.key,
@@ -1104,7 +1119,7 @@ async fn authenticate(
     }
     let request = serde_json::from_str::<Request>(&envelope.payload)?;
     match &request {
-        Request::Single(_) if envelope.payload.len() > 1024 => {
+        Request::Single(_) | Request::Resolver(_) if envelope.payload.len() > 1024 => {
             return Err(Error::invalid("TUN query exceeds capacity."));
         }
         Request::Batch(batch)
@@ -1155,6 +1170,19 @@ async fn serve(
     let request = async {
         let query = match request {
             Request::Single(query) => query,
+            Request::Resolver(query) => {
+                let key = tokio::task::spawn_blocking(move || {
+                    native::owners::resolver_owner(query.listener, query.tcp)
+                })
+                .await
+                .map_err(|_| Error::invalid("Resolver ownership lookup failed."))??;
+                let response = serde_json::to_vec(&key.map(|key| SocketOwner {
+                    pid: key.pid,
+                    started: key.started,
+                    endpoint: 0,
+                }))?;
+                return proof.reply(&mut stream, &response).await;
+            }
             Request::Batch(batch) => {
                 let (protocol, entries) = if batch.tcp.is_empty() {
                     (17, batch.udp)
@@ -1208,10 +1236,7 @@ async fn serve(
             result.application_proof = None;
             response = serde_json::to_vec(&result)?;
         }
-        let mut authenticated = Vec::with_capacity(response.len() + 96);
-        proof.append_response(&mut authenticated, &response);
-        stream.write_all(&authenticated).await?;
-        Ok::<_, Error>(())
+        proof.reply(&mut stream, &response).await
     };
     tokio::select! {
         biased;

@@ -165,6 +165,7 @@ try {
         $taskPin.build.tunTcpLifetimePatch = $taskPin.build.tunTcpLifetimePatchSha256
         $taskPin.build.tunPriorityPatch = $taskPin.build.tunPriorityPatchSha256
         $taskPin.build.tunBitTorrentPatch = $taskPin.build.tunBitTorrentPatchSha256
+        $taskPin.build.tunRoutingDnsPatch = $taskPin.build.tunRoutingDnsPatchSha256
     })
     # UDP initializes the flow table next to the ICMP hook in NewStack.
     # Install the fatal-read callback against that final context.
@@ -179,7 +180,9 @@ try {
         if(@($taskRuntimePackages | Where-Object { $_ -match '^gvisor\.dev/gvisor(?:/|$)' }).Count){throw 'Obsolete gVisor code is linked into the TUN runtime.'}
         if(-not $SkipTests){
             $taskTunTests=@(Get-ChildItem (Join-Path $taskProject 'service/tun-core') -Filter '*_test.go' | ForEach-Object {Join-Path $taskSource ('proxy/tun/'+$_.Name)})
-            $taskTunTests+=@(Get-ChildItem (Join-Path $taskSource 'proxy/freedom') -Filter 'wayrill_*_test.go' | ForEach-Object FullName)
+            foreach ($package in 'proxy/freedom','app/dns','app/router') {
+                $taskTunTests+=@(Get-ChildItem (Join-Path $taskSource $package) -Filter 'wayrill_*_test.go' | ForEach-Object FullName)
+            }
             $taskTunTests+=@(Get-ChildItem (Join-Path $taskProject 'service/core-control') -Filter '*_test.go' | ForEach-Object {Join-Path $taskSource ('main/wayrill_control_'+$_.Name)})
             $taskTunInitializers=@($taskInitializers | Where-Object Name -like '*_test.go' | ForEach-Object {Join-Path $taskSource ('main/wayrill_init_'+$_.Name)})
             Invoke-MaintainedCoreTests -Source $taskSource -Files ($taskTunTests+$taskTunInitializers)

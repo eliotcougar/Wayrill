@@ -1,0 +1,385 @@
+diff --git a/app/dns/cache_controller.go b/app/dns/cache_controller.go
+index 8695a40..6ef97de 100644
+--- a/app/dns/cache_controller.go
++++ b/app/dns/cache_controller.go
+@@ -21,6 +21,7 @@ const (
+ )
+ 
+ type CacheController struct {
++	listener        *resolverListener
+ 	name            string
+ 	disableCache    bool
+ 	serveStale      bool
+diff --git a/app/dns/nameserver.go b/app/dns/nameserver.go
+index 7eac8af..9f0bbb8 100644
+--- a/app/dns/nameserver.go
++++ b/app/dns/nameserver.go
+@@ -153,6 +153,7 @@ func NewClient(
+ 		}
+ 		if cached, ok := server.(CachedNameserver); ok {
+ 			cache := cached.getCacheController()
++			cache.listener = loopbackListener(server)
+ 			cache.queryTimeout = max(cache.queryTimeout, timeoutMs)
+ 		}
+ 
+diff --git a/app/dns/nameserver_cached.go b/app/dns/nameserver_cached.go
+index 0aace3f..bd08fb7 100644
+--- a/app/dns/nameserver_cached.go
++++ b/app/dns/nameserver_cached.go
+@@ -34,7 +34,9 @@ func queryIP(ctx context.Context, s CachedNameserver, domain string, option dns.
+ 				if cache.serveStale && (cache.serveExpiredTTL == 0 || cache.serveExpiredTTL < ttl) {
+ 					errors.LogDebugInner(ctx, err, cache.name, " cache OPTIMISTE ", fqdn, " -> ", ips)
+ 					log.Record(&log.DNSLog{Server: cache.name, Domain: fqdn, Result: ips, Status: log.DNSCacheOptimiste, Elapsed: 0, Error: err})
+-					refresh(ctx, s, fqdn, option)
++					if !cache.listener.ownsFlow(ctx) {
++						refresh(ctx, s, fqdn, option)
++					}
+ 					return ips, 1, err
+ 				}
+ 			}
+@@ -43,6 +45,11 @@ func queryIP(ctx context.Context, s CachedNameserver, domain string, option dns.
+ 		errors.LogDebug(ctx, "DNS cache is disabled. Querying IP for ", fqdn, " at ", cache.name)
+ 	}
+ 
++	// Do not even join a pending query. It may be waiting for this very
++	// connection. Keep cache hits and let normal DNS fallback handle a miss.
++	if cache.listener.ownsFlow(ctx) {
++		return nil, 0, errors.New("local resolver cannot query itself")
++	}
+ 	return fetch(ctx, s, fqdn, option)
+ }
+ 
+diff --git a/app/dns/wayrill_route.go b/app/dns/wayrill_route.go
+new file mode 100644
+index 0000000..19777bf
+--- /dev/null
++++ b/app/dns/wayrill_route.go
+@@ -0,0 +1,91 @@
++package dns
++
++import (
++	"context"
++	"net/url"
++	"sync/atomic"
++	"time"
++
++	"github.com/xtls/xray-core/common/net"
++	"github.com/xtls/xray-core/common/session"
++	"github.com/xtls/xray-core/features/dns"
++	"golang.org/x/sync/singleflight"
++)
++
++type routeOwnerKey struct{}
++
++type routeOrigin struct {
++	owner    session.WayrillSocketOwner
++	resolver session.WayrillResolver
++}
++
++// Carry only the authenticated socket owner. In particular, resolver traffic
++// must not inherit the original flow's inbound, user or routing attributes.
++func (s *DNS) LookupRouteIP(domain string, option dns.IPOption, inbound *session.Inbound) ([]net.IP, uint32, error) {
++	origin := routeOrigin{inbound.WayrillSocketOwner, inbound.WayrillResolver}
++	return s.lookupIP(context.WithValue(s.ctx, routeOwnerKey{}, origin), domain, option)
++}
++
++type resolverListener struct {
++	dest    net.Destination
++	hint    atomic.Pointer[listenerHint]
++	pending singleflight.Group
++}
++
++type listenerHint struct {
++	pid       uint32
++	nextCheck time.Time
++}
++
++func loopbackListener(server Server) *resolverListener {
++	var dest net.Destination
++	switch s := server.(type) {
++	case *ClassicNameServer:
++		dest = *s.address
++	case *TCPNameServer:
++		dest = *s.destination
++	case *QUICNameServer:
++		dest = *s.destination
++	case *DoHNameServer:
++		u, err := url.Parse(s.dohURL)
++		if err != nil {
++			return nil
++		}
++		port := net.Port(443)
++		if u.Port() != "" {
++			port, err = net.PortFromString(u.Port())
++			if err != nil {
++				return nil
++			}
++		}
++		dest = net.TCPDestination(net.ParseAddress(u.Hostname()), port)
++	default:
++		return nil
++	}
++	if !dest.Address.Family().IsIP() || !dest.Address.IP().IsLoopback() {
++		return nil
++	}
++	return &resolverListener{dest: dest}
++}
++
++func (l *resolverListener) ownsFlow(ctx context.Context) bool {
++	if l == nil {
++		return false
++	}
++	flow, ok := ctx.Value(routeOwnerKey{}).(routeOrigin)
++	if !ok || flow.resolver == nil || flow.owner.PID == 0 || flow.owner.Started <= 0 {
++		return false
++	}
++	// A cached PID can rule out a match, never grant one. Recheck the
++	// binding and process generation before skipping any resolver.
++	if h := l.hint.Load(); h != nil && h.pid != flow.owner.PID && time.Now().Before(h.nextCheck) {
++		return false
++	}
++	result, _, _ := l.pending.Do("", func() (any, error) {
++		current := flow.resolver.ListenerOwner(ctx, l.dest)
++		l.hint.Store(&listenerHint{pid: current.PID, nextCheck: time.Now().Add(time.Second)})
++		return current, nil
++	})
++	owner := result.(session.WayrillSocketOwner)
++	return owner.PID == flow.owner.PID && owner.Started == flow.owner.Started
++}
+diff --git a/app/dns/wayrill_route_test.go b/app/dns/wayrill_route_test.go
+new file mode 100644
+index 0000000..d899521
+--- /dev/null
++++ b/app/dns/wayrill_route_test.go
+@@ -0,0 +1,54 @@
++package dns
++
++import (
++	"context"
++	"testing"
++	"time"
++
++	"github.com/xtls/xray-core/common/net"
++	"github.com/xtls/xray-core/common/session"
++	"github.com/xtls/xray-core/features/dns"
++)
++
++type testListener struct {
++	owner   session.WayrillSocketOwner
++	queries int
++}
++
++func (l *testListener) ListenerOwner(context.Context, net.Destination) session.WayrillSocketOwner {
++	l.queries++
++	return l.owner
++}
++
++func TestWayrillResolverOwnership(t *testing.T) {
++	owner := session.WayrillSocketOwner{PID: 91, Started: 123}
++	listener := &testListener{owner: owner}
++	ctx := context.WithValue(t.Context(), routeOwnerKey{}, routeOrigin{owner, listener})
++	dest := net.UDPDestination(net.ParseAddress("127.0.0.2"), 15354)
++	cache := NewCacheController("loopback", false, false, 0)
++	cache.listener = loopbackListener(&ClassicNameServer{address: &dest})
++	cache.ips["hit.test."] = &record{A: &IPRecord{IP: []net.IP{net.ParseIP("192.0.2.8")}, Expire: time.Now().Add(time.Minute)}}
++	server := &wayrillSharedWaitingServer{cache: cache, started: make(chan struct{}, 1)}
++	opt := dns.IPOption{IPv4Enable: true}
++	ips, _, err := queryIP(ctx, server, "hit.test", opt)
++	if err != nil || len(ips) != 1 || ips[0].String() != "192.0.2.8" || listener.queries != 0 {
++		t.Fatalf("cache hit: %v %v, ownership queries: %d", ips, err, listener.queries)
++	}
++	ctx, cancel := context.WithTimeout(ctx, time.Second)
++	defer cancel()
++	if _, _, err := queryIP(ctx, server, "miss.test", opt); err == nil || ctx.Err() != nil || len(server.started) != 0 {
++		t.Fatal("resolver tried to resolve through itself")
++	}
++	other := context.WithValue(t.Context(), routeOwnerKey{}, routeOrigin{session.WayrillSocketOwner{PID: 23, Started: 123}, listener})
++	if cache.listener.ownsFlow(other) || cache.listener.ownsFlow(t.Context()) || listener.queries != 1 {
++		t.Fatal("unrelated application or ICS traffic triggered a listener check")
++	}
++	listener.owner.Started++
++	if cache.listener.ownsFlow(ctx) || listener.queries != 2 {
++		t.Fatal("stale ownership survived PID reuse")
++	}
++	dest = net.UDPDestination(net.ParseAddress("192.0.2.2"), 53)
++	if loopbackListener(&ClassicNameServer{address: &dest}) != nil {
++		t.Fatal("created a listener check for a remote resolver")
++	}
++}
+diff --git a/app/router/config.go b/app/router/config.go
+index 6a4afc9..8813270 100644
+--- a/app/router/config.go
++++ b/app/router/config.go
+@@ -79,14 +79,6 @@ func (rr *RoutingRule) BuildCondition() (Condition, error) {
+ 		conds.Add(&AttributeMatcher{configuredKeys})
+ 	}
+ 
+-	if len(rr.Ip) > 0 {
+-		cond, err := NewIPMatcher(rr.Ip, MatcherAsType_Target)
+-		if err != nil {
+-			return nil, err
+-		}
+-		conds.Add(cond)
+-	}
+-
+ 	if len(rr.SourceIp) > 0 {
+ 		cond, err := NewIPMatcher(rr.SourceIp, MatcherAsType_Source)
+ 		if err != nil {
+@@ -112,6 +104,18 @@ func (rr *RoutingRule) BuildCondition() (Condition, error) {
+ 		conds.Add(cond)
+ 	}
+ 
++	// A target IP condition may trigger DNS even with a literal route-only
++	// destination. First reject incompatible source, local and domain
++	// conditions in this same rule. Never reorder rules or substitute the
++	// captured IP for a DNS answer, which may contain other addresses.
++	if len(rr.Ip) > 0 {
++		cond, err := NewIPMatcher(rr.Ip, MatcherAsType_Target)
++		if err != nil {
++			return nil, err
++		}
++		conds.Add(cond)
++	}
++
+ 	if len(rr.Process) > 0 {
+ 		conds.Add(NewProcessNameMatcher(rr.Process))
+ 	}
+diff --git a/app/router/wayrill_route_only_test.go b/app/router/wayrill_route_only_test.go
+new file mode 100644
+index 0000000..7e84e2d
+--- /dev/null
++++ b/app/router/wayrill_route_only_test.go
+@@ -0,0 +1,69 @@
++package router_test
++
++import (
++	"encoding/json"
++	"testing"
++
++	"github.com/golang/mock/gomock"
++	"github.com/xtls/xray-core/app/router"
++	"github.com/xtls/xray-core/common/net"
++	"github.com/xtls/xray-core/common/session"
++	"github.com/xtls/xray-core/features/dns"
++	routing_session "github.com/xtls/xray-core/features/routing/session"
++	"github.com/xtls/xray-core/infra/conf"
++	"github.com/xtls/xray-core/testing/mocks"
++)
++
++func TestWayrillRouteOnlyIPConditions(t *testing.T) {
++	var input conf.RouterConfig
++	if err := json.Unmarshal([]byte(`{"domainStrategy":"IPOnDemand","rules":[
++        {"domain":["full:check.test"],"ip":["203.0.113.0/24"],"outboundTag":"block"},
++        {"source":["192.0.2.0/24"],"ip":["198.51.100.0/24"],"outboundTag":"other-source"},
++        {"network":"tcp","outboundTag":"default","wayrillPath":[1,0]}
++    ]}`), &input); err != nil {
++		t.Fatal(err)
++	}
++	cfg, err := input.Build()
++	if err != nil {
++		t.Fatal(err)
++	}
++	for _, tc := range []struct {
++		name, domain, wire, answer, want string
++		skip                             bool
++	}{
++		{"unrelated", "other.test", "203.0.113.1", "", "default", false},
++		{"alias blocked", "check.test", "198.51.100.1", "203.0.113.9", "block", false},
++		{"alias clear", "check.test", "203.0.113.1", "198.51.100.2", "default", false},
++		{"lookup failed", "check.test", "203.0.113.1", "error", "block", false},
++		{"DNS dispatch", "check.test", "203.0.113.1", "", "block", true},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			resolver := mocks.NewDNSClient(gomock.NewController(t))
++			if tc.answer != "" {
++				lookup := resolver.EXPECT().LookupIP(tc.domain, dns.IPOption{IPv4Enable: true, IPv6Enable: true})
++				if tc.answer == "error" {
++					lookup.Return(nil, uint32(0), dns.ErrEmptyResponse)
++				} else {
++					lookup.Return([]net.IP{net.ParseIP(tc.answer)}, uint32(30), nil)
++				}
++			}
++			r := new(router.Router)
++			if err := r.Init(t.Context(), cfg, resolver, nil, nil); err != nil {
++				t.Fatal(err)
++			}
++			defer r.Close()
++			ctx := &routing_session.Context{
++				Inbound:  &session.Inbound{Source: net.TCPDestination(net.ParseAddress("10.0.0.7"), 1234)},
++				Outbound: &session.Outbound{Target: net.TCPDestination(net.ParseAddress(tc.wire), 443), RouteTarget: net.TCPDestination(net.DomainAddress(tc.domain), 443)},
++				Content:  &session.Content{SkipDNSResolve: tc.skip},
++			}
++			route, err := r.PickRoute(ctx)
++			if err != nil {
++				t.Fatal(err)
++			}
++			if got := route.GetOutboundTag(); got != tc.want {
++				t.Errorf("got %s, want %s", got, tc.want)
++			}
++		})
++	}
++}
+diff --git a/common/session/session.go b/common/session/session.go
+index 7adff5f..3f2b132 100644
+--- a/common/session/session.go
++++ b/common/session/session.go
+@@ -33,8 +33,13 @@ func ExportIDToError(ctx context.Context) errors.ExportOption {
+ 	}
+ }
+ 
++type WayrillResolver interface {
++	ListenerOwner(context.Context, net.Destination) WayrillSocketOwner
++}
++
+ // Inbound is the metadata of an inbound connection.
+ type Inbound struct {
++	WayrillResolver         WayrillResolver
+ 	WayrillApplicationProof string
+ 	WayrillSocketOwner      WayrillSocketOwner
+ 	WayrillPeer             interface {
+diff --git a/features/routing/dns/context.go b/features/routing/dns/context.go
+index 2cf9d26..d2f26d5 100644
+--- a/features/routing/dns/context.go
++++ b/features/routing/dns/context.go
+@@ -5,8 +5,10 @@ import (
+ 
+ 	"github.com/xtls/xray-core/common/errors"
+ 	"github.com/xtls/xray-core/common/net"
++	"github.com/xtls/xray-core/common/session"
+ 	"github.com/xtls/xray-core/features/dns"
+ 	"github.com/xtls/xray-core/features/routing"
++	routing_session "github.com/xtls/xray-core/features/routing/session"
+ )
+ 
+ // ResolvableContext is an implementation of routing.Context, with domain resolving capability.
+@@ -28,7 +30,7 @@ func (ctx *ResolvableContext) GetTargetIPs() []net.IP {
+ 	}
+ 
+ 	if domain := ctx.GetTargetDomain(); len(domain) != 0 {
+-		ips, _, err := ctx.dnsClient.LookupIP(domain, dns.IPOption{
++		ips, _, err := ctx.lookup(domain, dns.IPOption{
+ 			IPv4Enable: true,
+ 			IPv6Enable: true,
+ 			FakeEnable: false,
+@@ -49,6 +51,21 @@ func (ctx *ResolvableContext) GetTargetIPs() []net.IP {
+ 	return nil
+ }
+ 
++// Only a route-only flow has both a sniffed name and a real IP to fall
++// back to. FakeDNS rewrites the target itself and must still resolve normally.
++func (ctx *ResolvableContext) lookup(domain string, option dns.IPOption) ([]net.IP, uint32, error) {
++	if flow, ok := ctx.Context.(*routing_session.Context); ok && flow.Inbound != nil &&
++		flow.Outbound != nil && flow.Outbound.Target.IsValid() && flow.Outbound.Target.Address.Family().IsIP() {
++		owner := flow.Inbound.WayrillSocketOwner
++		if client, ok := ctx.dnsClient.(interface {
++			LookupRouteIP(string, dns.IPOption, *session.Inbound) ([]net.IP, uint32, error)
++		}); ok && owner.PID != 0 && owner.Started > 0 && flow.Inbound.WayrillResolver != nil {
++			return client.LookupRouteIP(domain, option, flow.Inbound)
++		}
++	}
++	return ctx.dnsClient.LookupIP(domain, option)
++}
++
+ // ContextWithDNSClient creates a new routing context with domain resolving capability.
+ // Resolved domain IPs can be retrieved by GetTargetIPs().
+ func ContextWithDNSClient(ctx routing.Context, client dns.Client) routing.Context {

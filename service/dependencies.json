@@ -34,6 +34,8 @@
       "tunUdpRoutesPatchSha256": "52ABF7AE9B7B36EA97DA7496883544A535D4097ADA9280C8E5AAC625C636F2A2",
       "tunBitTorrentPatch": "service/xray-patches/tun-bittorrent.patch",
       "tunBitTorrentPatchSha256": "72268F135D6F7F1F71161B1DCE24C3E285FEE672333AE7E2847B4CA63754E590",
+      "tunRoutingDnsPatch": "service/xray-patches/tun-routing-dns.patch",
+      "tunRoutingDnsPatchSha256": "3E110A8825CA26B70A0C4382A632024A9D6CA4807D64588AA345347B8E948C99",
       "tunTcpLifetimePatch": "service/xray-patches/tun-tcp-lifetime.patch",
       "tunTcpLifetimePatchSha256": "3F96D52F4419682979B7C16C0013883C6267961DB186CCEC5041021B1E30BC18",
       "tunPriorityPatch": "service/xray-patches/tun-priority.patch",

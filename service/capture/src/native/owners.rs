@@ -8,7 +8,7 @@ use crate::{
 };
 use std::{
     ffi::c_void,
-    net::{IpAddr, Ipv4Addr, Ipv6Addr},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
 };
 use windows_sys::Win32::{
     Foundation::ERROR_INSUFFICIENT_BUFFER,
@@ -172,6 +172,37 @@ pub(super) fn read(
     Ok(rows)
 }
 
+// A loopback resolver may run as a service whose process the unprivileged
+// routing core cannot open. Resolve only explicit loopback listeners here.
+pub(crate) fn resolver_owner(
+    address: SocketAddr,
+    tcp: bool,
+) -> Result<Option<crate::process::ProcessKey>> {
+    if !address.ip().is_loopback() || address.port() == 0 {
+        return Err(Error::invalid("Expected a loopback resolver endpoint."));
+    }
+    let mut ports = SocketPorts::empty();
+    ports.add(address.port());
+    let rows = read(
+        &mut None,
+        if tcp { 6 } else { 17 },
+        address.is_ipv6(),
+        None,
+        Some(&ports),
+    )?;
+    Ok(listener_pid(&rows, address.ip(), tcp).and_then(super::processes::read_key))
+}
+
+// A wildcard bind can service the query too. If different processes could
+// receive it, there is no proof of recursion and DNS must proceed normally.
+fn listener_pid(rows: &[OwnerRow], ip: IpAddr, tcp: bool) -> Option<u32> {
+    let mut candidates = rows.iter().filter(|row| {
+        (!tcp || row.state == 2) && (row.local.ip == ip || row.local.ip.is_unspecified())
+    });
+    let pid = candidates.next()?.pid;
+    (pid != 0 && candidates.all(|row| row.pid == pid)).then_some(pid)
+}
+
 // Reuse only the allocation, never ownership data. A steady-state scan needs
 // one Windows call. On growth, leave headroom for concurrent socket creation.
 fn read_table(
@@ -251,6 +282,26 @@ fn module_name(row: &[u8], tcp: bool, six: bool) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn resolver_listener_must_have_one_owner_on_the_requested_address() {
+        let ip = IpAddr::V4(Ipv4Addr::LOCALHOST);
+        let mut exact = decode(&[0; 24], true, false).unwrap();
+        exact.local.ip = ip;
+        exact.pid = 7;
+        exact.state = 2;
+        let mut other = exact.clone();
+        other.pid = 9;
+        other.local.ip = "127.0.0.2".parse().unwrap();
+        let mut rows = [exact, other];
+        assert_eq!(listener_pid(&rows, ip, false), Some(7));
+        rows[1].local.ip = IpAddr::V4(Ipv4Addr::UNSPECIFIED);
+        assert_eq!(listener_pid(&rows, ip, false), None);
+        assert_eq!(listener_pid(&rows, ip, true), None);
+        rows[1].state = 5;
+        assert_eq!(listener_pid(&rows, ip, true), Some(7));
+        assert!(resolver_owner("192.0.2.1:53".parse().unwrap(), false).is_err());
+    }
+
     #[test]
     fn growing_owner_table_has_headroom_and_retries_with_actual_capacity() {
         let mut calls = 0;

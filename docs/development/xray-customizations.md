@@ -38,6 +38,7 @@ that a fix has landed in the bundled base.
 | X22 | TUN traffic priority | Worker | [Bounded admission](../../service/tun-core/wayrill_priority_windows.go) for host and shared connections, with [queue counters](../../service/xray-patches/tun-priority.patch) |
 | X23 | [Windows interface lookup](../../service/xray-patches/windows-interface.patch) | Shared | Resolve the selected adapter by its exact name for socket binding and Direct IPv6 route checks. Avoid enumerating every adapter per connection or caching a reusable interface index. |
 | X24 | [BitTorrent peer classification](../../service/tun-core/wayrill_bittorrent_windows.go) | Worker | Separate µTP streams from [DHT queries](../../service/tun-core/wayrill_dht_windows.go) on a shared socket during routing and queue trimming. The [TCP fallback](../../service/xray-patches/tun-bittorrent.patch) requires a recent µTP SYN or peer query, the same process generation and endpoint, and a compatible encrypted opening. |
+| X25 | [Routing DNS dependencies](../../service/xray-patches/tun-routing-dns.patch) | Worker | Check the source, local address and domain before resolving a rule's target IP. On a cache miss, skip a loopback resolver for its own route-only connection only when the [attribution helper](../../service/capture/src/native/owners.rs) confirms the listener PID and process start time. |
 
 Each pipe belongs to one core generation. Version 1 carries the selected outbound,
 destination and rule tag. An empty rule denotes the implicit default. A decision
@@ -53,6 +54,12 @@ parent. A lookup failure keeps the first pass decision. Adding an explicit
 fallback just to observe a connection could suppress this retry. See the
 [path projection](../../src/graph/routingTrace.ts), [fallback patch](../../service/xray-patches/routing-fallback.patch)
 and [runtime instrumentation](../../service/daemon/src/routing_log.rs).
+
+For route-only sniffing, the captured IP and the addresses returned for the
+sniffed name can select different rules. Keep the configured resolver order
+and use the captured IP on lookup failure. A resolver waiting for its own
+connection cannot answer a recursive query. Even joining an in-flight lookup
+can create that cycle. Uncertain ownership leaves normal DNS behavior intact.
 
 ### X02–X08 — DNS lifetimes
 
