@@ -1812,6 +1812,8 @@ mod tests {
         assert!(address("127.0.0.1%12").is_none());
     }
     fn lifecycle_state() -> Arc<State> {
+        let mut secret = [0; 32];
+        getrandom::fill(&mut secret).unwrap();
         Arc::new(State {
             inventory: InventoryProgress::default(),
             rejections: Rejections::default(),
@@ -1821,7 +1823,7 @@ mod tests {
             ownership_changed: Notify::new(),
             pending_read: Mutex::default(),
             snapshot_ready: Notify::new(),
-            secret: [0; 32],
+            secret,
             zero: "0".into(),
             nat: RwLock::new(NatPublished::default()),
             nat_changed: Arc::new(Notify::new()),
@@ -1874,7 +1876,9 @@ mod tests {
         )
     }
 
-    fn signed_request(key: [u8; 32], nonce: [u8; 32], payload: &str) -> (String, RequestProof) {
+    fn signed_request(key: [u8; 32], payload: &str) -> (String, RequestProof) {
+        let mut nonce = [0; 32];
+        getrandom::fill(&mut nonce).unwrap();
         let request_auth = hmac_sha256(&key, REQUEST_AUTH_DOMAIN, &[&nonce, payload.as_bytes()]);
         let request = serde_json::json!({
             "nonce": hex(&nonce),
@@ -1932,8 +1936,8 @@ mod tests {
         let identity = expected_identity(owner, 1234567);
         let verified = format!(r#"{{"index":0,"identity":{identity},"reuse":true}}"#);
         let pending = r#"{"index":0,"pending":true,"reuse":true}"#;
-        for (nonce, port, expected) in [(1, 12002, verified.as_str()), (2, 12003, pending)] {
-            let (frame, proof) = signed_request(key, [nonce; 32], payload);
+        for (port, expected) in [(12002, verified.as_str()), (12003, pending)] {
+            let (frame, proof) = signed_request(key, payload);
             client.write_all(frame.as_bytes()).await.unwrap();
             tokio::time::timeout(Duration::from_secs(1), state.ownership_changed.notified())
                 .await
@@ -1947,7 +1951,9 @@ mod tests {
                 .unwrap();
             expect_reply(&mut client, &proof, expected).await;
         }
-        let (invalid, _) = signed_request([1; 32], [3; 32], payload);
+        let mut wrong_key = key;
+        wrong_key[0] ^= 1;
+        let (invalid, _) = signed_request(wrong_key, payload);
         client.write_all(invalid.as_bytes()).await.unwrap();
         assert_eq!(
             tokio::time::timeout(Duration::from_secs(1), client.read(&mut [0]))
@@ -1989,8 +1995,8 @@ mod tests {
             ]
         })
         .to_string();
-        let authentication_key = hmac_sha256(&[0; 32], AUTHENTICATION_KEY_DOMAIN, &[]);
-        let (frame, proof) = signed_request(authentication_key, [0x22; 32], &payload);
+        let authentication_key = hmac_sha256(&state.secret, AUTHENTICATION_KEY_DOMAIN, &[]);
+        let (frame, proof) = signed_request(authentication_key, &payload);
         let (first, rest) = frame.as_bytes().split_at(frame.len() / 2);
         client.write_all(first).await.unwrap();
         tokio::task::yield_now().await;
