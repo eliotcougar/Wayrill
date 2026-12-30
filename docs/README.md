@@ -23,7 +23,7 @@ Start with a connection you can verify. Once you know which app entered the grap
 
 - [Tests, traffic logs and statistics](guide/testing-statistics.md) distinguishes a rule match, a reachable server and a working transfer.
 - [Troubleshooting](guide/troubleshooting.md) covers recovery and collecting evidence before restarting.
-- [Beta limits](BETA.md) and [Companion privacy](guide/companion-privacy.md) explain where the observations and protection boundaries end.
+- [Current limitations](BETA.md) and [Companion privacy](guide/companion-privacy.md) explain where the observations and protection boundaries end.
 
 ## Manage other machines
 

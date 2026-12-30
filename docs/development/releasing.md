@@ -9,6 +9,6 @@
 3. Run `tools/Prepare-ThirdPartySources.ps1`. Include the supplemental sources,
    required notices and the verified installer. Check the contents of each
    source archive against what was built.
-4. Review the README, beta limitations, signing status and checksums against
+4. Review the README, current limitations, signing status and checksums against
    the actual artifacts. A digest cannot establish publisher identity. Obtain
    owner approval for the release before publication.

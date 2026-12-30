@@ -1,6 +1,6 @@
 # Before relying on Wayrill
 
-Wayrill is a **Windows 10 and 11 x64 public beta**. The [installer](https://github.com/eliotcougar/Wayrill/releases) includes the desktop, service, matched Xray builds, browser integration files, Aquifer, Pool and original XTLS geodata. You supply the server credentials or subscription. WinSCP for Aquifer is a separate install.
+Wayrill runs on **Windows 10 and 11 x64**. The [stable installer](https://github.com/eliotcougar/Wayrill/releases/latest) includes the desktop, service, matched Xray builds, browser integration files, Aquifer, Pool and original XTLS geodata. You supply the server credentials or subscription. WinSCP for Aquifer is a separate install.
 
 **Wayrill Pool is a preview and is not ready for production use.** Use test accounts while evaluating publication, permissions and automatic updates. Treat invitation codes and backups as credentials.
 
@@ -34,7 +34,7 @@ The [customization inventory](development/xray-customizations.md), pinned build
 inputs and corresponding source describe those changes. Component licensing is
 listed in [third-party notices](https://github.com/eliotcougar/Wayrill/blob/main/THIRD_PARTY_NOTICES.md).
 
-## Useful beta feedback
+## Reporting a problem
 
 Reports are especially helpful for sleep/reboot/uplink recovery, other VPNs,
 sharing transitions, large subscriptions and confusing configuration steps.

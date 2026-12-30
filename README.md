@@ -13,13 +13,13 @@ selected apps through a proxy, and give DNS its own rules. Wayrill runs the grap
 as a Windows service. The bundled **Wayrill Aquifer** uses the same editing
 approach to manage Xray on a Linux server over SSH.
 
-[**Download Wayrill 0.42.6 for Windows x64**](https://github.com/eliotcougar/Wayrill/releases/download/v0.42.6/Wayrill_0.42.6_x64-setup.exe) ·
-[What’s new](https://github.com/eliotcougar/Wayrill/releases/tag/v0.42.6) ·
+[**Download Wayrill 0.43.10 for Windows x64**](https://github.com/eliotcougar/Wayrill/releases/download/v0.43.10/Wayrill_0.43.10_x64-setup.exe) ·
+[What’s new](https://github.com/eliotcougar/Wayrill/releases/tag/v0.43.10) ·
 [Getting started](docs/guide/getting-started.md) ·
 [Documentation](docs/README.md) ·
 [Report a problem](https://github.com/eliotcougar/Wayrill/issues)
 
-Windows 10/11 · x64 · Public beta
+Windows 10/11 · x64 · Stable release
 
 [![Checks](https://github.com/eliotcougar/Wayrill/actions/workflows/checks.yml/badge.svg?branch=main)](https://github.com/eliotcougar/Wayrill/actions/workflows/checks.yml)
 [![CodeQL](https://github.com/eliotcougar/Wayrill/actions/workflows/codeql.yml/badge.svg?branch=main)](https://github.com/eliotcougar/Wayrill/actions/workflows/codeql.yml)
@@ -53,10 +53,23 @@ another exit, and use a local DNS resolver only for particular domains. A separa
 sharing path can route streaming destinations for a connected TV while leaving
 other shared traffic direct.
 
-Turn on **Settings → Appearance → Traffic glow on graph** to see activity as it
-happens. Capture and inbound outputs glow with throughput. Filter branches glow
-with recent matches, so two branches that share an outbound light up independently.
-Purple Resolver links show activity on the DNS paths the core actually uses.
+Hover over a link to see its upload and download rates. Before a junction you
+see one branch. After it you see their sum. In **Settings → Appearance**, turn
+on **Traffic glow on graph** to highlight new connections, sustained throughput
+or both. Purple links show which DNS resolvers handled a lookup.
+
+## Keep browsing responsive during busy transfers
+
+A torrent client can open hundreds of connections while transferring very
+little data. In **TUN adapter → Traffic priority**, put it in **Background**
+and give your browser **High** priority. If you share the PC’s connection,
+you can also give shared devices priority in **ICS TUN**. Your routing rules
+still choose where each connection goes.
+
+Open **Traffic statistics → Priority** to see which connections waited and
+for how long. If a new site still opens slowly, check **DNS server(s) →
+Statistics** for response times and failures at each resolver.
+[Configure traffic priority](docs/guide/capture.md#traffic-priority).
 
 ## Manage your Xray server with Aquifer
 
@@ -230,14 +243,14 @@ The [examples guide](docs/guide/examples.md) explains each starter, including DN
 routing, FakeDNS, policy groups and chains. Examples with remote servers contain
 placeholders that must be replaced with your own working profiles.
 
-## Beta status
+## Before you install
 
-Expect rough edges in this beta, particularly around unfamiliar adapter, VPN and
-sharing combinations. Back up a working setup before experimenting. Keep another
-way to reach a PC you manage remotely. The current installer is unsigned.
+The Windows installer is unsigned. [Back up your setup](docs/guide/backups.md)
+before upgrading. Routing pauses during installation, so keep another way to
+reach a remote PC. Check your routes after setup if you use another VPN.
 
 Sharing uses Windows ICS and supports destination-based rules. Selecting individual
-shared clients by IP or MAC is not available. See [beta limitations](docs/BETA.md) and the
+shared clients by IP or MAC is not available. See [current limitations](docs/BETA.md) and the
 [sharing guide](docs/guide/sharing.md) before relying on those features.
 
 Wayrill ships custom Xray builds for its Windows integration and FakeDNS diagnostics.

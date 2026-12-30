@@ -63,8 +63,8 @@ unchanged omitted preferences are removed. Provider preference IDs must stay
 stable across revisions so local edits follow the correct preference.
 
 Refresh keeps your current fallback policy and resolver order. An invalid file
-or failed download leaves the accepted preferences unchanged. Updates are manual
-in this beta and take effect when you save the editor and Apply the graph.
+or failed download leaves the accepted preferences unchanged. Refresh the source
+manually, save the editor and **Apply** the graph to use the changes.
 **Detach source** retains the effective preferences as local settings.
 
 Export normally preserves source information and local overrides separately.

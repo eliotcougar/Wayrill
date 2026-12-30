@@ -5,8 +5,8 @@ graph. You can send streaming destinations through one proxy and leave other
 shared traffic Direct, independently of the host's rules.
 
 Windows continues to provide IPv4 DHCP, NAT, gateway DNS and its sharing firewall.
-Wayrill manages the sharing transition through its service. This beta supports
-one ICS TUN node per graph.
+Wayrill manages the sharing transition through its service. Each graph supports
+one ICS TUN node.
 
 If Windows reloads IPv4 forwarding on the shared uplink after a reboot,
 Wayrill can clear the active flag when it resumes the same protected sharing

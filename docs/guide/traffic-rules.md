@@ -128,7 +128,7 @@ kept locally. A failed download or conversion keeps the accepted rules.
 Disable a source rule to keep it off through future updates. Deleting it is a
 different choice: the provider may supply it again on the next update.
 **Detach source** keeps the effective rules as local rules and removes the
-source relationship. Source updates are manual in this beta.
+source relationship. Refresh the source manually to check for updates.
 
 Regional presets are starting points. Check that their referenced resource files
 are installed and that the outputs lead to the intended exits.

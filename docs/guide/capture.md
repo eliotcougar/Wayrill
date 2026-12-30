@@ -127,7 +127,7 @@ that another VPN's Windows routes are bypassed.
 
 For a VPN carried inside Wayrill, the outer Xray connection must keep a working
 upstream path rather than entering its own TUN again. Check both applications'
-routes and interface choices. The beta's coverage of VPN combinations is limited.
+routes and interface choices. Only some VPN combinations have been tested.
 TUN ICMP echo uses the direct upstream, so Windows ping does not measure the
 selected proxy's latency. Use [outbound tests](testing-statistics.md) for that.
 
