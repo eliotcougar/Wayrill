@@ -5,9 +5,10 @@
   "type": "module",
   "scripts": {
     "dev": "vite",
-    "build": "tsc -b && vite build",
+    "typecheck": "node ../node_modules/@wayrill/tsc/bin/tsc -b",
+    "build": "npm run typecheck && vite build",
     "test": "vitest run",
-    "check": "npm run lint && tsc -b && npm run format:check",
+    "check": "npm run lint && npm run typecheck && npm run format:check",
     "lint": "npm run lint:ts && npm run lint:css",
     "lint:ts": "oxlint --config ../oxlint.shared.ts src --max-warnings 0 && eslint src vite.config.ts vitest.config.ts vitest.core.config.ts eslint.config.js --max-warnings 0",
     "lint:css": "stylelint \"src/**/*.css\" --config ../stylelint.config.js --max-warnings 0",
