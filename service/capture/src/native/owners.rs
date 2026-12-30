@@ -110,7 +110,9 @@ pub(super) fn read(
     let tcp = protocol == 6;
     // The UDP module table also carries the bind FILETIME. A PID alone cannot
     // distinguish two successive sockets using the same local port.
-    let module = !tcp || services.is_some_and(ServiceSnapshot::has_selected_hosts);
+    // A dedicated service host already has one unambiguous name. Only
+    // shared hosts need the larger TCP owner-module rows.
+    let module = !tcp || services.is_some();
     let class = match (tcp, module) {
         (true, true) => 8,
         (true, false) => 5,

@@ -245,7 +245,7 @@ func (u *wayrillUDPFlows) packet(h *udpConnectionHandler, src, dst net.Destinati
 				expected, _ = u.retiredUTP.lookup(key, now)
 			}
 		}
-		u.startLocked(h, key, queue, expected, observation)
+		u.startLocked(h, key, queue, expected, observation, arrived)
 	}
 }
 
@@ -305,9 +305,9 @@ func (u *wayrillUDPFlows) newPendingQueue() *packetQueue {
 	return queue
 }
 
-func (u *wayrillUDPFlows) startLocked(h *udpConnectionHandler, key udpFlowKey, queue *packetQueue, expected udpSender, observation *peerObservation) {
+func (u *wayrillUDPFlows) startLocked(h *udpConnectionHandler, key udpFlowKey, queue *packetQueue, expected udpSender, observation *peerObservation, arrived time.Time) {
 	c := &udpConn{handler: h, src: key.src, dst: key.dst, queue: queue,
-		wayrill: &wayrillUDPFlow{key: key, pending: true, created: time.Now()}}
+		wayrill: &wayrillUDPFlow{key: key, pending: true, created: arrived}}
 	c.wayrill.observation = observation
 	c.wayrill.binding = wayrillUDPBinding{owner: expected.owner, origin: expected.origin}
 	u.attachLocked(c)
@@ -367,7 +367,7 @@ func (u *wayrillUDPFlows) verify(ctx context.Context, c *udpConn, key udpFlowKey
 		u.retireBindingLocked(c, key, binding)
 		// A replacement socket cannot inherit a previous uTP handshake.
 		if key.utp == 0 && binding.owner.PID != 0 && in.Source == key.src && !refresh.firstHeld.Before(binding.until) && refresh.canRedispatch(in.WayrillSocketOwner) {
-			u.startLocked(c.handler, key, refresh.queue, udpSender{owner: in.WayrillSocketOwner}, refresh.observation)
+			u.startLocked(c.handler, key, refresh.queue, udpSender{owner: in.WayrillSocketOwner}, refresh.observation, refresh.firstHeld)
 		} else {
 			refresh.discard()
 		}
@@ -391,9 +391,13 @@ func (r *wayrillUDPRefresh) canRedispatch(owner session.WayrillSocketOwner) bool
 	}
 	// Windows reports liCreateTimestamp in UTC FILETIME ticks. A socket
 	// opened during the lookup cannot have sent the held datagram.
-	ft := windows.NsecToFiletime(r.firstHeld.UnixNano())
-	held := uint64(ft.HighDateTime)<<32 | uint64(ft.LowDateTime)
+	held := udpFiletime(r.firstHeld)
 	return uint64(owner.Started) <= held && owner.Endpoint <= held
+}
+
+func udpFiletime(at time.Time) uint64 {
+	ft := windows.NsecToFiletime(at.UnixNano())
+	return uint64(ft.HighDateTime)<<32 | uint64(ft.LowDateTime)
 }
 
 func (u *wayrillUDPFlows) retireBindingLocked(c *udpConn, key udpFlowKey, binding *wayrillUDPBinding) {
@@ -713,6 +717,16 @@ func (u *wayrillUDPFlows) track(c *udpConn, cancel context.CancelFunc) bool {
 // Publish a verified peer signal before waiting for QoS admission or
 // routing. A TCP opener can arrive while the datagram is still queued.
 func (u *wayrillUDPFlows) attributed(c *udpConn, in *session.Inbound) bool {
+	// A short-lived sender may close before its first observation. Do not
+	// credit the next bind on that port with the queued packets, even when
+	// peer detection is disabled or both sockets belong to the same PID.
+	if bound := in.WayrillSocketOwner.Endpoint; bound != 0 && bound > udpFiletime(c.wayrill.created) {
+		c.queue.mu.Lock()
+		dropped := c.queue.queued()
+		c.queue.mu.Unlock()
+		count(u.metadata.pressure.udpStale, int64(dropped))
+		return false
+	}
 	if u.metadata.peers == nil {
 		return true
 	}

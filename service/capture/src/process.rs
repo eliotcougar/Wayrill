@@ -150,6 +150,7 @@ impl Node {
 }
 pub struct ProcessTree {
     nodes: HashMap<ProcessKey, Node>,
+    current: HashMap<u32, ProcessKey>,
     excluded: HashSet<ProcessKey>,
     rules: Option<Arc<SharedPolicy>>,
 }
@@ -160,6 +161,7 @@ impl ProcessTree {
     ) -> Self {
         Self {
             nodes: HashMap::new(),
+            current: HashMap::new(),
             excluded: excluded.into_iter().collect(),
             rules,
         }
@@ -171,6 +173,12 @@ impl ProcessTree {
         self.nodes
             .get(&key)
             .is_some_and(|n| n.info.exited.is_none() && n.absent_since.is_none())
+    }
+    pub(crate) fn current_key(&self, pid: u32) -> Option<ProcessKey> {
+        self.current
+            .get(&pid)
+            .copied()
+            .filter(|key| self.is_current(*key))
     }
     pub fn processes(&self) -> impl Iterator<Item = &ProcessInfo> {
         self.nodes.values().map(|n| &n.info)
@@ -214,6 +222,7 @@ impl ProcessTree {
     /// Merge observations before native presence is reconciled. Parent links
     /// must be rebuilt only after that complete inventory has established absence.
     pub fn ingest(&mut self, snapshot: impl IntoIterator<Item = ProcessInfo>) {
+        self.current.clear();
         for mut info in snapshot {
             if let Some(node) = self.nodes.get_mut(&info.key) {
                 let previous = &node.info;
@@ -321,6 +330,22 @@ impl ProcessTree {
             }
         }
         self.nodes.retain(|key, _| retained.contains(key));
+        // Reindex when the process inventory changes, not on every socket
+        // scan. A retained exit can have a later wall time than a live PID
+        // after a clock correction. The response still verifies the live key.
+        self.current.clear();
+        for (key, node) in &self.nodes {
+            if node.info.exited.is_none() && node.absent_since.is_none() {
+                self.current
+                    .entry(key.pid)
+                    .and_modify(|old| {
+                        if key.started > old.started {
+                            *old = *key;
+                        }
+                    })
+                    .or_insert(*key);
+            }
+        }
         if self.nodes.len() > 65536
             || self
                 .nodes

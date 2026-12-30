@@ -5,6 +5,7 @@ import (
 	"context"
 	"fmt"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -38,6 +39,7 @@ type wayrillBatcher struct {
 type lookupQueues struct {
 	first, retries chan *wayrillQueryEntry
 	pressure       *admissionStats
+	spareRetries   *atomic.Int32
 }
 
 func newWayrillBatcher(m *wayrillAttribution) *wayrillBatcher {
@@ -70,12 +72,13 @@ func newWayrillBatcher(m *wayrillAttribution) *wayrillBatcher {
 }
 
 func (b *wayrillBatcher) start(first, retries, limit int, pressure *admissionStats, delay time.Duration) lookupQueues {
-	q := lookupQueues{make(chan *wayrillQueryEntry, limit), make(chan *wayrillQueryEntry, limit), pressure}
+	q := lookupQueues{make(chan *wayrillQueryEntry, limit), make(chan *wayrillQueryEntry, limit), pressure, new(atomic.Int32)}
+	q.spareRetries.Store(int32(retries))
 	for range first {
-		b.worker.Go(func() { b.run(q.first, true, pressure, delay) })
+		b.worker.Go(func() { b.run(q.first, nil, pressure, 0) })
 	}
 	for range retries {
-		b.worker.Go(func() { b.run(q.retries, false, pressure, delay) })
+		b.worker.Go(func() { b.run(q.retries, q.spareRetries, pressure, delay) })
 	}
 	return q
 }
@@ -88,7 +91,8 @@ func (b *wayrillBatcher) close() {
 func (b *wayrillBatcher) lookup(ctx context.Context, address string, secret [32]byte, query wayrillQuery, queues lookupQueues) (wayrillIdentity, error) {
 	ctx, cancel := context.WithTimeout(ctx, 1800*time.Millisecond)
 	defer cancel()
-	for _, queue := range []chan *wayrillQueryEntry{queues.first, queues.retries} {
+	queue := queues.first
+	for attempt := 0; ; attempt++ {
 		if err := b.ctx.Err(); err != nil {
 			return wayrillIdentity{}, err
 		}
@@ -120,18 +124,32 @@ func (b *wayrillBatcher) lookup(ctx context.Context, address string, secret [32]
 			if result.Identity != nil {
 				return *result.Identity, ctx.Err()
 			}
+			// Only an authenticated pending reply reaches here. If vanished
+			// sockets are occupying all retry workers, allow one more fast
+			// observation after the helper's process reconciliation interval.
+			// Never retry a transport failure or extend the lookup deadline.
+			if attempt == 0 && queues.spareRetries.Load() == 0 {
+				select {
+				case <-time.After(100 * time.Millisecond):
+					continue
+				case <-ctx.Done():
+					return wayrillIdentity{}, ctx.Err()
+				case <-b.ctx.Done():
+					return wayrillIdentity{}, b.ctx.Err()
+				}
+			}
+			queue = queues.retries
 		case <-ctx.Done():
 			return wayrillIdentity{}, ctx.Err()
 		case <-b.ctx.Done():
 			return wayrillIdentity{}, b.ctx.Err()
 		}
 	}
-	return wayrillIdentity{}, fmt.Errorf("no verified socket owner")
 }
 
 const wayrillBatchLimit = 512
 
-func (b *wayrillBatcher) run(queue <-chan *wayrillQueryEntry, firstPass bool, pressure *admissionStats, delay time.Duration) {
+func (b *wayrillBatcher) run(queue <-chan *wayrillQueryEntry, spareRetries *atomic.Int32, pressure *admissionStats, delay time.Duration) {
 	var stream observerStream
 	defer stream.close()
 	idle := time.NewTimer(5 * time.Second)
@@ -147,8 +165,8 @@ func (b *wayrillBatcher) run(queue <-chan *wayrillQueryEntry, firstPass bool, pr
 		case <-b.ctx.Done():
 			return
 		}
-		// Interactive lookups drain any existing burst immediately. Only
-		// bulk UDP waits for more work to amortize an observer exchange.
+		// Drain queued bursts without delaying the first observation of
+		// short-lived sockets. Only bulk UDP retries wait for more work.
 		if delay == 0 {
 		drain:
 			for len(queries) < cap(queries) {
@@ -184,7 +202,13 @@ func (b *wayrillBatcher) run(queue <-chan *wayrillQueryEntry, firstPass bool, pr
 			count(pressure.queued, int64(len(queries)))
 			count(pressure.waitMicros, micros)
 		}
-		b.exchange(&stream, queries, firstPass)
+		if spareRetries != nil {
+			spareRetries.Add(-1)
+		}
+		b.exchange(&stream, queries, spareRetries == nil)
+		if spareRetries != nil {
+			spareRetries.Add(1)
+		}
 		if stream.conn != nil {
 			// Retire before the helper's longer idle timeout.
 			idle.Reset(5 * time.Second)

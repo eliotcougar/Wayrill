@@ -145,15 +145,14 @@ impl AttributionSnapshot {
     pub fn is_fresh(&self, now: u64, requested: Option<Instant>) -> bool {
         requested.is_none_or(|at| self.started > at) && now.saturating_sub(self.read_at) <= 500
     }
+    pub(crate) fn covers(&self, port: u16) -> bool {
+        self.ports.as_ref().is_none_or(|ports| ports.contains(port))
+    }
     /// Presence is separate from identity. An unresolved local socket cannot be
     /// assigned to a translated client.
     pub fn find(&self, flow: Flow) -> Option<Decision> {
         // An omitted port cannot prove local absence for NAT attribution.
-        if self
-            .ports
-            .as_ref()
-            .is_some_and(|ports| !ports.contains(flow.local_port))
-        {
+        if !self.covers(flow.local_port) {
             return Some(Decision::new(Kind::Unresolved));
         }
         if flow.protocol == 6 {

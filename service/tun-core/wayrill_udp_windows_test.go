@@ -329,6 +329,22 @@ func TestWayrillUDPForwardedReplyExpiryAndAccounting(t *testing.T) {
 	}
 }
 
+func TestWayrillFirstDatagramCannotInheritLaterBind(t *testing.T) {
+	start := time.Now()
+	u := &wayrillUDPFlows{metadata: &wayrillAttribution{}}
+	c := &udpConn{wayrill: &wayrillUDPFlow{created: start}, queue: newPacketQueue(1)}
+	in := &session.Inbound{WayrillSocketOwner: session.WayrillSocketOwner{
+		PID: 42, Started: 123, Endpoint: udpFiletime(start.Add(20 * time.Millisecond)),
+	}}
+	if u.attributed(c, in) {
+		t.Fatal("attributed a held datagram to a later bind")
+	}
+	c.wayrill.created = start.Add(30 * time.Millisecond)
+	if !u.attributed(c, in) {
+		t.Fatal("rejected a datagram from the replacement socket")
+	}
+}
+
 func TestWayrillUDPFirstObservationWhileRetriesWait(t *testing.T) {
 	listener, err := stdnet.Listen("tcp4", "127.0.0.1:0")
 	if err != nil {
@@ -338,6 +354,7 @@ func TestWayrillUDPFirstObservationWhileRetriesWait(t *testing.T) {
 	release := make(chan struct{})
 	defer close(release)
 	waiting := make(chan struct{}, 4)
+	var cold atomic.Bool
 	secretText := strings.Repeat("a", 64)
 	secret, err := decodeWayrillHex32(secretText)
 	if err != nil {
@@ -367,7 +384,7 @@ func TestWayrillUDPFirstObservationWhileRetriesWait(t *testing.T) {
 					if json.Unmarshal(tuple[3], &port) != nil {
 						return
 					}
-					if port == 53 && req.FirstPass {
+					if req.FirstPass && (port == 53 || port == 8443 && !cold.Swap(true)) {
 						_ = writeWayrillTestResponse(conn, responseAuth, map[string]any{"index": i, "pending": true})
 						continue
 					}
@@ -394,6 +411,12 @@ func TestWayrillUDPFirstObservationWhileRetriesWait(t *testing.T) {
 	identity, err := lookup(443)
 	if err != nil || identity.Mask != "01" {
 		t.Fatalf("ready socket waited behind unresolved peers: %v %v", identity, err)
+	}
+	// The first scan missed a newly launched process. A fresh authenticated
+	// observation must complete even while every long retry is still blocked.
+	identity, err = lookup(8443)
+	if err != nil || identity.Mask != "01" || !cold.Load() {
+		t.Fatalf("cold socket starved behind vanished peers: %v %v", identity, err)
 	}
 }
 

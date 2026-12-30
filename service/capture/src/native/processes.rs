@@ -245,6 +245,10 @@ pub fn normalize_image(image: &str) -> Option<String> {
     None
 }
 impl ProcessSnapshot {
+    pub(super) fn was_present(&self, pid: u32) -> bool {
+        self.present.contains(&pid)
+    }
+
     pub(crate) fn retain_current(&mut self, is_current: impl Fn(ProcessKey) -> bool) {
         self.processes
             .retain(|_, tracked| is_current(tracked.info.key));

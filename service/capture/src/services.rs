@@ -48,8 +48,10 @@ impl ServiceSnapshot {
         }
         Self { hosts }
     }
-    pub fn has_selected_hosts(&self) -> bool {
-        self.hosts.values().any(|h| h.contains_selected)
+    pub fn has_shared_selection(&self) -> bool {
+        self.hosts
+            .values()
+            .any(|h| h.contains_selected && h.names.len() > 1)
     }
     pub fn contains_selected(&self, key: ProcessKey) -> bool {
         self.hosts

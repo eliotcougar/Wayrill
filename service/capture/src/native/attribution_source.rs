@@ -20,6 +20,7 @@ use windows_sys::Win32::Foundation::{
 };
 
 const ACTIVE_PROCESS_READ_MS: u64 = 1000;
+const NEW_OWNER_READ_MS: u64 = 50;
 const MISSING_OWNER_READ_MS: u64 = 100;
 const IDLE_TUN_PROCESS_READ_MS: u64 = 5000;
 
@@ -43,7 +44,7 @@ pub struct AttributionSource {
 
     process_events: Option<ProcessEvents>,
     last_process_read: u64,
-    missing_owner: bool,
+    process_interval_ms: u64,
     last_service_read: u64,
 
     read_packages: bool,
@@ -60,7 +61,7 @@ impl Default for AttributionSource {
 
             process_events: None,
             last_process_read: 0,
-            missing_owner: false,
+            process_interval_ms: ACTIVE_PROCESS_READ_MS,
             last_service_read: 0,
 
             read_packages: false,
@@ -97,20 +98,20 @@ impl AttributionSource {
         let started = std::time::Instant::now();
         let read_at = clock::milliseconds();
         self.tree.set_rules(rules.clone(), excluded.iter().copied());
-        // The first packets of a new process can beat its ETW start event.
-        // Let the next ownership request reconcile sooner. Bound the work
-        // for inaccessible processes and leave idle maintenance unchanged.
-        let interval = if self.missing_owner {
-            MISSING_OWNER_READ_MS
-        } else {
-            ACTIVE_PROCESS_READ_MS
+        self.refresh_processes(rules.as_deref(), read_at, flush, self.process_interval_ms)?;
+        let sample = |source: &mut Self| {
+            source
+                .read_sockets(rules.as_deref(), tables, read_at, flush, ports.as_deref())
+                .inspect_err(|_| source.last_service_read = 0)
         };
-        self.refresh_processes(rules.as_deref(), read_at, flush, interval)?;
-        let sockets = self.read_sockets(rules.as_deref(), tables, read_at, flush, ports.as_deref());
-        if sockets.is_err() {
-            self.last_service_read = 0;
+        let mut snapshot = sample(self)?;
+        // A new process can own hundreds of destinations before its ETW start
+        // arrives. Reconcile once for the entire scan, then re-read the sockets
+        // so a new PID generation cannot inherit an earlier socket observation.
+        if read_at.saturating_sub(self.last_process_read) >= self.process_interval_ms {
+            self.refresh_processes(rules.as_deref(), read_at, false, self.process_interval_ms)?;
+            snapshot = sample(self)?;
         }
-        let mut snapshot = sockets?;
         snapshot.started = started;
         snapshot.ports = ports;
         Ok(snapshot)
@@ -178,6 +179,7 @@ impl AttributionSource {
             }
             updates.extend(inventory);
             self.last_process_read = read_at;
+            self.process_interval_ms = ACTIVE_PROCESS_READ_MS;
             self.read_packages = has_packages;
         }
         if let Some(events) = events {
@@ -193,6 +195,15 @@ impl AttributionSource {
         }
         // In the absence of events, the native inventory also maintains expiry.
         if read_processes || !updates.is_empty() {
+            // A service can send traffic as soon as it starts. The old SCM
+            // snapshot cannot tell us which services a new generation hosts.
+            if self.last_service_read != 0
+                && updates
+                    .iter()
+                    .any(|p| p.exited.is_none() && !self.tree.contains(p.key))
+            {
+                self.last_service_read = 0;
+            }
             let started = if read_processes {
                 HashSet::new()
             } else {
@@ -259,7 +270,7 @@ impl AttributionSource {
             self.process_events.as_ref().map_or(0, |e| e.started),
             services,
         );
-        let module_hosts = services.filter(|s| s.has_selected_hosts());
+        let module_hosts = services.filter(|s| s.has_shared_selection());
         let (mut tcp, mut udp) = (Vec::new(), Vec::new());
         for (protocol, rows) in [(6, &mut tcp), (17, &mut udp)] {
             for six in [false, true] {
@@ -274,7 +285,6 @@ impl AttributionSource {
                 }
             }
         }
-        self.missing_owner = false;
         AttributionSnapshot::new(
             &tcp,
             &udp,
@@ -287,7 +297,14 @@ impl AttributionSource {
                         && decision.kind == Kind::Unresolved
                         && !decision.service_pending
                     {
-                        self.missing_owner = true;
+                        // An unseen PID suggests a launch. Inaccessible owners
+                        // and incomplete ancestry keep the slower retry budget.
+                        let interval = if self.processes.was_present(pid) {
+                            MISSING_OWNER_READ_MS
+                        } else {
+                            NEW_OWNER_READ_MS
+                        };
+                        self.process_interval_ms = self.process_interval_ms.min(interval);
                     }
                     Ok(decision)
                 }

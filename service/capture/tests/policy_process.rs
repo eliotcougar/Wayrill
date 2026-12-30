@@ -602,6 +602,21 @@ fn native_poll_does_not_replace_a_browser_parent_from_its_start_event() {
 }
 
 #[test]
+fn a_retired_pid_cannot_shadow_a_live_owner_after_a_clock_correction() {
+    use wayrill_capture::process_decisions::ProcessDecisions;
+    let rules = policy(vec![selector("process", "browser", "name", false)]);
+    let mut tree = ProcessTree::new(Some(rules), []);
+    let mut old = process(100, 3000, 0, "peer.exe");
+    old.exited = Some(3100);
+    let live = process(100, 2000, 0, "browser.exe");
+    tree.update([old, live.clone()], 2500).unwrap();
+    let mut decisions = ProcessDecisions::new(&tree, 0, None);
+    let decision = decisions.current(100, None).unwrap();
+    assert_eq!(decision.kind, Kind::Selected);
+    assert_eq!(decision.process, Some(live.key));
+}
+
+#[test]
 fn stale_selected_service_host_waits_for_a_fresh_catalog_after_pid_reuse() {
     use wayrill_capture::{
         process_decisions::ProcessDecisions,

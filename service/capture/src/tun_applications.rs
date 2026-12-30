@@ -131,6 +131,53 @@ const INVENTORY_STALL_MS: u64 = 10_000;
 const ACTIVE_INVENTORY_MS: u64 = 3_000;
 const OWNERSHIP_TIMEOUT: Duration = Duration::from_millis(1400);
 
+// Only a complete observation consumes an attempt. Other requests can wake
+// the observer immediately while an unresolved lookup backs off.
+struct ObservationWindow {
+    arrived: ObservationTime,
+    deadline: Instant,
+    delay: Duration,
+}
+impl ObservationWindow {
+    fn new() -> Self {
+        Self {
+            arrived: ObservationTime::now(),
+            deadline: Instant::now() + OWNERSHIP_TIMEOUT,
+            delay: Duration::ZERO,
+        }
+    }
+
+    async fn next(
+        &mut self,
+        state: &State,
+        flows: impl Iterator<Item = Flow> + Clone,
+    ) -> Result<Option<Arc<AttributionSnapshot>>> {
+        if !self.delay.is_zero() {
+            tokio::time::sleep_until(self.deadline.min(Instant::now() + self.delay)).await;
+        }
+        let tables = flows.clone().fold(SocketTables::default(), |set, flow| {
+            set.union(SocketTables::for_flow(flow))
+        });
+        // A Windows uptime tick can span a scan and a port rebind. Require
+        // a new scan for each attempt, covering every requested table and port.
+        let requested = ObservationTime::now();
+        while Instant::now() < self.deadline {
+            let ready = state.snapshot_ready.notified();
+            if let Some(snapshot) = state.snapshot(tables)?.filter(|s| {
+                s.is_fresh(clock::milliseconds(), Some(requested))
+                    && flows.clone().all(|f| s.covers(f.local_port))
+            }) {
+                self.delay =
+                    (self.delay * 2).clamp(Duration::from_millis(8), Duration::from_millis(80));
+                return Ok(Some(snapshot));
+            }
+            state.request_ownership(flows.clone())?;
+            let _ = timeout_at(self.deadline, ready).await;
+        }
+        Ok(None)
+    }
+}
+
 #[derive(Default)]
 struct InventoryProgress {
     completed: AtomicU64,
@@ -312,51 +359,29 @@ impl State {
     fn fail(&self, error: Error) {
         let _ = self.publish(Published::Failed(error));
     }
-    // A Windows uptime tick can span a complete scan and a port rebind.
-    // Individual requests and batches both require a scan begun after arrival.
-    fn observation(
-        &self,
-        tables: SocketTables,
-        arrived: ObservationTime,
-        now: u64,
-    ) -> Result<Option<Arc<AttributionSnapshot>>> {
-        Ok(self
-            .snapshot(tables)?
-            .filter(|s| s.is_fresh(now, Some(arrived))))
-    }
     async fn find(&self, flow: Flow) -> Result<Identity> {
-        let arrived = ObservationTime::now();
-        let deadline = Instant::now() + OWNERSHIP_TIMEOUT;
-        let tables = SocketTables::for_flow(flow);
+        let mut window = ObservationWindow::new();
         let mut reason = "no fresh ownership snapshot";
-        loop {
-            let ready = self.snapshot_ready.notified();
-            let now = clock::milliseconds();
-            if Instant::now() >= deadline {
-                return Err(Error::invalid(format!(
-                    "TUN flow ownership could not be established: {reason}."
-                )));
-            }
-            if let Some(snapshot) = self.observation(tables, arrived, now)? {
-                match self.local_ownership(&snapshot, flow, native::processes::read_key) {
-                    LocalOwnership::Verified(identity) => return Ok(identity),
-                    LocalOwnership::Ambiguous => {
-                        return Err(Error::invalid("Ambiguous TUN flow ownership."));
-                    }
-                    LocalOwnership::Pending(waiting) => reason = waiting,
-                    LocalOwnership::Absent => {
-                        reason = "socket absent from native ownership tables and NAT not proven";
-                        if let Some(identity) = self.forwarded(flow, arrived, now)? {
-                            return Ok(identity);
-                        }
+        while let Some(snapshot) = window.next(self, std::iter::once(flow)).await? {
+            match self.local_ownership(&snapshot, flow, native::processes::read_key) {
+                LocalOwnership::Verified(identity) => return Ok(identity),
+                LocalOwnership::Ambiguous => {
+                    return Err(Error::invalid("Ambiguous TUN flow ownership."));
+                }
+                LocalOwnership::Pending(waiting) => reason = waiting,
+                LocalOwnership::Absent => {
+                    reason = "socket absent from native ownership tables and NAT not proven";
+                    if let Some(identity) =
+                        self.forwarded(flow, window.arrived, clock::milliseconds())?
+                    {
+                        return Ok(identity);
                     }
                 }
             }
-            self.request_ownership(std::iter::once(flow))?;
-            // Every completed read wakes all waiters. Polling mid-read
-            // would queue another expensive scan for the very same flows.
-            let _ = timeout_at(deadline, ready).await;
         }
+        Err(Error::invalid(format!(
+            "TUN flow ownership could not be established: {reason}."
+        )))
     }
 
     fn take_requests(&self) -> Result<PendingRead> {
@@ -457,104 +482,107 @@ impl State {
         reuse: bool,
     ) -> Result<bool> {
         let mut remaining = flows.len();
-        let arrived = ObservationTime::now();
-        let deadline = Instant::now() + OWNERSHIP_TIMEOUT;
+        let mut window = ObservationWindow::new();
         let mut encoded = Vec::new();
         let mut payload = Vec::new();
         let mut pending = Vec::with_capacity(flows.len());
+        let mut reason = "no fresh ownership snapshot";
         while !flows.is_empty() {
-            let ready = self.snapshot_ready.notified();
-            let tables = flows
-                .iter()
-                .fold(SocketTables::default(), |set, (_, flow)| {
-                    set.union(SocketTables::for_flow(*flow))
-                });
+            let Some(snapshot) = window.next(self, flows.iter().map(|(_, f)| *f)).await? else {
+                let transport = if flows[0].1.protocol == 6 {
+                    "TCP"
+                } else {
+                    "UDP"
+                };
+                self.log_rejection(format_args!(
+                    "{transport} ownership timed out for {} remaining request(s), last observation: {reason}.",
+                    flows.len()
+                ));
+                return Ok(false);
+            };
             let now = clock::milliseconds();
-            if Instant::now() >= deadline {
-                self.log_rejection(
-                    "Socket ownership could not be established for the remaining destinations.",
-                );
+            if mode == BatchMode::CheckClosed {
+                // Only positive evidence of local absence can retire a
+                // socket. An unread port, conflict or pending identity
+                // always yields a decision and must be left alone.
+                let closed: Vec<_> = flows
+                    .iter()
+                    .filter_map(|(i, flow)| snapshot.find(*flow).is_none().then_some(*i))
+                    .collect();
+                proof.append_response(&mut encoded, &serde_json::to_vec(&closed)?);
+                stream.write_all(&encoded).await?;
                 return Ok(false);
             }
-            if let Some(snapshot) = self.observation(tables, arrived, now)? {
-                if mode == BatchMode::CheckClosed {
-                    // Only positive evidence of local absence can retire a
-                    // socket. An unread port, conflict or pending identity
-                    // always yields a decision and must be left alone.
-                    let closed: Vec<_> = flows
-                        .iter()
-                        .filter_map(|(i, flow)| snapshot.find(*flow).is_none().then_some(*i))
-                        .collect();
-                    proof.append_response(&mut encoded, &serde_json::to_vec(&closed)?);
-                    stream.write_all(&encoded).await?;
-                    return Ok(false);
-                }
-                // All rows in this observation predate the generation check.
-                // Reuse that check, never a routing decision, across sockets.
-                // A retry takes a new snapshot and reopens the process.
-                let mut generations = HashMap::new();
-                let mut lookup = |flow| {
-                    self.local_ownership(&snapshot, flow, |pid| {
-                        *generations
-                            .entry(pid)
-                            .or_insert_with(|| native::processes::read_key(pid))
-                    })
+            // All rows in this observation predate the generation check.
+            // Reuse that check, never a routing decision, across sockets.
+            // A retry takes a new snapshot and reopens the process.
+            let mut generations = HashMap::new();
+            let mut lookup = |flow| {
+                self.local_ownership(&snapshot, flow, |pid| {
+                    *generations
+                        .entry(pid)
+                        .or_insert_with(|| native::processes::read_key(pid))
+                })
+            };
+            // UDP binds a local address. TCP ownership always includes
+            // the remote endpoint even when two connections share a port.
+            let mut local = HashMap::new();
+            for (index, flow) in flows.drain(..) {
+                let ownership = if flow.protocol == 17 {
+                    local
+                        .entry((flow.local, flow.local_port))
+                        .or_insert_with(|| lookup(flow))
+                        .clone()
+                } else {
+                    lookup(flow)
                 };
-                // UDP binds a local address. TCP ownership always includes
-                // the remote endpoint even when two connections share a port.
-                let mut local = HashMap::new();
-                for (index, flow) in flows.drain(..) {
-                    let ownership = if flow.protocol == 17 {
-                        local
-                            .entry((flow.local, flow.local_port))
-                            .or_insert_with(|| lookup(flow))
-                            .clone()
-                    } else {
-                        lookup(flow)
-                    };
-                    let identity = match ownership {
-                        LocalOwnership::Verified(identity) => Some(identity),
-                        LocalOwnership::Absent => self.forwarded(flow, arrived, now)?,
-                        LocalOwnership::Pending(_) => None,
-                        LocalOwnership::Ambiguous => {
-                            self.log_rejection("Ambiguous TUN flow ownership.");
-                            continue;
+                let identity = match ownership {
+                    LocalOwnership::Verified(identity) => Some(identity),
+                    LocalOwnership::Absent => {
+                        let identity = self.forwarded(flow, window.arrived, now)?;
+                        if identity.is_none() {
+                            reason = "socket absent and NAT not proven";
                         }
-                    };
-                    if identity.is_none() && mode != BatchMode::FirstPass {
-                        pending.push((index, flow));
+                        identity
+                    }
+                    LocalOwnership::Pending(waiting) => {
+                        reason = waiting;
+                        None
+                    }
+                    LocalOwnership::Ambiguous => {
+                        self.log_rejection("Ambiguous TUN flow ownership.");
                         continue;
                     }
-                    // Only the last reply of a complete batch can grant another
-                    // request. This permission is covered by the response MAC.
-                    remaining -= 1;
-                    let mut reply = BatchReply {
-                        index,
-                        pending: identity.is_none(),
-                        identity,
-                        reuse: reuse && remaining == 0,
-                    };
-                    payload.clear();
-                    serde_json::to_writer(&mut payload, &reply)?;
-                    if payload.len() >= 4096 {
-                        if let Some(identity) = &mut reply.identity {
-                            identity.application_proof = None;
-                            payload.clear();
-                            serde_json::to_writer(&mut payload, &reply)?;
-                        }
+                };
+                if identity.is_none() && mode != BatchMode::FirstPass {
+                    pending.push((index, flow));
+                    continue;
+                }
+                // Only the last reply of a complete batch can grant another
+                // request. This permission is covered by the response MAC.
+                remaining -= 1;
+                let mut reply = BatchReply {
+                    index,
+                    pending: identity.is_none(),
+                    identity,
+                    reuse: reuse && remaining == 0,
+                };
+                payload.clear();
+                serde_json::to_writer(&mut payload, &reply)?;
+                if payload.len() >= 4096 {
+                    if let Some(identity) = &mut reply.identity {
+                        identity.application_proof = None;
+                        payload.clear();
+                        serde_json::to_writer(&mut payload, &reply)?;
                     }
-                    proof.append_response(&mut encoded, &payload);
                 }
-                if !encoded.is_empty() {
-                    stream.write_all(&encoded).await?;
-                    encoded.clear();
-                }
-                std::mem::swap(&mut flows, &mut pending);
+                proof.append_response(&mut encoded, &payload);
             }
-            if !flows.is_empty() {
-                self.request_ownership(flows.iter().map(|(_, flow)| *flow))?;
-                let _ = timeout_at(deadline, ready).await;
+            if !encoded.is_empty() {
+                stream.write_all(&encoded).await?;
+                encoded.clear();
             }
+            std::mem::swap(&mut flows, &mut pending);
         }
         Ok(reuse && remaining == 0)
     }
@@ -672,12 +700,11 @@ fn observe_inventory(
                 break;
             }
         }
-        // Keep the same scan budget. The dedicated inventory thread can use
-        // Windows' precise sleep without rounding short coalescing intervals
-        // up to the async runtime's next timer tick.
+        // Cheap, port-filtered reads need only a short coalescing window.
+        // Preserve the duty-cycle limit for expensive tables and inventory work.
         let rest =
-            (started.elapsed() * 2).clamp(Duration::from_millis(5), Duration::from_millis(25));
-        let next = (started + Duration::from_millis(10)).max(Instant::now() + rest);
+            (started.elapsed() * 2).clamp(Duration::from_millis(3), Duration::from_millis(25));
+        let next = Instant::now() + rest;
         if runtime.block_on(wait_for_request(state, stopping, started)) {
             break;
         }
@@ -1978,6 +2005,24 @@ mod tests {
             requested
                 == SocketTables::table(protocol, false).union(SocketTables::table(protocol, true))
         );
+        // A concurrent scan can publish the right address families but only
+        // some of our ports. It cannot finish a first pass or prove closure.
+        let mut partial = owner_snapshot(protocol, 12002, clock::milliseconds());
+        let mut subset = SocketPorts::empty();
+        subset.add(12002);
+        Arc::get_mut(&mut partial).unwrap().ports = Some(subset);
+        state
+            .publish(Published::Observing(requested, partial))
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(1), state.ownership_changed.notified())
+            .await
+            .expect("the missing port must be observed in the same pass");
+        assert!(state
+            .take_requests()
+            .unwrap()
+            .ports
+            .unwrap()
+            .contains(12001));
         state
             .publish(Published::Observing(
                 requested,

@@ -47,7 +47,10 @@ fn shared_service_resolution_requires_exact_process_generation() {
         std::slice::from_ref(&process),
         &["dnscache".into()],
     );
-    assert!(snapshot.has_selected_hosts());
+    assert!(snapshot.has_shared_selection());
+    let single = ServiceSnapshot::new(&services[..1], [&process], &["dnscache".into()]);
+    assert!(!single.has_shared_selection());
+    assert_eq!(single.resolve(process.key, None), Some("Dnscache"));
     assert!(snapshot.needs_module(41));
     assert_eq!(snapshot.resolve(process.key, None), None);
     assert_eq!(
