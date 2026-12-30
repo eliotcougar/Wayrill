@@ -1812,6 +1812,8 @@ mod tests {
         assert!(address("127.0.0.1%12").is_none());
     }
     fn lifecycle_state() -> Arc<State> {
+        let mut secret = [0; 32];
+        getrandom::fill(&mut secret).unwrap();
         Arc::new(State {
             inventory: InventoryProgress::default(),
             rejections: Rejections::default(),
@@ -1821,7 +1823,7 @@ mod tests {
             ownership_changed: Notify::new(),
             pending_read: Mutex::default(),
             snapshot_ready: Notify::new(),
-            secret: [0; 32],
+            secret,
             zero: "0".into(),
             nat: RwLock::new(NatPublished::default()),
             nat_changed: Arc::new(Notify::new()),
@@ -1874,37 +1876,69 @@ mod tests {
         )
     }
 
+    fn signed_request(key: [u8; 32], payload: &str) -> (String, RequestProof) {
+        let mut nonce = [0; 32];
+        getrandom::fill(&mut nonce).unwrap();
+        let request_auth = hmac_sha256(&key, REQUEST_AUTH_DOMAIN, &[&nonce, payload.as_bytes()]);
+        let request = serde_json::json!({
+            "nonce": hex(&nonce),
+            "payload": payload,
+            "auth": hex(&request_auth),
+        });
+        (
+            format!("{request}\n"),
+            RequestProof {
+                key,
+                nonce,
+                request_auth,
+            },
+        )
+    }
+
+    // The fixture knows the entire reply. Bound the read by the expected
+    // frame size and check the payload and its request-specific signature.
+    async fn expect_reply(client: &mut TcpStream, proof: &RequestProof, payload: &str) {
+        let auth = hex(&hmac_sha256(
+            &proof.key,
+            RESPONSE_AUTH_DOMAIN,
+            &[&proof.nonce, &proof.request_auth, payload.as_bytes()],
+        ));
+        let expected = format!("{{\"payload\":{payload},\"auth\":\"{auth}\"}}\n");
+        let mut actual = vec![0; expected.len()];
+        tokio::time::timeout(Duration::from_millis(500), client.read_exact(&mut actual))
+            .await
+            .expect("verified replies must not wait for an unresolved owner")
+            .unwrap();
+        assert_eq!(actual, expected.as_bytes());
+    }
+
+    fn expected_identity(key: ProcessKey, endpoint: u64) -> String {
+        let owner = format!(
+            r#"{{"pid":{},"started":{},"endpoint":{endpoint}}}"#,
+            key.pid, key.started
+        );
+        format!(r#"{{"mask":"0","socketOwner":{owner}}}"#)
+    }
+
     #[tokio::test]
     async fn reused_connection_rechecks_authentication_and_socket_ownership() {
         let state = lifecycle_state();
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
-        let mut client = BufReader::new(
-            TcpStream::connect(listener.local_addr().unwrap())
-                .await
-                .unwrap(),
-        );
+        let mut client = TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
         let (stop, stopping) = watch::channel(false);
         let server = tokio::spawn(accept_loop(listener, state.clone(), stopping));
         let key = hmac_sha256(&state.secret, AUTHENTICATION_KEY_DOMAIN, &[]);
         let payload =
             r#"{"firstPass":true,"reuse":true,"udp":[["127.0.0.1",12002,"192.0.2.1",53]]}"#;
-        let frame = |nonce: u8, sign_with: &[u8; 32]| {
-            let auth = hmac_sha256(
-                sign_with,
-                REQUEST_AUTH_DOMAIN,
-                &[&[nonce; 32], payload.as_bytes()],
-            );
-            let signed =
-                serde_json::json!({"nonce":hex(&[nonce;32]),"payload":payload,"auth":hex(&auth)});
-            format!("{signed}\n")
-        };
-
-        for (nonce, port) in [(1, 12002), (2, 12003)] {
-            client
-                .get_mut()
-                .write_all(frame(nonce, &key).as_bytes())
-                .await
-                .unwrap();
+        let owner = native::processes::read_key(std::process::id()).unwrap();
+        let identity = expected_identity(owner, 1234567);
+        let verified = format!(r#"{{"index":0,"identity":{identity},"reuse":true}}"#);
+        let pending = r#"{"index":0,"pending":true,"reuse":true}"#;
+        for (port, expected) in [(12002, verified.as_str()), (12003, pending)] {
+            let (frame, proof) = signed_request(key, payload);
+            client.write_all(frame.as_bytes()).await.unwrap();
             tokio::time::timeout(Duration::from_secs(1), state.ownership_changed.notified())
                 .await
                 .unwrap();
@@ -1915,28 +1949,12 @@ mod tests {
                     owner_snapshot(17, port, clock::milliseconds() + 1),
                 ))
                 .unwrap();
-            let mut line = String::new();
-            tokio::time::timeout(Duration::from_secs(1), client.read_line(&mut line))
-                .await
-                .unwrap()
-                .unwrap();
-            let response: serde_json::Value = serde_json::from_str(&line).unwrap();
-            let reply = &response["payload"];
-            assert_eq!(reply["reuse"], true);
-            if nonce == 1 {
-                assert_eq!(reply["identity"]["socketOwner"]["pid"], std::process::id());
-            } else {
-                assert_eq!(
-                    reply,
-                    &serde_json::json!({"index":0,"pending":true,"reuse":true})
-                );
-            }
+            expect_reply(&mut client, &proof, expected).await;
         }
-        client
-            .get_mut()
-            .write_all(frame(3, &[1; 32]).as_bytes())
-            .await
-            .unwrap();
+        let mut wrong_key = key;
+        wrong_key[0] ^= 1;
+        let (invalid, _) = signed_request(wrong_key, payload);
+        client.write_all(invalid.as_bytes()).await.unwrap();
         assert_eq!(
             tokio::time::timeout(Duration::from_secs(1), client.read(&mut [0]))
                 .await
@@ -1977,19 +1995,8 @@ mod tests {
             ]
         })
         .to_string();
-        let nonce = [0x22; 32];
-        let authentication_key = hmac_sha256(&[0; 32], AUTHENTICATION_KEY_DOMAIN, &[]);
-        let request_auth = hmac_sha256(
-            &authentication_key,
-            REQUEST_AUTH_DOMAIN,
-            &[&nonce, payload.as_bytes()],
-        );
-        let request = serde_json::json!({
-            "nonce": hex(&nonce),
-            "payload": payload,
-            "auth": hex(&request_auth),
-        });
-        let frame = format!("{request}\n");
+        let authentication_key = hmac_sha256(&state.secret, AUTHENTICATION_KEY_DOMAIN, &[]);
+        let (frame, proof) = signed_request(authentication_key, &payload);
         let (first, rest) = frame.as_bytes().split_at(frame.len() / 2);
         client.write_all(first).await.unwrap();
         tokio::task::yield_now().await;
@@ -2029,39 +2036,28 @@ mod tests {
                 owner_snapshot(protocol, 12002, clock::milliseconds() + 1),
             ))
             .unwrap();
-        // The fixture knows every valid reply. Check the authenticated wire
-        // bytes directly, bounding each read by the expected frame size.
-        let mut expect_reply = async |payload: &str| {
-            let auth = hex(&hmac_sha256(
-                &authentication_key,
-                RESPONSE_AUTH_DOMAIN,
-                &[&nonce, &request_auth, payload.as_bytes()],
-            ));
-            let expected = format!("{{\"payload\":{payload},\"auth\":\"{auth}\"}}\n");
-            let mut actual = vec![0; expected.len()];
-            tokio::time::timeout(Duration::from_millis(500), client.read_exact(&mut actual))
-                .await
-                .expect("verified replies must not wait for an unresolved owner")
-                .unwrap();
-            assert_eq!(actual, expected.as_bytes());
-        };
         if mode == BatchMode::CheckClosed {
-            expect_reply("[1]").await;
+            expect_reply(&mut client, &proof, "[1]").await;
         } else {
             if first_pass {
-                expect_reply(r#"{"index":1,"pending":true}"#).await;
+                expect_reply(&mut client, &proof, r#"{"index":1,"pending":true}"#).await;
             }
-            let endpoint = if tcp { 0 } else { 1234567 };
-            let owner = format!(
-                r#"{{"pid":{},"started":{},"endpoint":{endpoint}}}"#,
-                key.pid, key.started
-            );
-            let identity = format!(r#"{{"mask":"0","socketOwner":{owner}}}"#);
-            expect_reply(&format!(r#"{{"index":2,"identity":{identity}}}"#)).await;
+            let identity = expected_identity(key, if tcp { 0 } else { 1234567 });
+            expect_reply(
+                &mut client,
+                &proof,
+                &format!(r#"{{"index":2,"identity":{identity}}}"#),
+            )
+            .await;
             if tcp {
-                expect_reply(r#"{"index":3,"pending":true}"#).await;
+                expect_reply(&mut client, &proof, r#"{"index":3,"pending":true}"#).await;
             } else {
-                expect_reply(&format!(r#"{{"index":3,"identity":{identity}}}"#)).await;
+                expect_reply(
+                    &mut client,
+                    &proof,
+                    &format!(r#"{{"index":3,"identity":{identity}}}"#),
+                )
+                .await;
             }
         }
         if mode != BatchMode::Retry {
