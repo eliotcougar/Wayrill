@@ -46,6 +46,6 @@
     "./nativeProperties": "./src/nativeProperties.ts"
   },
   "dependencies": {
-    "re2js": "2.11.0"
+    "re2js": "2.13.1"
   }
 }
