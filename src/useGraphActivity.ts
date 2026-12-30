@@ -1,10 +1,10 @@
-import type { GlowMode } from './trafficDisplay';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   graphActivity,
   GRAPH_ACTIVITY_KEY,
   graphActivityPlan,
   noGraphActivity,
+  type ActivityMode,
   type ActivitySnapshot,
 } from './graph/activity';
 import type { GraphState } from './graph/types';
@@ -50,7 +50,7 @@ export function useGraphActivityPreference() {
  */
 export type GraphActivitySource = {
   enabled: boolean;
-  mode?: GlowMode;
+  mode?: ActivityMode;
   graph: GraphState;
   compilation: RuntimeCompilation | null;
   runtime: RuntimeController;
@@ -123,7 +123,7 @@ export default function useGraphActivity({
       clearTimeout(timer);
       clearTimeout(expiry);
     };
-  }, [active, supported, instance, generation, revision, plan]);
+  }, [active, supported, instance, generation, revision]);
   const traffic = runtime.snapshot?.traffic;
   const timestamp = traffic?.lastSample?.timestampMs;
   useEffect(() => {

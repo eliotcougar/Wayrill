@@ -157,11 +157,14 @@ function levels(totals: Map<string, Load>, mode: GlowMode) {
   return result;
 }
 
+/** Hover-only reads need the exact rates but no visual levels. */
+export type ActivityMode = GlowMode | 'hover';
+
 export function graphActivity(
   plan: ActivityPlan,
   activity: Pick<ActivitySnapshot, 'rules' | 'resolvers' | 'rates'> | null,
   endpoints: readonly TrafficEndpoint[] = [],
-  mode: GlowMode = 'combined',
+  mode: ActivityMode = 'combined',
 ): GraphActivity {
   const { rules = [], resolvers = [], rates } = activity ?? {};
   const edges = new Map<string, Load>(),
@@ -169,9 +172,9 @@ export function graphActivity(
   function add(route: ActivityPath | undefined, apply: (row: Load) => void) {
     if (!route) return;
     for (const id of route.edges) apply(load(edges, id));
-    for (const key of route.ports) apply(load(ports, key));
+    if (mode !== 'hover') for (const key of route.ports) apply(load(ports, key));
   }
-  if (mode !== 'throughput') {
+  if (mode === 'connections' || mode === 'combined') {
     for (const { index, matches } of rules) {
       if (Number.isFinite(matches) && matches > 0)
         add(plan.rules.get(index), (row) => {
@@ -186,6 +189,12 @@ export function graphActivity(
       row.downloadPerSecond += down;
     });
   }
+  if (mode === 'hover')
+    return {
+      ...noGraphActivity,
+      trafficEdges: plan.trafficEdges,
+      rates: rates ? edges : undefined,
+    };
   // Resolver links represent lookups, including cache hits, in every mode.
   for (const { id, attempts } of resolvers) {
     if (Number.isFinite(attempts) && attempts > 0)

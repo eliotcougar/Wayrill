@@ -19,7 +19,9 @@ import { createPortal } from 'react-dom';
 import { formatRate } from '../traffic';
 import { useTrafficDisplay } from '../trafficDisplay';
 import { Handle } from '@xyflow/react';
-import { activityPortKey, noGraphActivity, type GraphActivity } from '../graph/activity';
+import { EdgeRoutesContext } from '@wayrill/ui/schematic/SchematicEdge';
+import { wireSections, type Point } from '@wayrill/ui/schematic/edgePaths';
+import { activityPortKey, type GraphActivity } from '../graph/activity';
 import useGraphActivity, { type GraphActivitySource } from '../useGraphActivity';
 import { useLiveSnapshot } from '../useRuntime';
 
@@ -27,14 +29,14 @@ type DecorationKind = 'edges' | 'ports';
 type Listener = () => void;
 
 class ActivityStore {
-  private activity = noGraphActivity;
+  private readonly levels = { edges: new Map<string, number>(), ports: new Map<string, number>() };
   private readonly listeners = {
     edges: new Map<string, Set<Listener>>(),
     ports: new Map<string, Set<Listener>>(),
   };
 
   level(kind: DecorationKind, id: string) {
-    return this.activity[kind].get(id) ?? 0;
+    return this.levels[kind].get(id) ?? 0;
   }
 
   subscribe(kind: DecorationKind, id: string, listener: Listener) {
@@ -49,18 +51,23 @@ class ActivityStore {
   }
 
   update(activity: GraphActivity) {
-    const previous = this.activity;
-    if (previous === activity) return;
-    this.activity = activity;
     for (const kind of ['edges', 'ports'] as const) {
-      const before = previous[kind],
-        after = activity[kind];
-      for (const [id, level] of before)
-        if (level !== (after.get(id) ?? 0))
-          this.listeners[kind].get(id)?.forEach((notify) => notify());
-      for (const [id, level] of after)
-        if (level !== 0 && !before.has(id))
-          this.listeners[kind].get(id)?.forEach((notify) => notify());
+      const displayed = this.levels[kind];
+      const next = activity[kind];
+      for (const id of displayed.keys()) {
+        if (next.has(id)) continue;
+        displayed.delete(id);
+        this.listeners[kind].get(id)?.forEach((notify) => notify());
+      }
+      for (const [id, level] of next) {
+        // Ignore small fluctuations that would continually restart a CSS
+        // fade. Compare with the last painted level so gradual changes add
+        // up. First activity, stops and the exact tooltip rates are immediate.
+        const previous = displayed.get(id);
+        if (previous !== undefined && Math.abs(previous - level) < 1 / 64) continue;
+        displayed.set(id, level);
+        this.listeners[kind].get(id)?.forEach((notify) => notify());
+      }
     }
   }
 }
@@ -96,12 +103,30 @@ function position(tip: HTMLDivElement, { clientX: x, clientY: y }: PointerPositi
 export function GraphActivityProvider({
   children,
   hoverRef,
+  toGraph,
   ...source
-}: GraphActivitySource & { children: ReactNode; hoverRef?: Ref<LinkHover> }) {
+}: GraphActivitySource & {
+  children: ReactNode;
+  hoverRef?: Ref<LinkHover>;
+  toGraph?: (position: Point, options: { snapToGrid: false }) => Point;
+}) {
   const [hovered, setHovered] = useState<string | null>(null);
   const [inspecting, setInspecting] = useState(false);
   const point = useRef<PointerPosition>({ clientX: 0, clientY: 0 });
   const tip = useRef<HTMLDivElement>(null);
+  const paths = useContext(EdgeRoutesContext);
+  const sections = useMemo(
+    () => (hovered && toGraph ? wireSections(hovered, source.graph.edges, paths) : undefined),
+    [hovered, source.graph.edges, paths, toGraph],
+  );
+  const [section, setSection] = useState<readonly string[]>();
+  const updateSection = useCallback(() => {
+    const { clientX: x, clientY: y } = point.current;
+    const next =
+      sections && toGraph ? sections(toGraph({ x, y }, { snapToGrid: false })) : undefined;
+    if (next !== section) setSection(next);
+  }, [sections, toGraph, section]);
+  useLayoutEffect(updateSection, [updateSection]);
   useImperativeHandle(
     hoverRef,
     () => ({
@@ -111,18 +136,27 @@ export function GraphActivityProvider({
       },
       move({ clientX, clientY }) {
         point.current = { clientX, clientY };
+        updateSection();
         if (tip.current) position(tip.current, point.current);
       },
       leave() {
         setHovered(null);
       },
     }),
-    [],
+    [updateSection],
+  );
+  const overLink = hovered !== null;
+  const valid = useMemo(
+    () =>
+      !!source.compilation &&
+      hovered !== null &&
+      source.graph.edges.some((edge) => edge.id === hovered),
+    [hovered, source.graph.edges, source.compilation],
   );
   useEffect(() => {
-    if (!hovered) return;
+    if (!overLink) return;
     const clear = () => setHovered(null);
-    if (!source.compilation || !source.graph.edges.some((edge) => edge.id === hovered)) {
+    if (!valid) {
       clear();
       return;
     }
@@ -138,37 +172,54 @@ export function GraphActivityProvider({
       window.removeEventListener('pointerdown', clear);
       document.removeEventListener('visibilitychange', clear);
     };
-  }, [hovered, source.graph.edges, source.compilation, source.enabled]);
+  }, [overLink, valid, source.enabled]);
   const { rate, glowMode } = useTrafficDisplay();
-  const enabled = source.enabled || (hovered !== null && inspecting);
-  const snapshot = useLiveSnapshot(source.runtime.snapshot, enabled);
+  const enabled = source.enabled || (valid && inspecting);
+  const snapshot = useLiveSnapshot(source.runtime.snapshot, source.enabled);
   const activity = useGraphActivity({
     ...source,
     enabled,
-    mode: glowMode,
+    mode: source.enabled ? glowMode : 'hover',
     runtime: { ...source.runtime, snapshot },
   });
   const [store] = useState(() => new ActivityStore());
   useLayoutEffect(() => store.update(activity), [store, activity]);
-  const show = !!hovered && activity.trafficEdges?.has(hovered);
-  const rates = hovered ? activity.rates?.get(hovered) : null;
+  const totals = useMemo(() => {
+    if (!hovered || !activity.trafficEdges) return;
+    const ids = section ?? [hovered];
+    let upload = 0,
+      download = 0,
+      links = 0;
+    for (const id of ids) {
+      if (!activity.trafficEdges.has(id)) continue;
+      links++;
+      const rate = activity.rates?.get(id);
+      if (rate) {
+        upload += rate.uploadPerSecond;
+        download += rate.downloadPerSecond;
+      }
+    }
+    if (!links) return;
+    return {
+      links,
+      upload: activity.rates ? upload : null,
+      download: activity.rates ? download : null,
+    };
+  }, [hovered, section, activity]);
   useLayoutEffect(() => {
     if (tip.current) position(tip.current, point.current);
-  }, [show, hovered]);
+  }, [totals]);
   return (
     <GraphActivityContext.Provider value={source.enabled ? store : null}>
       {children}
-      {show &&
+      {totals &&
         createPortal(
           <div ref={tip} role="tooltip" className="link-rates">
+            {totals.links > 1 && <span className="link-total">Total · {totals.links} links</span>}
             <span className="traffic-up">↑ Upload</span>
-            <strong>
-              {formatRate(activity.rates ? (rates?.uploadPerSecond ?? 0) : null, rate)}
-            </strong>
+            <strong>{formatRate(totals.upload, rate)}</strong>
             <span className="traffic-down">↓ Download</span>
-            <strong>
-              {formatRate(activity.rates ? (rates?.downloadPerSecond ?? 0) : null, rate)}
-            </strong>
+            <strong>{formatRate(totals.download, rate)}</strong>
           </div>,
           document.body,
         )}

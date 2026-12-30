@@ -1658,6 +1658,7 @@ function GraphEditor({ layer, simulation }: AppProps) {
                           )}
                           <GraphActivityProvider
                             hoverRef={linkHover}
+                            toGraph={flow.screenToFlowPosition}
                             enabled={trafficGlow.enabled}
                             graph={executionGraph}
                             compilation={

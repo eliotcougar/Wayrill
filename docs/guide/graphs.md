@@ -59,7 +59,7 @@ Toggle **Traffic glow** beside the zoom controls. Choose the **Glow mode** under
 | **Connections** | Recent routing matches. The glow fades even if a long download continues. |
 | **Throughput** | The combined upload and download rate through that path. |
 
-Hover over a traffic link to see its upload and download rates, even with glow off. The rates cover payload bytes and refresh about every two seconds. A dash means a measurement is unavailable. Branches leading to the same outbound stay separate. A link shared by several routes shows their sum.
+Hover over a traffic link to see its upload and download rates, even with glow off. The rates cover payload bytes and refresh about every two seconds. A dash means a measurement is unavailable. Hover before a junction to see one branch, or after it to see the combined rates of the links that have joined there. Crossing links stay separate.
 
 Source connectors show inbound throughput in every mode. Purple Resolver paths show DNS lookup activity, including fallback attempts. A cached answer may need no upstream query. Observation links stay unlit.
 

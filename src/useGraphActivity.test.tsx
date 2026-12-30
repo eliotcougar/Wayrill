@@ -11,6 +11,8 @@ import {
 } from './components/GraphActivity';
 import { serviceCall } from './serviceClient';
 import type { RuntimeController } from './useRuntime';
+import { EdgeRoutesContext } from '@wayrill/ui/schematic/SchematicEdge';
+import { makeProxyInbound } from './graph/catalog';
 import { createProxyStarter } from './graph/examples';
 import { createDnsExample } from './graph/example';
 import { compileRuntimeGraph } from './graph/runtime';
@@ -293,4 +295,105 @@ it('reads rates on demand while glow is off and stops polling when a hovered lin
   const count = vi.mocked(serviceCall).mock.calls.length;
   await tick(5000);
   expect(serviceCall).toHaveBeenCalledTimes(count);
+});
+
+it('shows only the branches merged at the pointer, including bends and later junctions, without refetching', async () => {
+  const hover = createRef<LinkHover>();
+  const runtime = {
+    connected: true,
+    capabilities: ['routing.activity'],
+    savedRevision: 1,
+    snapshot: { instanceId: 'service', core: { state: 'running', generation: 1 } },
+  } as RuntimeController;
+  const example = createProxyStarter();
+  const ids = ['proxy', 'second', 'third', 'crossing'];
+  for (const id of ids.slice(1)) {
+    const inbound = makeProxyInbound('mixed', { x: 32, y: 64 }, id);
+    Object.assign(inbound.data.settings, { tag: id, port: 12000 + ids.indexOf(id) });
+    example.nodes.push(inbound);
+    example.edges.push(
+      ...graph.edges.map((e) => ({ ...e, source: id, id: id + '-' + e.sourceHandle })),
+    );
+  }
+  const compilation = compileRuntimeGraph(example);
+  const rates = Object.entries(compilation.activityInputs!)
+    .filter(([, input]) => input.port === 'data')
+    .map(([key, input]) => {
+      const up = 1024 * (1 << ids.indexOf(input.nodeId));
+      return { index: Number(key), uploadPerSecond: up, downloadPerSecond: 2 * up };
+    });
+  vi.mocked(serviceCall).mockResolvedValue({ ...snapshot(), rates });
+  const paths = [
+    [
+      [0, 0],
+      [80, 0],
+      [80, 60],
+      [200, 60],
+    ],
+    [
+      [40, 40],
+      [40, 0],
+      [80, 0],
+      [80, 60],
+      [200, 60],
+    ],
+    [
+      [120, 100],
+      [120, 60],
+      [200, 60],
+    ],
+    [
+      [60, -50],
+      [60, 100],
+      [200, 100],
+      [200, 60],
+    ],
+  ];
+  const routes = new Map(
+    paths.map((path, i) => [
+      ids[i] + '-data',
+      {
+        path: '',
+        labelX: 0,
+        labelY: 0,
+        points: path.map(([x, y]) => ({ x, y })),
+        junctions: [],
+        sharedWires: [],
+      },
+    ]),
+  );
+  await act(async () =>
+    root.render(
+      <EdgeRoutesContext.Provider value={routes}>
+        <GraphActivityProvider
+          enabled
+          hoverRef={hover}
+          runtime={runtime}
+          graph={example}
+          compilation={compilation}
+          toGraph={({ x, y }) => ({ x: x / 2 - 10, y: y / 2 })}
+        >
+          <span />
+        </GraphActivityProvider>
+      </EdgeRoutesContext.Provider>,
+    ),
+  );
+  const tip = () => document.body.querySelector('[role="tooltip"]')?.textContent;
+  const move = async (clientX: number, clientY: number) =>
+    act(async () => hover.current!.move({ clientX, clientY }));
+  await act(async () => hover.current!.enter('proxy-data', { clientX: 50, clientY: 0 }));
+  expect(tip()).toContain('1.0 KiB/s');
+  await move(140, 3);
+  expect(tip()).toContain('3.0 KiB/s');
+  await move(182, 80);
+  expect(tip()).toContain('6.0 KiB/s');
+  // The last branch's wide hit area starts before its visible junction.
+  await act(async () => hover.current!.enter('third-data', { clientX: 254, clientY: 120 }));
+  expect(tip()).toContain('3.0 KiB/s');
+  await move(320, 120);
+  expect(tip()).toContain('7.0 KiB/s');
+  expect(tip()).toContain('14.0 KiB/s');
+  await act(async () => hover.current!.enter('proxy-data', { clientX: 90, clientY: 0 }));
+  expect(tip()).not.toContain('Total');
+  expect(serviceCall).toHaveBeenCalledTimes(1);
 });

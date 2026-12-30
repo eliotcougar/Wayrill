@@ -2,29 +2,25 @@
 //! the sparse activity response contains any individual connection data.
 use super::{Instant, ACTIVITY_WINDOW, MIN_RATE_INTERVAL};
 use serde::{Deserialize, Deserializer};
-use serde_json::Value;
+use serde_json::value::RawValue;
 use std::collections::HashMap;
 
 pub(super) type Totals = HashMap<String, [u64; 2]>;
 
 pub(super) fn deserialize<'de, D: Deserializer<'de>>(input: D) -> Result<Option<Totals>, D::Error> {
-    let Value::Object(rows) = Value::deserialize(input)? else {
+    // The optional diagnostic must not invalidate the main counters. Parse
+    // the borrowed JSON directly into fixed-size pairs, without allocating
+    // a Value tree and a second map on every metrics tick.
+    let raw = <&RawValue>::deserialize(input)?;
+    let Ok(rows) = serde_json::from_str::<Totals>(raw.get()) else {
         return Ok(None);
     };
-    // An optional diagnostic must never break the traffic counters. Leave
-    // space for a second set of shared IPv6 aliases and implicit fallback.
-    if rows.len() > 2 * wayrill_protocol::MAX_ROUTING_RULES + 1 {
-        return Ok(None);
-    }
-    Ok(rows
-        .into_iter()
-        .map(|(tag, row)| {
-            if !tag.is_empty() && (!tag.starts_with("wrr-") || tag.len() > 96) {
-                return None;
-            }
-            Some((tag, serde_json::from_value(row).ok()?))
-        })
-        .collect())
+    // Allow a second set of shared IPv6 aliases and the implicit fallback.
+    Ok((rows.len() <= 2 * wayrill_protocol::MAX_ROUTING_RULES + 1
+        && rows
+            .keys()
+            .all(|tag| tag.is_empty() || (tag.starts_with("wrr-") && tag.len() <= 96)))
+    .then_some(rows))
 }
 
 pub(super) struct Window {

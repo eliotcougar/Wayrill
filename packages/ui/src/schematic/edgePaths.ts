@@ -319,6 +319,86 @@ function sharedTail(a: Point[], b: Point[]): Point[] {
   }
   return simplify(tail.reverse());
 }
+
+// Resolve only the hovered wire. Reuse the router's merge definition, even
+// when a common suffix bends or additional branches join farther along it.
+export function wireSections(
+  id: string,
+  edges: readonly Pick<EdgeGeometry, 'id' | 'target' | 'targetHandle'>[],
+  paths: ReadonlyMap<string, EdgePath>,
+) {
+  const wire = paths.get(id);
+  const edge = edges.find((e) => e.id === id);
+  if (!edge || !wire || wire.blocked) return;
+  const siblings = [{ id, points: wire.points }];
+  for (const other of edges) {
+    if (
+      other.id === id ||
+      other.target !== edge.target ||
+      (other.targetHandle ?? '') !== (edge.targetHandle ?? '')
+    )
+      continue;
+    const route = paths.get(other.id);
+    if (route && !route.blocked && sharedTail(wire.points, route.points).length >= 2)
+      siblings.push({ id: other.id, points: route.points });
+  }
+  if (siblings.length === 1) return;
+
+  // The transparent hit area of a joining edge can cover the trunk just
+  // before its junction. Prefer the nearest stroke, keeping the event
+  // target on a tie. Rebuild the join list only when that stroke changes.
+  let anchor: Point[] | undefined;
+  let joins: { id: string; length: number }[] = [];
+  let section: string[] = [];
+  return (point: Point) => {
+    let closest = wire.points;
+    let hit = project(closest, point);
+    for (let i = 1; i < siblings.length && hit.offset > EPSILON; i++) {
+      const candidate = project(siblings[i].points, point);
+      if (candidate.offset < hit.offset) {
+        hit = candidate;
+        closest = siblings[i].points;
+      }
+    }
+    if (closest !== anchor) {
+      anchor = closest;
+      joins = siblings
+        .map(({ id, points }) => {
+          if (points === closest) return { id, length: Infinity };
+          const tail = sharedTail(closest, points);
+          let length = 0;
+          for (let i = 1; i < tail.length; i++) length += distance(tail[i - 1], tail[i]);
+          return { id, length };
+        })
+        .sort((a, b) => b.length - a.length);
+      section = [];
+    }
+    let count = 1;
+    while (count < joins.length && joins[count].length + EPSILON >= hit.remaining) count++;
+    if (section.length !== count) section = joins.slice(0, count).map((j) => j.id);
+    return section;
+  };
+}
+
+function project(points: Point[], point: Point) {
+  let length = 0,
+    nearest = Infinity,
+    remaining = 0;
+  for (let i = points.length - 1; i > 0; i--) {
+    const a = points[i],
+      b = points[i - 1];
+    const x = Math.max(Math.min(a.x, b.x), Math.min(point.x, Math.max(a.x, b.x)));
+    const y = Math.max(Math.min(a.y, b.y), Math.min(point.y, Math.max(a.y, b.y)));
+    const offset = (point.x - x) ** 2 + (point.y - y) ** 2;
+    if (offset < nearest) {
+      nearest = offset;
+      remaining = length + distance(a, { x, y });
+    }
+    length += distance(a, b);
+  }
+  return { offset: nearest, remaining };
+}
+
 function overlap(a: Point, b: Point, c: Point, d: Point) {
   if (a.x === b.x && c.x === d.x && a.x === c.x)
     return (

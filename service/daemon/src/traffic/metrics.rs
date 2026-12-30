@@ -270,6 +270,7 @@ mod tests {
         let id = "wra-AAAAAAAAAAAAAAAAAAAAAA";
         let body = json!({
             "cmdline": ["private"],
+            "routeTraffic": {"wrr-test": [u64::MAX, 42], "": [17, 0]},
             "stats": {
                 "user": {"private": {}},
                 "inbound": {"client": {"uplink": u64::MAX, "downlink": null}},
@@ -292,6 +293,9 @@ mod tests {
                     Ok(piece.len())
                 })
                 .unwrap();
+                let routes = sample.routes.unwrap();
+                assert_eq!(routes["wrr-test"], [u64::MAX, 42]);
+                assert_eq!(routes[""], [17, 0]);
                 let stats = sample.counters;
                 assert_eq!(stats.inbound["client"].uplink, Some(u64::MAX));
                 assert_eq!(stats.inbound["client"].downlink, None);

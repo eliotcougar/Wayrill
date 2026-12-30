@@ -250,6 +250,10 @@
   white-space: nowrap;
   font-variant-numeric: tabular-nums;
 }
+.link-rates .link-total {
+  grid-column: 1 / -1;
+  font-weight: 600;
+}
 .link-rates strong {
   text-align: right;
 }
