@@ -12,8 +12,10 @@ import (
 // must also match the peer. UDP deliberately allows another source (FullCone).
 // This is a bound on packet injection, not another routing or ownership cache.
 type replyKey struct {
-	local, peer netip.AddrPort
-	protocol    byte
+	local, peer         [16]byte
+	localPort, peerPort uint16
+	protocol            byte
+	ipv6                bool
 }
 type replyEntry struct {
 	key  replyKey
@@ -28,6 +30,9 @@ type nextFragment struct {
 	offset int
 	until  time.Time
 }
+
+const replyLimit = 1 << 16
+
 type replyScope struct {
 	mu     sync.Mutex
 	recent map[replyKey]*list.Element
@@ -46,13 +51,15 @@ func endpoint(p packet, reply bool) (replyKey, bool) {
 		local, peer = peer, local
 		a, b = b, a
 	}
-	key := replyKey{protocol: p.proto}
+	// No zone or interface pointers in the bounded reply table. Keep
+	// the family explicit even though mapped IPv6 addresses are rejected.
+	key := replyKey{protocol: p.proto, ipv6: local.Is6()}
 	switch p.proto {
 	case protoTCP:
 		if len(p.payload) < tcpHeaderSize {
 			return key, false
 		}
-		key.peer = netip.AddrPortFrom(peer, b)
+		key.peer, key.peerPort = peer.As16(), b
 	case protoUDP:
 	case protoICMPv4, protoICMPv6:
 		// Only echo exchanges, including errors quoting the original echo.
@@ -87,7 +94,7 @@ func endpoint(p packet, reply bool) (replyKey, bool) {
 	default:
 		return key, false
 	}
-	key.local = netip.AddrPortFrom(local, a)
+	key.local, key.localPort = local.As16(), a
 	return key, true
 }
 func kindOfEcho(reply bool, request, response byte) byte {
@@ -116,8 +123,15 @@ func (r *replyScope) observe(raw []byte) {
 		e.Value.(*replyEntry).last = time.Now()
 		return
 	}
-	if r.order.Len() >= 65536 {
-		delete(r.recent, r.order.Remove(r.order.Back()).(*replyEntry).key)
+	// Only the entry storage survives eviction. The old permission must not.
+	if r.order.Len() >= replyLimit {
+		e := r.order.Back()
+		entry := e.Value.(*replyEntry)
+		delete(r.recent, entry.key)
+		*entry = replyEntry{key, time.Now()}
+		r.order.MoveToFront(e)
+		r.recent[key] = e
+		return
 	}
 	r.recent[key] = r.order.PushFront(&replyEntry{key, time.Now()})
 }

@@ -191,14 +191,13 @@ func (f *bandwidthFlow) quantum(dir int) int32 {
 		return 0
 	}
 	// Target four milliseconds per turn, one under sustained pressure.
-	divisor := int64(250)
+	target, ceiling := gate.rate/250, gate.rate/100
 	if gate.queue.classes[f.level].sources[f.source].delay.standing.Load() {
-		divisor = 1000
+		target, ceiling = gate.rate/1000, gate.rate/250
 	}
-	// Prefer whole pool buffers, but never let their 8 KiB floor stall
-	// other flows for hundreds of milliseconds on a low-rate link.
-	floor := min(buf.Size, gate.rate/100)
-	return int32(min(32768, max(1, floor, gate.rate/divisor)))
+	// Prefer whole buffers only within the turn budget. Otherwise the
+	// buffer floor would defeat congestion feedback on slower links.
+	return int32(min(32768, max(1, target, min(buf.Size, ceiling))))
 }
 
 // Keep Xray's timeout and statistics wrappers on the outside. The TCP
@@ -217,12 +216,16 @@ func (r *pacedReader) ReadMultiBuffer() (buf.MultiBuffer, error) {
 	return mb, err
 }
 
-type pacedWriter struct {
-	buf.Writer
-	flow *bandwidthFlow
-}
-
-func (w *pacedWriter) WriteMultiBuffer(mb buf.MultiBuffer) error {
+// Keep setup latency independent of bandwidth limits. Commit all three
+// counters per successful chunk, even if the following write fails.
+func (w *TCPWriter) WriteMultiBuffer(mb buf.MultiBuffer) error {
+	w.setup.finish()
+	if !mb.IsEmpty() {
+		w.reply.observe()
+	}
+	if w.flow == nil {
+		return w.writeChunk(mb, mb.Len())
+	}
 	for len(mb) > 0 {
 		chunk := mb
 		if quantum := w.flow.quantum(down); quantum > 0 {
@@ -235,15 +238,17 @@ func (w *pacedWriter) WriteMultiBuffer(mb buf.MultiBuffer) error {
 		} else {
 			mb = nil
 		}
-		if err := w.flow.send(down, int(chunk.Len()), w.flow.port); err != nil {
+		size := int(chunk.Len())
+		if err := w.flow.pace(down, size, w.flow.port); err != nil {
 			buf.ReleaseMulti(chunk)
 			buf.ReleaseMulti(mb)
 			return err
 		}
-		if err := w.Writer.WriteMultiBuffer(chunk); err != nil {
+		if err := w.writeChunk(chunk, int32(size)); err != nil {
 			buf.ReleaseMulti(mb)
 			return err
 		}
+		w.flow.record(down, size, w.flow.port)
 	}
 	return nil
 }

@@ -194,7 +194,7 @@ func TestWayrillPeerEvidence(t *testing.T) {
 		r := &wayrillUDPRefresh{queue: u.newPendingQueue()}
 		defer r.queue.moveWayrillPackets(nil)
 		binding := wayrillUDPBinding{until: time.Now().Add(-time.Second), refresh: r}
-		u.flows[key] = &udpConn{wayrill: &wayrillUDPFlow{key: key, binding: binding}}
+		u.attachLocked(&udpConn{wayrill: &wayrillUDPFlow{key: key, binding: binding}})
 		u.packet(nil, key.src, key.dst, buf.FromBytes([]byte(testPeerQuery)))
 		go func() {
 			time.Sleep(5 * time.Millisecond)
@@ -255,7 +255,7 @@ func TestWayrillPeerAliasSurvivesActiveTransfer(t *testing.T) {
 		src := net.UDPDestination(net.ParseAddress("10.0.0.1"), 5000)
 		primary := udpFlowKey{src: src, dst: net.UDPDestination(net.ParseAddress("198.18.1.1"), 6000)}
 		c := &udpConn{src: src, dst: primary.dst, queue: u.newPendingQueue(), wayrill: &wayrillUDPFlow{key: primary}}
-		u.flows[primary] = c
+		u.attachLocked(c)
 		dst := net.UDPDestination(net.ParseAddress("198.18.1.2"), 7000)
 		id, ok := utpStream(syn, false)
 		if !ok {

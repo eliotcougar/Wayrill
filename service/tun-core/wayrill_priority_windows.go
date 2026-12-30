@@ -6,6 +6,7 @@ import (
 	"container/list"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"strings"
@@ -49,16 +50,10 @@ func (c priorityClass) matches(mask string) bool {
 	n := strings.IndexByte("0123456789abcdef", mask[digit])
 	return n >= 0 && n&(1<<(bit%4)) != 0
 }
-func (c priorityClass) contains(port uint16) bool {
-	for _, r := range c.Ports {
-		if r[0] <= port && port <= r[1] {
-			return true
-		}
-	}
-	return false
-}
 
 type trafficPriority struct {
+	portsOnce          sync.Once
+	ports              *[1 << 16]priorityLevel
 	pacing             [2]pacer
 	Rules              priorityPolicy
 	Ambiguous          string
@@ -122,13 +117,29 @@ func (p *trafficPriority) level(shared bool, email string, port uint16) priority
 			}
 		}
 	}
-	if p.Rules.High.contains(port) {
-		return high
+	if len(p.Rules.High.Ports) == 0 && len(p.Rules.Background.Ports) == 0 {
+		return normal
 	}
-	if p.Rules.Background.contains(port) {
-		return background
+	p.portsOnce.Do(p.indexPorts)
+	return p.ports[port]
+}
+
+// Both adapters use the same immutable policy. Expand the configured
+// ranges once, only if a lookup actually needs them. High wins overlaps.
+func (p *trafficPriority) indexPorts() {
+	p.ports = new([1 << 16]priorityLevel)
+	for i := range p.ports {
+		p.ports[i] = normal
 	}
-	return normal
+	fill := func(c priorityClass, level priorityLevel) {
+		for _, r := range c.Ports {
+			for i := int(r[0]); i <= int(r[1]); i++ {
+				p.ports[i] = level
+			}
+		}
+	}
+	fill(p.Rules.Background, background)
+	fill(p.Rules.High, high)
 }
 
 // Reserve a small amount of headroom for higher classes during bursts. The
@@ -176,7 +187,13 @@ func (a *admission) hold(now time.Time, base time.Duration) time.Duration {
 		case l.delayed >= 2 || (l.lookups >= 8 && l.slow*4 >= l.lookups):
 			speed = max(80, speed*4/5)
 		case l.delayed == 0 && l.slow*10 <= l.lookups && a.queues[background].Len() > 0:
-			speed = min(200, speed+10)
+			// Drain a backlog promptly once attribution recovers. A deep
+			// queue can otherwise take seconds to reach the offered rate.
+			if a.queues[background].Len() >= socketBacklog {
+				speed = 200
+			} else {
+				speed = min(200, speed+10)
+			}
 		}
 		*l = setupLoad{since: now, percent: speed}
 	}
@@ -281,19 +298,21 @@ func (l *setupLease) finish() {
 	}
 }
 
+var errDialRetired = errors.New("TUN background dial retired")
+
 // A FIFO of waiters behind silent peers can outlive the client's timeout.
 // Retire the oldest pending connect instead. Only the system dial uses the
 // child context, never the stream, another hop or the enclosing dispatch.
-func (m *wayrillAttribution) trackDial(ctx context.Context) (context.Context, context.CancelFunc) {
-	ctx, cancel := context.WithCancel(ctx)
+func (m *wayrillAttribution) trackDial(ctx context.Context) (context.Context, func(error)) {
+	ctx, cancel := context.WithCancelCause(ctx)
 	d := &m.priority.dials
 	d.mu.Lock()
 	if ctx.Err() != nil {
 		d.mu.Unlock()
-		return ctx, cancel
+		return ctx, func(error) { cancel(nil) }
 	}
 	limit := backgroundDialLimit
-	if d.ports.occupancy(time.Now()) >= dynamicPorts/2 {
+	if d.ports.occupancy(time.Now()) >= dynamicPorts/2 && d.ports.burst == 0 {
 		limit /= 4
 	}
 	// Shrink gradually when Windows is under port pressure. Retiring the
@@ -305,35 +324,36 @@ func (m *wayrillAttribution) trackDial(ctx context.Context) (context.Context, co
 		}
 		retire[i] = d.active.Remove(d.active.Front()).(func())
 	}
-	item := d.active.PushBack(func() {
-		count(m.pressure.classes[background].full, 1)
-		cancel()
-	})
+	item := d.active.PushBack(func() { cancel(errDialRetired) })
 	d.mu.Unlock()
 	for _, stop := range retire {
 		if stop != nil {
 			stop()
 		}
 	}
-	return ctx, func() {
+	return ctx, func(err error) {
 		d.mu.Lock()
 		d.active.Remove(item)
 		d.mu.Unlock()
-		cancel()
+		// ConnectEx can win a race with retirement. Only count a dial
+		// actually cancelled by this budget, never a successful connection.
+		if errors.Is(err, context.Canceled) && context.Cause(ctx) == errDialRetired {
+			count(m.pressure.classes[background].full, 1)
+		}
+		cancel(nil)
 	}
 }
 
 func (m *wayrillAttribution) admit(ctx context.Context, in *session.Inbound, dest net.Destination) (*setupLease, error) {
 	p := m.priority
 	if p == nil {
+		in.WayrillSockets = socketBudgets[normal]
 		return nil, nil
 	}
 	level := p.level(in.WayrillShared, in.User.Email, uint16(dest.Port))
+	sockets := socketBudgets[level]
+	in.WayrillSockets = sockets
 	counters := &m.pressure.classes[level]
-	if level == background && dest.Network == net.Network_TCP && !p.dials.allowStart(time.Now()) {
-		count(counters.full, 1)
-		return nil, fmt.Errorf("TUN background TCP port pressure")
-	}
 	gate, charge := &p.streams, 50*time.Millisecond
 	if dest.Network == net.Network_UDP {
 		gate, charge = &p.datagrams, 24*time.Millisecond
@@ -341,6 +361,19 @@ func (m *wayrillAttribution) admit(ctx context.Context, in *session.Inbound, des
 	slot, err := gate.enter(ctx, level, counters)
 	if err != nil {
 		return nil, err
+	}
+	if level == background {
+		if err := sockets.waitForCapacity(ctx); err != nil {
+			gate.leave(slot)
+			return nil, err
+		}
+	}
+	// A burst may have waited seconds. Charge the port budget at handoff,
+	// when a connection can actually start, using the latest inventory.
+	if level == background && dest.Network == net.Network_TCP && !p.dials.allowStart(time.Now()) {
+		gate.leave(slot)
+		count(counters.full, 1)
+		return nil, fmt.Errorf("TUN background TCP port pressure")
 	}
 	count(counters.started, 1)
 	count(counters.active, 1)

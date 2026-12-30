@@ -2,22 +2,24 @@ diff --git a/proxy/tun/handler.go b/proxy/tun/handler.go
 index 9c85b43..f8d9f6a 100644
 --- a/proxy/tun/handler.go
 +++ b/proxy/tun/handler.go
-@@ -61,12 +61,14 @@ func (w *tunUDPStatsWriter) WriteMultiBuffer(mb buf.MultiBuffer) error {
+@@ -61,13 +61,14 @@ func (w *tunUDPStatsWriter) WriteMultiBuffer(mb buf.MultiBuffer) error {
  // TCPWriter is the writing side of a TCP connection of the stack for the dispatcher. It has no Close: the outbound
  // closes its writer when the other side has no more to send, and the system may still be sending
  type TCPWriter struct {
 +	setup *setupLease
++	flow *bandwidthFlow
  	Writer buf.Writer
  	// Counter counts what is written, if there is one
  	Counter stats.Counter
  }
  
- func (w *TCPWriter) WriteMultiBuffer(mb buf.MultiBuffer) error {
-+	w.setup.finish()
- 	size := mb.Len()
+-func (w *TCPWriter) WriteMultiBuffer(mb buf.MultiBuffer) error {
+-	size := mb.Len()
++func (w *TCPWriter) writeChunk(mb buf.MultiBuffer, size int32) error {
  	if err := w.Writer.WriteMultiBuffer(mb); err != nil {
  		return err
-@@ -121,6 +123,7 @@ func (t *Handler) Init(ctx context.Context, pm policy.Manager, dispatcher routin
+ 	}
+@@ -121,6 +122,7 @@ func (t *Handler) Init(ctx context.Context, pm policy.Manager, dispatcher routin
  		c, _ := statsManager.GetOrRegisterCounter(name)
  		if c != nil {
  			t.downlinkCounter = c
@@ -25,7 +27,7 @@ index 9c85b43..f8d9f6a 100644
  			t.udpReplies.downlink = c
  			prefix := "inbound>>>" + t.tag + ">>>udp-drop>>>"
  			t.udpReplies.ownership, _ = statsManager.GetOrRegisterCounter(prefix + "ownership")
-@@ -237,6 +240,7 @@ func (t *Handler) HandleConnection(conn net.Conn, destination net.Destination) {
+@@ -237,6 +239,7 @@ func (t *Handler) HandleConnection(conn net.Conn, destination net.Destination) {
  		tcp.cancelDispatch = cancel
  		tcp.mu.Unlock()
  	}
@@ -33,7 +35,7 @@ index 9c85b43..f8d9f6a 100644
  	if udp, ok := conn.(*udpConn); ok && udp.wayrill != nil {
  		flows := udp.handler.wayrill
  		if !flows.track(udp, cancel) {
-@@ -246,6 +250,7 @@ func (t *Handler) HandleConnection(conn net.Conn, destination net.Destination) {
+@@ -246,6 +249,7 @@ func (t *Handler) HandleConnection(conn net.Conn, destination net.Destination) {
  		ctx = session.WithWayrillUDPDispatch(ctx, &session.WayrillUDPDispatch{
  			Peek: udp.queue.peekWayrillPackets,
  			Settle: func(ctx context.Context, rule string, shareable bool) bool {
@@ -41,7 +43,7 @@ index 9c85b43..f8d9f6a 100644
  				return flows.settle(udp, ctx, rule, shareable)
  			},
  		})
-@@ -270,6 +275,11 @@ func (t *Handler) HandleConnection(conn net.Conn, destination net.Destination) {
+@@ -270,6 +274,11 @@ func (t *Handler) HandleConnection(conn net.Conn, destination net.Destination) {
  		return
  	}
  	inbound.User.Email = email
@@ -53,7 +55,7 @@ index 9c85b43..f8d9f6a 100644
  
  	ctx = session.ContextWithInbound(ctx, &inbound)
  	ctx = session.ContextWithContent(ctx, &session.Content{
-@@ -288,9 +298,18 @@ func (t *Handler) HandleConnection(conn net.Conn, destination net.Destination) {
+@@ -288,9 +297,17 @@ func (t *Handler) HandleConnection(conn net.Conn, destination net.Destination) {
  	// both kinds of connection are buf.Reader and buf.Writer, what they carry is counted on the way
  	reader := &buf.TimeoutWrapperReader{Reader: buf.NewReader(conn), Counter: t.uplinkCounter}
  	writer := buf.NewWriter(conn)
@@ -65,16 +67,15 @@ index 9c85b43..f8d9f6a 100644
 +				tcp.bandwidth = flow
 +			}
 +			reader.Reader = &pacedReader{Reader: reader.Reader, flow: flow}
-+			writer = &pacedWriter{Writer: writer, flow: flow}
 +		}
-+		writer = &TCPWriter{Writer: writer, Counter: t.downlinkCounter, setup: setup}
++		writer = &TCPWriter{Writer: writer, Counter: t.downlinkCounter, setup: setup, flow: flow}
  	} else if udp, ok := conn.(*udpConn); ok && udp.wayrill != nil {
 +		udp.wayrill.bandwidth = flow
  		udp.wayrill.replies = &t.udpReplies
  	} else if t.downlinkCounter != nil {
  		writer = &tunUDPStatsWriter{writer: writer, counter: t.downlinkCounter}
 diff --git a/proxy/tun/tcp_lightweight.go b/proxy/tun/tcp_lightweight.go
-index c80f07a..200363f 100644
+index c80f07a..f9416c5 100644
 --- a/proxy/tun/tcp_lightweight.go
 +++ b/proxy/tun/tcp_lightweight.go
 @@ -119,6 +119,7 @@ type held struct {
@@ -85,6 +86,17 @@ index c80f07a..200363f 100644
  	stack    *stack
  	flow     flow
  	src, dst net.Destination
+@@ -220,8 +221,8 @@ func newTCPConn(s *stack, f flow) *tcpConn {
+ 	c := &tcpConn{
+ 		stack:           s,
+ 		flow:            f,
+-		src:             net.TCPDestination(net.IPAddress(f.src.Addr().AsSlice()), net.Port(f.src.Port())),
+-		dst:             net.TCPDestination(net.IPAddress(f.dst.Addr().AsSlice()), net.Port(f.dst.Port())),
++		src:             net.TCPDestination(net.AddressFromIP(f.src.Addr()), net.Port(f.src.Port())),
++		dst:             net.TCPDestination(net.AddressFromIP(f.dst.Addr()), net.Port(f.dst.Port())),
+ 		window:          s.window,
+ 		ssthresh:        uint32(s.window),
+ 		timedAt:         time.Now(),
 @@ -1099,6 +1100,12 @@ func (c *tcpConn) ReadMultiBuffer() (buf.MultiBuffer, error) {
  	if err := c.wait(); err != nil {
  		return nil, err
@@ -98,41 +110,111 @@ index c80f07a..200363f 100644
  	mb := c.rcvQueue
  	c.rcvQueue = nil
  	c.taken(c.rcvLen)
+@@ -1142,6 +1149,7 @@ func (c *tcpConn) WriteMultiBuffer(mb buf.MultiBuffer) error {
+ 	c.sndQueue = append(c.sndQueue, mb...)
+ 	c.writing = len(mb)
+ 	// a segment is one part of a Buffer, or as much as there is to send if the tun splits it by itself
++	device, _ := c.stack.tun.(*packetDevice)
+ 	var room [tcpParts][]byte
+ 	parts := room[:0:1]
+ 	if c.stack.segmenter != nil {
+@@ -1162,13 +1170,16 @@ func (c *tcpConn) WriteMultiBuffer(mb buf.MultiBuffer) error {
+ 			break
+ 		}
+ 		// the mss may have become smaller while the last segment was written
+-		most := min(c.mss, int(c.space()))
++		mss, limit := c.mss, c.mss
+ 		if c.stack.segmenter != nil {
+-			most = min(tcpSegment, int(c.space()))
++			limit = tcpSegment
++		} else if device != nil && !c.recovering {
++			limit = tcpBurstLimit(mss)
+ 		}
+-		if most > c.mss {
++		most := min(limit, int(c.space()))
++		if most > mss {
+ 			// the same for what the tun splits
+-			most -= most % c.mss
++			most -= most % mss
+ 		}
+ 		p, n := c.queued(parts, c.sndNxt, most)
+ 		flags := byte(tcpAck)
+@@ -1184,6 +1195,9 @@ func (c *tcpConn) WriteMultiBuffer(mb buf.MultiBuffer) error {
+ 		c.sndNxt += uint32(n)
+ 		if c.timedAt.IsZero() {
+ 			c.timed, c.timedAt = c.sndNxt, time.Now()
++			if device != nil && n > mss {
++				c.timed -= uint32(n - mss) // time the first wire segment
++			}
+ 		}
+ 		c.arm(tcpTick)
+ 		// segments that come in the meantime are taken while this one is written, and acknowledged after it
+@@ -1192,7 +1206,9 @@ func (c *tcpConn) WriteMultiBuffer(mb buf.MultiBuffer) error {
+ 		if s := c.stack.segmenter; s != nil {
+ 			t := h[c.ipSize:]
+ 			binary.BigEndian.PutUint16(t[16:], ^checksum(pseudoSum(h[:c.ipSize], protoTCP, len(t)+n)))
+-			_ = s.WriteSegment(h, p, c.mss)
++			_ = s.WriteSegment(h, p, mss)
++		} else if n > mss {
++			_ = device.writeTCPBurst(h, p[0], c.ipSize, mss)
+ 		} else {
+ 			c.write(h, p[0])
+ 		}
 diff --git a/proxy/tun/udp_fullcone.go b/proxy/tun/udp_fullcone.go
-index 5b3a74a..44d48e4 100644
+index 6af95c9..70f6013 100644
 --- a/proxy/tun/udp_fullcone.go
 +++ b/proxy/tun/udp_fullcone.go
-@@ -195,6 +195,8 @@ type packetQueue struct {
+@@ -195,31 +195,37 @@ type packetQueue struct {
  	notify chan struct{}
  	closed bool
  	budget *atomic.Int64
-+	pressure *flowPressure
++	metadata *wayrillAttribution
 +	lanes *udpLanes
++	first [1]*buf.Buffer
  }
  
  func newPacketQueue(limit int) *packetQueue {
-@@ -205,17 +207,9 @@ func newPacketQueue(limit int) *packetQueue {
+-	return &packetQueue{limit: limit, notify: make(chan struct{}, 1)}
++	return &packetQueue{limit: limit}
++}
++
++// Many pending destinations join another queue before they ever block.
++// A reader must register under q.mu before allowing a push or close.
++func (q *packetQueue) readyLocked() <-chan struct{} {
++	if q.notify == nil {
++		q.notify = make(chan struct{}, 1)
++	}
++	return q.notify
+ }
+ 
+ // push queues b and reports whether it was accepted.
  func (q *packetQueue) push(b *buf.Buffer) bool {
  	q.mu.Lock()
  	defer q.mu.Unlock()
 -	if q.closed || len(q.items) >= q.limit {
--		return false
--	}
++	if q.closed || !q.enqueue(b) {
+ 		return false
+ 	}
 -	if q.budget != nil {
 -		size := queuedUDPBytes(b)
 -		if q.budget.Add(size) > wayrillUDPQueuedByteLimit {
 -			q.budget.Add(-size)
 -			return false
--		}
--	}
++	if q.notify != nil {
++		select {
++		case q.notify <- struct{}{}:
++		default:
+ 		}
+ 	}
 -	q.items = append(q.items, b)
-+	if q.closed || !q.enqueue(b) {
-+		return false
-+	}
- 	select {
- 	case q.notify <- struct{}{}:
- 	default:
-@@ -227,16 +221,8 @@ func (q *packetQueue) push(b *buf.Buffer) bool {
+-	select {
+-	case q.notify <- struct{}{}:
+-	default:
+-	}
+ 	return true
+ }
+ 
+@@ -227,16 +233,8 @@ func (q *packetQueue) push(b *buf.Buffer) bool {
  func (q *packetQueue) pop() (*buf.Buffer, bool) {
  	for {
  		q.mu.Lock()
@@ -151,15 +233,48 @@ index 5b3a74a..44d48e4 100644
  			q.mu.Unlock()
  			return b, true
  		}
+@@ -244,8 +242,9 @@ func (q *packetQueue) pop() (*buf.Buffer, bool) {
+ 			q.mu.Unlock()
+ 			return nil, false
+ 		}
++		ready := q.readyLocked()
+ 		q.mu.Unlock()
+-		<-q.notify
++		<-ready
+ 	}
+ }
+ 
+@@ -257,9 +256,15 @@ func queuedUDPBytes(b *buf.Buffer) int64 {
+ 
+ func (q *packetQueue) close() {
+ 	q.mu.Lock()
+-	defer q.mu.Unlock()
++	q.closeLocked()
++	q.mu.Unlock()
++}
++
++func (q *packetQueue) closeLocked() {
+ 	if !q.closed {
+ 		q.closed = true
+-		close(q.notify)
++		if q.notify != nil {
++			close(q.notify)
++		}
+ 	}
+ }
 diff --git a/common/session/session.go b/common/session/session.go
 --- a/common/session/session.go
 +++ b/common/session/session.go
-@@ -58,6 +58,8 @@ type Inbound struct {
+@@ -58,6 +58,12 @@ type Inbound struct {
  	// CanSpliceCopy is a property for this connection
  	// 1 = can, 2 = after processing protocol info should be able to, 3 = cannot
  	CanSpliceCopy int
++	WayrillSockets interface {
++		BeginOpen(context.Context, *net.Dialer) (func(), error)
++		CloseSocket(net.Conn)
++	}
 +	// Optional TUN background budget for the lifetime of a TCP connect.
-+	WayrillTrackDial func(context.Context) (context.Context, context.CancelFunc)
++	WayrillTrackDial func(context.Context) (context.Context, func(error))
  }
  
  // Outbound is the metadata of an outbound connection.
@@ -174,15 +289,73 @@ diff --git a/transport/internet/system_dialer.go b/transport/internet/system_dia
 +	"github.com/xtls/xray-core/common/session"
  	"github.com/xtls/xray-core/features/dns"
  	"github.com/xtls/xray-core/features/outbound"
-@@ -172,6 +173,11 @@ func (d *DefaultSystemDialer) Dial(ctx context.Context, src net.Address, dest net.Destination, sockopt *SocketConfig) (net.Conn, error) {
+@@ -95,6 +96,13 @@
+ 				return nil
+ 			}
+ 		}
++		if in := session.InboundFromContext(ctx); in != nil && in.WayrillSockets != nil {
++			release, err := in.WayrillSockets.BeginOpen(ctx, nil)
++			if err != nil {
++				return nil, err
++			}
++			defer release()
++		}
+ 		packetConn, err := lc.ListenPacket(ctx, srcAddr.Network(), srcAddr.String())
+ 		var bindErr *BindError
+ 		if err != nil && runtime.GOOS == "windows" && go_errors.As(err, &bindErr) {
+@@ -172,6 +180,14 @@ func (d *DefaultSystemDialer) Dial(ctx context.Context, src net.Address, dest net.Destination, sockopt *SocketConfig) (net.Conn, error) {
  		}
  	}
  
++	var done func(error)
 +	if in := session.InboundFromContext(ctx); in != nil && in.WayrillTrackDial != nil && dest.Network == net.Network_TCP {
-+		var done context.CancelFunc
 +		ctx, done = in.WayrillTrackDial(ctx)
-+		defer done()
 +	}
- 	return dialer.DialContext(ctx, dest.Network.SystemString(), dest.NetAddr())
+-	return dialer.DialContext(ctx, dest.Network.SystemString(), dest.NetAddr())
++	conn, err := dialer.DialContext(ctx, dest.Network.SystemString(), dest.NetAddr())
++	if done != nil {
++		done(err)
++	}
++	return conn, err
  }
  
+diff --git a/proxy/freedom/freedom.go b/proxy/freedom/freedom.go
+--- a/proxy/freedom/freedom.go
++++ b/proxy/freedom/freedom.go
+@@ -397,11 +397,21 @@ func (h *Handler) Process(ctx context.Context, link *transport.Link, dialer inte
+ 	if blockedDest != nil {
+ 		return h.blackhole(ctx, input, output, blockedRule, blockedDest)
+ 	}
++	closeConn := func() {
++		if inbound != nil && inbound.WayrillSockets != nil && !h.usesDialerProxy {
++			switch stat.TryUnwrapStatsConn(conn).(type) {
++			case *net.TCPConn, *net.PacketConnWrapper:
++				inbound.WayrillSockets.CloseSocket(conn)
++				return
++			}
++		}
++		conn.Close()
++	}
+ 	if destination.Address.Family().IsDomain() && (defaultRule != nil || len(h.finalRules) > 0) {
+ 		// pre-check may fail or dialer may select another IP
+ 		remoteDest := net.DestinationFromAddr(conn.RemoteAddr())
+ 		if rule := h.matchFinalRule(remoteDest.Network, remoteDest.Address, remoteDest.Port, defaultRule); rule != nil && rule.action == RuleAction_Block {
+-			conn.Close()
++			closeConn()
+ 			return h.blackhole(ctx, input, output, rule, &remoteDest)
+ 		}
+ 	}
+@@ -412,11 +422,11 @@ func (h *Handler) Process(ctx context.Context, link *transport.Link, dialer inte
+ 		dstAddr := conn.RemoteAddr()
+ 		header := proxyproto.HeaderProxyFromAddrs(version, srcAddr, dstAddr)
+ 		if _, err = header.WriteTo(conn); err != nil {
+-			conn.Close()
++			closeConn()
+ 			return errors.New("failed to set PROXY protocol v", version).Base(err)
+ 		}
+ 	}
+-	defer conn.Close()
++	defer closeConn()
+ 	errors.LogInfo(ctx, "connection opened to ", destination, ", local endpoint ", conn.LocalAddr(), ", remote endpoint ", conn.RemoteAddr())
+ 
+ 	var newCtx context.Context

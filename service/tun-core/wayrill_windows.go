@@ -211,6 +211,9 @@ func (m *wayrillAttribution) identity(ctx context.Context, source, destination n
 		queues := batcher.udp
 		if batcher.dns.first != nil && dnsPort(request.DestinationPort) {
 			queues = batcher.dns
+		} else if batcher.interactive.first != nil && m.priority.level(false, "", request.DestinationPort) == high {
+			// Only a scheduling hint. Admission uses the verified application.
+			queues = batcher.interactive
 		}
 		response, err = batcher.lookup(ctx, m.endpoint, m.secret, request, queues)
 	} else if network == "tcp" && m.batches != nil && inbound != nil {
@@ -322,26 +325,62 @@ func newWayrillAuthenticatedRequest(secret [32]byte, request any) (wayrillAuthen
 	}, wayrillResponseAuthenticator{key: key, nonce: nonce, requestAuth: requestAuth}, nil
 }
 
+// An observer stream belongs to exactly one sequential batch worker. Only the
+// transport survives a successful exchange. Every request has its own proof.
+type observerStream struct {
+	conn    stdnet.Conn
+	reader  *bufio.Reader
+	stop    func() bool
+	address string
+	secret  [32]byte
+}
+
+func (s *observerStream) close() {
+	if s.conn != nil {
+		s.stop()
+		s.conn.Close()
+		*s = observerStream{}
+	}
+}
+
 func wayrillAttributionExchange(ctx context.Context, addr string, secret [32]byte, request any, read func(*bufio.Reader, wayrillResponseAuthenticator) error) error {
+	var stream observerStream
+	defer stream.close()
+	return stream.exchange(ctx, addr, secret, request, read)
+}
+
+func (s *observerStream) exchange(ctx context.Context, addr string, secret [32]byte, request any, read func(*bufio.Reader, wayrillResponseAuthenticator) error) (err error) {
+	if s.address != addr || s.secret != secret {
+		s.close()
+	}
 	authenticated, responseAuth, err := newWayrillAuthenticatedRequest(secret, request)
 	if err != nil {
 		return err
 	}
-	dialer := stdnet.Dialer{Timeout: 1800 * time.Millisecond}
-	conn, err := dialer.DialContext(ctx, "tcp", addr)
-	if err != nil {
-		return fmt.Errorf("TUN attribution unavailable: %w", err)
+	if s.conn == nil {
+		dialer := stdnet.Dialer{Timeout: 1800 * time.Millisecond}
+		conn, err := dialer.DialContext(ctx, "tcp", addr)
+		if err != nil {
+			return fmt.Errorf("TUN attribution unavailable: %w", err)
+		}
+		s.conn, s.address, s.secret = conn, addr, secret
+		s.reader = bufio.NewReaderSize(conn, 8192)
+		s.stop = context.AfterFunc(ctx, func() { conn.Close() })
 	}
-	defer conn.Close()
-	stop := context.AfterFunc(ctx, func() { conn.Close() })
-	defer stop()
-	if err := conn.SetDeadline(time.Now().Add(1800 * time.Millisecond)); err != nil {
+	// An incomplete response can mean deliberately withheld ownership.
+	// Discard the stream on any error and never replay the batch.
+	defer func() {
+		if err != nil || s.reader.Buffered() != 0 {
+			s.close()
+		}
+	}()
+	if err = s.conn.SetDeadline(time.Now().Add(1800 * time.Millisecond)); err != nil {
 		return err
 	}
-	if err := json.NewEncoder(conn).Encode(authenticated); err != nil {
+	if err = json.NewEncoder(s.conn).Encode(authenticated); err != nil {
 		return err
 	}
-	return read(bufio.NewReaderSize(conn, 8192), responseAuth)
+	return read(s.reader, responseAuth)
 }
 
 func readWayrillIdentity(reader *bufio.Reader, auth wayrillResponseAuthenticator, into any) error {

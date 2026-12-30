@@ -175,25 +175,34 @@ diff --git a/transport/internet/system_dialer.go b/transport/internet/system_dia
 index 6acf11d..bb22cfc 100644
 --- a/transport/internet/system_dialer.go
 +++ b/transport/internet/system_dialer.go
-@@ -173,12 +173,19 @@ func (d *DefaultSystemDialer) Dial(ctx context.Context, src net.Address, dest ne
+@@ -180,15 +180,29 @@ func (d *DefaultSystemDialer) Dial(ctx context.Context, src net.Address, dest ne
  		}
  	}
  
+ 	var done func(error)
 -	if in := session.InboundFromContext(ctx); in != nil && in.WayrillTrackDial != nil && dest.Network == net.Network_TCP {
 +	in := session.InboundFromContext(ctx)
 +	if dest.Network != net.Network_TCP {
 +		in = nil
 +	}
++	// Never hold a socket slot during name resolution or address racing.
++	if in != nil && in.WayrillSockets != nil && dest.Address.Family().IsIP() {
++		release, err := in.WayrillSockets.BeginOpen(ctx, dialer)
++		if err != nil {
++			return nil, err
++		}
++		defer release()
++	}
 +	if in != nil && in.WayrillTrackDial != nil {
- 		var done context.CancelFunc
  		ctx, done = in.WayrillTrackDial(ctx)
- 		defer done()
  	}
--	return dialer.DialContext(ctx, dest.Network.SystemString(), dest.NetAddr())
 +	timer := in.TimeTCP(session.WayrillDial)
-+	conn, err := dialer.DialContext(ctx, dest.Network.SystemString(), dest.NetAddr())
+ 	conn, err := dialer.DialContext(ctx, dest.Network.SystemString(), dest.NetAddr())
 +	timer.End(err)
-+	return conn, err
+ 	if done != nil {
+ 		done(err)
+ 	}
+ 	return conn, err
  }
  
  func (d *DefaultSystemDialer) DestIpAddress() net.IP {
@@ -209,27 +218,28 @@ index 6faa827..ab96be9 100644
  
  	"github.com/xtls/xray-core/common"
  	"github.com/xtls/xray-core/common/buf"
-@@ -61,7 +62,8 @@ func (w *tunUDPStatsWriter) WriteMultiBuffer(mb buf.MultiBuffer) error {
+@@ -61,8 +62,10 @@ func (w *tunUDPStatsWriter) WriteMultiBuffer(mb buf.MultiBuffer) error {
  // TCPWriter is the writing side of a TCP connection of the stack for the dispatcher. It has no Close: the outbound
  // closes its writer when the other side has no more to send, and the system may still be sending
  type TCPWriter struct {
 -	setup *setupLease
-+	setup  *setupLease
-+	reply  firstTCPReply
++	setup    *setupLease
++	reply    firstTCPReply
++	download buf.WayrillMeter
+ 	flow *bandwidthFlow
  	Writer buf.Writer
  	// Counter counts what is written, if there is one
  	Counter stats.Counter
-@@ -70,6 +72,9 @@ type TCPWriter struct {
- func (w *TCPWriter) WriteMultiBuffer(mb buf.MultiBuffer) error {
- 	w.setup.finish()
- 	size := mb.Len()
-+	if size > 0 {
-+		w.reply.observe()
-+	}
+@@ -71,7 +74,8 @@ type TCPWriter struct {
+ func (w *TCPWriter) writeChunk(mb buf.MultiBuffer, size int32) error {
  	if err := w.Writer.WriteMultiBuffer(mb); err != nil {
  		return err
  	}
-@@ -273,6 +278,10 @@ func (t *Handler) HandleConnection(conn net.Conn, destination net.Destination) {
++	w.download.Record(int(size))
+ 	if w.Counter != nil {
+ 		w.Counter.Add(int64(size))
+ 	}
+@@ -272,6 +276,10 @@ func (t *Handler) HandleConnection(conn net.Conn, destination net.Destination) {
  		},
  	}
  
@@ -240,7 +250,7 @@ index 6faa827..ab96be9 100644
  	email, err := t.metadata.identity(ctx, source, destination, &inbound)
  	if err != nil {
  		errors.LogError(ctx, "TUN application attribution rejected connection: ", err)
-@@ -286,6 +295,9 @@ func (t *Handler) HandleConnection(conn net.Conn, destination net.Destination) {
+@@ -285,6 +293,9 @@ func (t *Handler) HandleConnection(conn net.Conn, destination net.Destination) {
  	} else if t.metadata.peers != nil && inbound.WayrillSocketOwner.PID != 0 {
  		inbound.WayrillPeer = t.metadata.peers
  	}
@@ -250,12 +260,11 @@ index 6faa827..ab96be9 100644
  	setup, err = t.metadata.admit(ctx, &inbound, destination)
  	if err != nil {
  		return
-@@ -318,7 +330,9 @@ func (t *Handler) HandleConnection(conn net.Conn, destination net.Destination) {
+@@ -317,6 +328,8 @@ func (t *Handler) HandleConnection(conn net.Conn, destination net.Destination) {
  			reader.Reader = &pacedReader{Reader: reader.Reader, flow: flow}
- 			writer = &pacedWriter{Writer: writer, flow: flow}
  		}
--		writer = &TCPWriter{Writer: writer, Counter: t.downlinkCounter, setup: setup}
-+		tcpWriter := &TCPWriter{Writer: writer, Counter: t.downlinkCounter, setup: setup}
+-		writer = &TCPWriter{Writer: writer, Counter: t.downlinkCounter, setup: setup, flow: flow}
++		tcpWriter := &TCPWriter{Writer: writer, Counter: t.downlinkCounter, setup: setup, flow: flow}
 +		t.metadata.observeSetup(&inbound, flow, started, identified, &tcpWriter.reply)
 +		writer = tcpWriter
  	} else if udp, ok := conn.(*udpConn); ok && udp.wayrill != nil {

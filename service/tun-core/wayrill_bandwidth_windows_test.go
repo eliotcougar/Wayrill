@@ -5,6 +5,8 @@ package tun
 import (
 	"bytes"
 	"context"
+	"io"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -62,7 +64,7 @@ func TestWayrillPacedTCPPreservesDataAndFullConePorts(t *testing.T) {
 		}
 		out := new(buf.MultiBufferContainer)
 		defer out.Close()
-		writer := pacedWriter{Writer: out, flow: flow}
+		writer := TCPWriter{Writer: out, flow: flow}
 		input := bytes.Repeat([]byte("ordered payload"), 10000)
 		start := time.Now()
 		if err := writer.WriteMultiBuffer(buf.MultiBuffer{buf.FromBytes(input)}); err != nil {
@@ -107,7 +109,7 @@ func TestWayrillSmallLimitBoundsInteractiveWait(t *testing.T) {
 		out := new(buf.MultiBufferContainer)
 		defer out.Close()
 		payload := bytes.Repeat([]byte("flow"), 4096)
-		w := pacedWriter{Writer: out, flow: f}
+		w := TCPWriter{Writer: out, flow: f}
 		done := make(chan error, 1)
 		go func() { done <- w.WriteMultiBuffer(buf.MultiBuffer{buf.FromBytes(payload)}) }()
 		synctest.Wait()
@@ -204,4 +206,35 @@ func TestWayrillCongestedUDPRespectsPeerStreams(t *testing.T) {
 			t.Fatal("leaked queue budget after trimming")
 		}
 	}
+}
+
+type failSecondChunk struct{ delivered int64 }
+
+func (w *failSecondChunk) WriteMultiBuffer(mb buf.MultiBuffer) error {
+	defer buf.ReleaseMulti(mb)
+	if w.delivered != 0 {
+		return io.ErrClosedPipe
+	}
+	w.delivered = int64(mb.Len())
+	return nil
+}
+
+func TestWayrillPartialPacedDownload(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		p := new(trafficPriority)
+		p.pacing[down].rate = 125000
+		m := &wayrillAttribution{priority: p}
+		priority, adapter := new(stats.Counter), new(stats.Counter)
+		m.pressure.band[normal].bytes[down] = priority
+		var link atomic.Uint64
+		sink := new(failSecondChunk)
+		w := TCPWriter{Writer: sink, flow: &bandwidthFlow{meta: m, ctx: t.Context(), level: normal}, Counter: adapter}
+		w.SetWayrillDownload(&link)
+		if err := w.WriteMultiBuffer(buf.MultiBuffer{buf.FromBytes(make([]byte, 16000))}); err != io.ErrClosedPipe {
+			t.Fatal("lost write failure", err)
+		}
+		if sink.delivered <= 0 || adapter.Value() != sink.delivered || priority.Value() != sink.delivered || link.Load() != uint64(sink.delivered) {
+			t.Fatalf("delivered %d, adapter %d, priority %d, link %d", sink.delivered, adapter.Value(), priority.Value(), link.Load())
+		}
+	})
 }

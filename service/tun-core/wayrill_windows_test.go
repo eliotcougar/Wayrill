@@ -510,3 +510,74 @@ func TestWayrillNATRejectsMalformedIdentity(t *testing.T) {
 		})
 	}
 }
+
+// The same tuple can belong to a new process. Reuse the connection, never its
+// identity, and reject even a valid reply signed for the previous batch.
+func TestWayrillWorkerAuthenticatesEveryBatch(t *testing.T) {
+	listener, err := stdnet.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	key := strings.Repeat("b", 64)
+	secret, _ := decodeWayrillHex32(key)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	b := &wayrillBatcher{ctx: ctx, cancel: cancel}
+	queue := b.start(1, 0, 4, nil, 0)
+	defer b.close()
+	query := wayrillQuery{Network: "tcp", Source: "127.0.0.1", SourcePort: 4242, Destination: "192.0.2.1", DestinationPort: 443}
+	results := make(chan error, 1)
+	go func() {
+		results <- func() error {
+			var previous wayrillResponseAuthenticator
+			for _, masks := range [][]string{{"1", "2", "3"}, {"4"}} {
+				conn, err := listener.Accept()
+				if err != nil {
+					return err
+				}
+				defer conn.Close()
+				deadline, _ := ctx.Deadline()
+				if err := conn.SetDeadline(deadline); err != nil {
+					return err
+				}
+				for _, mask := range masks {
+					var batch struct {
+						TCP       [][4]json.RawMessage
+						FirstPass bool
+						Reuse     bool
+					}
+					_, proof, err := readWayrillTestRequest(conn, key, &batch)
+					if err != nil {
+						return err
+					}
+					if proof.nonce == previous.nonce || !batch.FirstPass || !batch.Reuse || len(batch.TCP) != 1 {
+						return fmt.Errorf("expected a fresh authenticated request")
+					}
+					if mask == "3" {
+						proof = previous
+					}
+					previous = proof
+					if err := writeWayrillTestResponse(conn, proof, map[string]any{"index": 0, "identity": wayrillIdentity{Mask: mask}, "reuse": true}); err != nil {
+						return err
+					}
+				}
+			}
+			return nil
+		}()
+	}()
+	for _, want := range []string{"1", "2", "", "4"} {
+		id, err := b.lookup(ctx, listener.Addr().String(), secret, query, queue)
+		if (err != nil) != (want == "") || id.Mask != want {
+			t.Fatalf("want %q, got %q (%v)", want, id.Mask, err)
+		}
+	}
+	select {
+	case err := <-results:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+}

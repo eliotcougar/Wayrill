@@ -4,7 +4,6 @@ import (
 	"bufio"
 	"context"
 	"fmt"
-	"io"
 	"sync"
 	"time"
 )
@@ -24,15 +23,16 @@ type wayrillResult struct {
 	Index    *int             `json:"index"`
 	Identity *wayrillIdentity `json:"identity,omitempty"`
 	Pending  bool             `json:"pending,omitempty"`
+	Reuse    bool             `json:"reuse,omitempty"`
 }
 
 // First observations and retries have independent, bounded IPC capacity.
 type wayrillBatcher struct {
-	ctx      context.Context
-	cancel   context.CancelFunc
-	worker   sync.WaitGroup
-	udp, dns lookupQueues
-	tcp      [3]lookupQueues
+	ctx                   context.Context
+	cancel                context.CancelFunc
+	worker                sync.WaitGroup
+	udp, dns, interactive lookupQueues
+	tcp                   [3]lookupQueues
 }
 
 type lookupQueues struct {
@@ -43,25 +43,39 @@ type lookupQueues struct {
 func newWayrillBatcher(m *wayrillAttribution) *wayrillBatcher {
 	ctx, cancel := context.WithCancel(context.Background())
 	b := &wayrillBatcher{ctx: ctx, cancel: cancel}
-	b.udp = b.start(4, wayrillUDPPendingLimit, nil)
-	if m != nil && m.priority != nil && m.endpoint != "" {
-		// Separate lanes keep a peer burst from filling the observer ahead of
-		// interactive requests. Together with UDP we use at most 22 of 32 slots.
-		// DNS must still verify ownership, without queuing behind bulk UDP.
-		b.dns = b.start(1, wayrillBatchLimit, nil)
-		for level := range b.tcp {
-			b.tcp[level] = b.start(1+level, maxWaitingPerClass, &m.pressure.lookupQueue)
-		}
-		m.batches = b
+	if m != nil && m.endpoint == "" {
+		return b
 	}
+	if m == nil || m.priority == nil {
+		b.udp = b.start(4, 4, wayrillUDPPendingLimit, nil, time.Millisecond)
+		return b
+	}
+	// Bulk UDP benefits from larger batches. Lend two first-pass workers
+	// to TCP whose app priority is unknown until the observer replies.
+	// Keep retries separate so slow lookups never occupy those workers.
+	b.udp = b.start(2, 4, wayrillUDPPendingLimit, nil, time.Millisecond)
+	// At most 24 of the observer's 32 slots, including a dedicated DNS lane.
+	b.dns = b.start(1, 1, wayrillBatchLimit, nil, 0)
+	if len(m.priority.Rules.High.Ports) != 0 {
+		b.interactive = b.start(1, 1, wayrillBatchLimit, nil, 0)
+	}
+	tcp := func(first, retry int) lookupQueues {
+		return b.start(first, retry, maxWaitingPerClass, &m.pressure.lookupQueue, 0)
+	}
+	b.tcp[background] = tcp(1, 1)
+	b.tcp[normal] = tcp(4, 2)
+	b.tcp[high] = tcp(3, 3)
+	m.batches = b
 	return b
 }
 
-func (b *wayrillBatcher) start(workers, limit int, pressure *admissionStats) lookupQueues {
+func (b *wayrillBatcher) start(first, retries, limit int, pressure *admissionStats, delay time.Duration) lookupQueues {
 	q := lookupQueues{make(chan *wayrillQueryEntry, limit), make(chan *wayrillQueryEntry, limit), pressure}
-	for range workers {
-		b.worker.Go(func() { b.run(q.first, true, pressure) })
-		b.worker.Go(func() { b.run(q.retries, false, pressure) })
+	for range first {
+		b.worker.Go(func() { b.run(q.first, true, pressure, delay) })
+	}
+	for range retries {
+		b.worker.Go(func() { b.run(q.retries, false, pressure, delay) })
 	}
 	return q
 }
@@ -117,17 +131,25 @@ func (b *wayrillBatcher) lookup(ctx context.Context, address string, secret [32]
 
 const wayrillBatchLimit = 512
 
-func (b *wayrillBatcher) run(queue <-chan *wayrillQueryEntry, firstPass bool, pressure *admissionStats) {
+func (b *wayrillBatcher) run(queue <-chan *wayrillQueryEntry, firstPass bool, pressure *admissionStats, delay time.Duration) {
+	var stream observerStream
+	defer stream.close()
+	idle := time.NewTimer(5 * time.Second)
+	defer idle.Stop()
 	queries := make([]*wayrillQueryEntry, 0, wayrillBatchLimit)
 	for b.ctx.Err() == nil {
 		select {
+		case <-idle.C:
+			stream.close()
+			continue
 		case first := <-queue:
 			queries = append(queries, first)
 		case <-b.ctx.Done():
 			return
 		}
-		if pressure != nil {
-			// Drain the existing TCP burst without adding a timer to a lone request.
+		// Interactive lookups drain any existing burst immediately. Only
+		// bulk UDP waits for more work to amortize an observer exchange.
+		if delay == 0 {
 		drain:
 			for len(queries) < cap(queries) {
 				select {
@@ -137,15 +159,8 @@ func (b *wayrillBatcher) run(queue <-chan *wayrillQueryEntry, firstPass bool, pr
 					break drain
 				}
 			}
-			var micros int64
-			for _, q := range queries {
-				micros += time.Since(q.queued).Microseconds()
-			}
-			count(pressure.waiting, -int64(len(queries)))
-			count(pressure.queued, int64(len(queries)))
-			count(pressure.waitMicros, micros)
 		} else {
-			timer := time.NewTimer(time.Millisecond)
+			timer := time.NewTimer(delay)
 		gather:
 			for len(queries) < cap(queries) {
 				select {
@@ -160,7 +175,20 @@ func (b *wayrillBatcher) run(queue <-chan *wayrillQueryEntry, firstPass bool, pr
 			}
 			timer.Stop()
 		}
-		b.exchange(queries, firstPass)
+		if pressure != nil {
+			var micros int64
+			for _, q := range queries {
+				micros += time.Since(q.queued).Microseconds()
+			}
+			count(pressure.waiting, -int64(len(queries)))
+			count(pressure.queued, int64(len(queries)))
+			count(pressure.waitMicros, micros)
+		}
+		b.exchange(&stream, queries, firstPass)
+		if stream.conn != nil {
+			// Retire before the helper's longer idle timeout.
+			idle.Reset(5 * time.Second)
+		}
 		for _, q := range queries {
 			close(q.reply)
 		}
@@ -169,17 +197,19 @@ func (b *wayrillBatcher) run(queue <-chan *wayrillQueryEntry, firstPass bool, pr
 	}
 }
 
-func (b *wayrillBatcher) exchange(queries []*wayrillQueryEntry, firstPass bool) {
+func (b *wayrillBatcher) exchange(stream *observerStream, queries []*wayrillQueryEntry, firstPass bool) {
 	first := queries[0]
 	request := struct {
 		UDP       [][4]any `json:"udp,omitempty"`
 		TCP       [][4]any `json:"tcp,omitempty"`
 		FirstPass bool     `json:"firstPass,omitempty"`
-	}{FirstPass: firstPass}
+		Reuse     bool     `json:"reuse"`
+	}{FirstPass: firstPass, Reuse: true}
 	tuples := &request.UDP
 	if first.query.Network == "tcp" {
 		tuples = &request.TCP
 	}
+	*tuples = make([][4]any, 0, len(queries))
 	active := make([]*wayrillQueryEntry, 0, len(queries))
 	for _, q := range queries {
 		if q.ctx.Err() == nil && q.address == first.address && q.secret == first.secret && q.query.Network == first.query.Network {
@@ -192,13 +222,11 @@ func (b *wayrillBatcher) exchange(queries []*wayrillQueryEntry, firstPass bool) 
 	}
 	// Close unanswered result channels on EOF or error. No failed query can
 	// acquire an unmatched identity, and valid results progress immediately.
-	_ = wayrillAttributionExchange(b.ctx, first.address, first.secret, request, func(reader *bufio.Reader, auth wayrillResponseAuthenticator) error {
-		for range active {
+	var reuse bool
+	_ = stream.exchange(b.ctx, first.address, first.secret, request, func(reader *bufio.Reader, auth wayrillResponseAuthenticator) error {
+		for i := range active {
 			var reply wayrillResult
 			if err := readWayrillIdentity(reader, auth, &reply); err != nil {
-				if err == io.EOF {
-					return nil
-				}
 				return err
 			}
 			if reply.Index == nil || *reply.Index < 0 || *reply.Index >= len(active) || active[*reply.Index] == nil {
@@ -207,9 +235,16 @@ func (b *wayrillBatcher) exchange(queries []*wayrillQueryEntry, firstPass bool) 
 			if (reply.Identity != nil) == reply.Pending || (reply.Pending && !firstPass) {
 				return fmt.Errorf("invalid TUN identity result")
 			}
+			if reply.Reuse && i != len(active)-1 {
+				return fmt.Errorf("premature TUN reuse grant")
+			}
+			reuse = reply.Reuse
 			active[*reply.Index].reply <- reply
 			active[*reply.Index] = nil
 		}
 		return nil
 	})
+	if !reuse {
+		stream.close()
+	}
 }

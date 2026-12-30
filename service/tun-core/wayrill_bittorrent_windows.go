@@ -123,7 +123,13 @@ func (h *peerHistory[K, V]) remember(key K, value V, until time.Time) {
 		return
 	}
 	if h.order.Len() >= peerLimit {
-		h.forget(h.order.Front().Value.(*peerHint[K, V]).key)
+		e := h.order.Front()
+		hint := e.Value.(*peerHint[K, V])
+		delete(h.entries, hint.key)
+		*hint = peerHint[K, V]{key, value, until}
+		h.order.MoveToBack(e)
+		h.entries[key] = e
+		return
 	}
 	h.entries[key] = h.order.PushBack(&peerHint[K, V]{key, value, until})
 }

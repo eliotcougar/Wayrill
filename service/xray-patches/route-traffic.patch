@@ -1,8 +1,40 @@
 diff --git a/app/dispatcher/default.go b/app/dispatcher/default.go
-index 8048187..e8b5603 100644
+index 8048187..3191a22 100644
 --- a/app/dispatcher/default.go
 +++ b/app/dispatcher/default.go
-@@ -444,6 +444,7 @@ func (d *DefaultDispatcher) routedDispatch(ctx context.Context, link *transport.
+@@ -27,6 +27,7 @@ import (
+ var errSniffingTimeout = errors.New("timeout on sniffing")
+ 
+ type cachedReader struct {
++	meter buf.WayrillMeter
+ 	sync.Mutex
+ 	reader buf.TimeoutReader // *pipe.Reader or *buf.TimeoutWrapperReader
+ 	cache  buf.MultiBuffer
+@@ -65,19 +66,19 @@ func (r *cachedReader) readInternal() buf.MultiBuffer {
+ func (r *cachedReader) ReadMultiBuffer() (buf.MultiBuffer, error) {
+ 	mb := r.readInternal()
+ 	if mb != nil {
+-		return mb, nil
++		return r.meter.Account(mb, nil)
+ 	}
+ 
+-	return r.reader.ReadMultiBuffer()
++	return r.meter.Account(r.reader.ReadMultiBuffer())
+ }
+ 
+ func (r *cachedReader) ReadMultiBufferTimeout(timeout time.Duration) (buf.MultiBuffer, error) {
+ 	mb := r.readInternal()
+ 	if mb != nil {
+-		return mb, nil
++		return r.meter.Account(mb, nil)
+ 	}
+ 
+-	return r.reader.ReadMultiBufferTimeout(timeout)
++	return r.meter.Account(r.reader.ReadMultiBufferTimeout(timeout))
+ }
+ 
+ func (r *cachedReader) Interrupt() {
+@@ -444,6 +445,7 @@ func (d *DefaultDispatcher) routedDispatch(ctx context.Context, link *transport.
  
  	var handler outbound.Handler
  	var wayrillRule string
@@ -10,7 +42,7 @@ index 8048187..e8b5603 100644
  
  	routingLink := routing_session.AsRoutingContext(ctx)
  	inTag := routingLink.GetInboundTag()
-@@ -466,6 +467,11 @@ func (d *DefaultDispatcher) routedDispatch(ctx context.Context, link *transport.
+@@ -466,6 +468,11 @@ func (d *DefaultDispatcher) routedDispatch(ctx context.Context, link *transport.
  			if h := d.ohm.GetHandler(outTag); h != nil {
  				isPickRoute = 2
  				wayrillRule = route.GetRuleTag()
@@ -22,7 +54,7 @@ index 8048187..e8b5603 100644
  				if route.GetRuleTag() == "" {
  					errors.LogInfo(ctx, "taking detour [", outTag, "] for [", destination, "]")
  				} else {
-@@ -500,6 +506,16 @@ func (d *DefaultDispatcher) routedDispatch(ctx context.Context, link *transport.
+@@ -500,6 +507,16 @@ func (d *DefaultDispatcher) routedDispatch(ctx context.Context, link *transport.
  	ob.Tag = handler.Tag()
  	if isPickRoute == 0 || wayrillRule != "" {
  		reportDecision(ctx, wayrillRule, ob.Tag, destination)
@@ -41,10 +73,10 @@ index 8048187..e8b5603 100644
  		if tag := handler.Tag(); tag != "" {
 diff --git a/app/dispatcher/wayrill_traffic.go b/app/dispatcher/wayrill_traffic.go
 new file mode 100644
-index 0000000..b79a7e6
+index 0000000..676c2f9
 --- /dev/null
 +++ b/app/dispatcher/wayrill_traffic.go
-@@ -0,0 +1,59 @@
+@@ -0,0 +1,61 @@
 +package dispatcher
 +
 +import (
@@ -64,29 +96,31 @@ index 0000000..b79a7e6
 +	switch reader := link.Reader.(type) {
 +	case *pipe.Reader:
 +		link.Reader = reader.WithWayrillMeter(&meter.Upload)
++	case *cachedReader:
++		reader.meter.Attach(&meter.Upload)
 +	case buf.TimeoutReader:
-+		link.Reader = &routeReader{reader, &meter.Upload}
++		wrapped := &routeReader{TimeoutReader: reader}
++		wrapped.meter.Attach(&meter.Upload)
++		link.Reader = wrapped
 +	}
-+	link.Writer = &routeWriter{link.Writer, &meter.Download}
++	// TUN already measures writes and may discard individual UDP replies.
++	// Let it account only for the bytes actually delivered to the adapter.
++	if sink, ok := link.Writer.(interface{ SetWayrillDownload(*atomic.Uint64) bool }); !ok || !sink.SetWayrillDownload(&meter.Download) {
++		link.Writer = &routeWriter{link.Writer, &meter.Download}
++	}
 +}
 +
 +type routeReader struct {
 +	buf.TimeoutReader
-+	bytes *atomic.Uint64
++	meter buf.WayrillMeter
 +}
 +
 +func (r *routeReader) Interrupt() { common.Interrupt(r.TimeoutReader) }
-+func (r *routeReader) account(mb buf.MultiBuffer, err error) (buf.MultiBuffer, error) {
-+	if len(mb) > 0 {
-+		r.bytes.Add(uint64(mb.Len()))
-+	}
-+	return mb, err
-+}
 +func (r *routeReader) ReadMultiBuffer() (buf.MultiBuffer, error) {
-+	return r.account(r.TimeoutReader.ReadMultiBuffer())
++	return r.meter.Account(r.TimeoutReader.ReadMultiBuffer())
 +}
 +func (r *routeReader) ReadMultiBufferTimeout(d time.Duration) (buf.MultiBuffer, error) {
-+	return r.account(r.TimeoutReader.ReadMultiBufferTimeout(d))
++	return r.meter.Account(r.TimeoutReader.ReadMultiBufferTimeout(d))
 +}
 +
 +type routeWriter struct {
@@ -106,10 +140,10 @@ index 0000000..b79a7e6
 +}
 diff --git a/app/dispatcher/wayrill_traffic_test.go b/app/dispatcher/wayrill_traffic_test.go
 new file mode 100644
-index 0000000..938a43b
+index 0000000..0312b9b
 --- /dev/null
 +++ b/app/dispatcher/wayrill_traffic_test.go
-@@ -0,0 +1,69 @@
+@@ -0,0 +1,73 @@
 +package dispatcher
 +
 +import (
@@ -145,8 +179,10 @@ index 0000000..938a43b
 +			prefix.Release()
 +			link.Reader = cache
 +		}
-+		var meter routing.WayrillTraffic
++		var meter, redispatched routing.WayrillTraffic
 +		measureWayrillLink(link, &meter)
++		// A Loopback redispatch without another sniff uses this same reader.
++		measureWayrillLink(link, &redispatched)
 +		if _, piped := link.Reader.(*pipe.Reader); piped == sniff {
 +			t.Fatal("mux reader identity changed")
 +		}
@@ -174,8 +210,10 @@ index 0000000..938a43b
 +			t.Fatal("writer did not close")
 +		}
 +		common.Interrupt(link.Reader)
-+		if meter.Upload.Load() != 202 || meter.Download.Load() != 17 {
-+			t.Fatal("wrong payload counts")
++		for _, m := range []*routing.WayrillTraffic{&meter, &redispatched} {
++			if m.Upload.Load() != 202 || m.Download.Load() != 17 {
++				t.Fatal("wrong payload counts")
++			}
 +		}
 +	}
 +}
@@ -329,6 +367,48 @@ index 0000000..cd51699
 +		t.Fatal(rows)
 +	}
 +}
+diff --git a/common/buf/wayrill_meter.go b/common/buf/wayrill_meter.go
+new file mode 100644
+index 0000000..d1af9ca
+--- /dev/null
++++ b/common/buf/wayrill_meter.go
+@@ -0,0 +1,36 @@
++package buf
++
++import "sync/atomic"
++
++// A link may be dispatched again by Loopback. Charge both decisions without
++// replacing the first one. The ordinary single-hop case needs no allocation.
++// Attach is only called before dispatch, never concurrently with I/O.
++type WayrillMeter struct {
++	counter *atomic.Uint64
++	outer   *WayrillMeter
++}
++
++func (m *WayrillMeter) Attach(counter *atomic.Uint64) {
++	if m.counter != nil {
++		outer := *m
++		m.outer = &outer
++	}
++	m.counter = counter
++}
++
++func (m *WayrillMeter) Record(n int) {
++	if n <= 0 || m.counter == nil {
++		return
++	}
++	m.counter.Add(uint64(n))
++	for o := m.outer; o != nil; o = o.outer {
++		o.counter.Add(uint64(n))
++	}
++}
++
++func (m *WayrillMeter) Account(mb MultiBuffer, err error) (MultiBuffer, error) {
++	if m.counter != nil && len(mb) > 0 {
++		m.Record(int(mb.Len()))
++	}
++	return mb, err
++}
 diff --git a/features/routing/wayrill_traffic.go b/features/routing/wayrill_traffic.go
 new file mode 100644
 index 0000000..8d48806
@@ -345,7 +425,7 @@ index 0000000..8d48806
 +	Upload, Download atomic.Uint64
 +}
 diff --git a/transport/pipe/reader.go b/transport/pipe/reader.go
-index 13d6ee2..9b91e17 100644
+index 13d6ee2..e8521bf 100644
 --- a/transport/pipe/reader.go
 +++ b/transport/pipe/reader.go
 @@ -1,6 +1,7 @@
@@ -356,48 +436,44 @@ index 13d6ee2..9b91e17 100644
  	"time"
  
  	"github.com/xtls/xray-core/common/buf"
-@@ -9,12 +10,24 @@ import (
+@@ -9,12 +10,20 @@ import (
  
  // Reader is a buf.Reader that reads content from a pipe.
  type Reader struct {
 -	pipe *pipe
-+	pipe    *pipe
-+	wayrill *atomic.Uint64
++	pipe  *pipe
++	meter buf.WayrillMeter
 +}
 +
 +// Mux and reverse dispatch depend on the concrete *pipe.Reader type.
 +func (r *Reader) WithWayrillMeter(counter *atomic.Uint64) *Reader {
-+	return &Reader{pipe: r.pipe, wayrill: counter}
-+}
-+func (r *Reader) account(mb buf.MultiBuffer, err error) (buf.MultiBuffer, error) {
-+	if r.wayrill != nil && len(mb) > 0 {
-+		r.wayrill.Add(uint64(mb.Len()))
-+	}
-+	return mb, err
++	next := &Reader{pipe: r.pipe, meter: r.meter}
++	next.meter.Attach(counter)
++	return next
  }
  
  // ReadMultiBuffer implements buf.Reader.
  func (r *Reader) ReadMultiBuffer() (buf.MultiBuffer, error) {
 -	return r.pipe.readMultiBuffer(nil)
-+	return r.account(r.pipe.readMultiBuffer(nil))
++	return r.meter.Account(r.pipe.readMultiBuffer(nil))
  }
  
  // ReadMultiBufferUntil stops this read without closing or draining the pipe.
-@@ -26,7 +39,7 @@ func (r *Reader) ReadMultiBufferUntil(stop <-chan struct{}) (buf.MultiBuffer, er
+@@ -26,7 +35,7 @@ func (r *Reader) ReadMultiBufferUntil(stop <-chan struct{}) (buf.MultiBuffer, er
  		r.pipe.readSignal.Signal()
  	default:
  	}
 -	return packets, err
-+	return r.account(packets, err)
++	return r.meter.Account(packets, err)
  }
  
  // Detach makes the handoff atomic with dequeue. A previously dequeued buffer
-@@ -39,7 +52,7 @@ func (r *Reader) Detach(stop *done.Instance) {
+@@ -39,7 +48,7 @@ func (r *Reader) Detach(stop *done.Instance) {
  
  // ReadMultiBufferTimeout reads content from a pipe within the given duration, or returns buf.ErrTimeout otherwise.
  func (r *Reader) ReadMultiBufferTimeout(d time.Duration) (buf.MultiBuffer, error) {
 -	return r.pipe.ReadMultiBufferTimeout(d)
-+	return r.account(r.pipe.ReadMultiBufferTimeout(d))
++	return r.meter.Account(r.pipe.ReadMultiBufferTimeout(d))
  }
  
  // Interrupt implements common.Interruptible.

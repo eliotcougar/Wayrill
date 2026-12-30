@@ -1,3 +1,119 @@
+diff --git a/common/buf/buffer.go b/common/buf/buffer.go
+index 6c6d69a..113d84d 100644
+--- a/common/buf/buffer.go
++++ b/common/buf/buffer.go
+@@ -2,6 +2,7 @@ package buf
+ 
+ import (
+ 	"io"
++	"sync"
+ 
+ 	"github.com/xtls/xray-core/common/bytespool"
+ 	"github.com/xtls/xray-core/common/errors"
+@@ -24,6 +25,7 @@ const (
+ 	managed ownership = iota
+ 	unmanaged
+ 	bytespools
++	datagram
+ )
+ 
+ // Buffer is a recyclable allocation of a byte array. Buffer.Release() recycles
+@@ -92,6 +94,24 @@ func StackNew() Buffer {
+ 	}
+ }
+ 
++// Keep the usual 2 KiB minimum capacity and queue charge. Pooling pointers
++// avoids boxing a slice on every release. Only the backing array is reused.
++const datagramSize = 2048
++
++var datagrams = sync.Pool{New: func() any { return new([datagramSize]byte) }}
++
++// NewDatagram copies a packet that can outlive its input frame.
++func NewDatagram(payload []byte) *Buffer {
++	if len(payload) > datagramSize {
++		b := NewWithSize(int32(len(payload)))
++		b.Write(payload)
++		return b
++	}
++	p := datagrams.Get().(*[datagramSize]byte)
++	n := copy(p[:], payload)
++	return &Buffer{v: p[:], end: int32(n), ownership: datagram}
++}
++
+ // NewWithSize creates a Buffer with 0 length and capacity with at least the given size, bytespool's.
+ func NewWithSize(size int32) *Buffer {
+ 	return &Buffer{
+@@ -115,6 +135,8 @@ func (b *Buffer) Release() {
+ 		if cap(p) == Size {
+ 			pool.Put(p)
+ 		}
++	case datagram:
++		datagrams.Put((*[datagramSize]byte)(p))
+ 	case bytespools:
+ 		bytespool.Free(p)
+ 	}
+diff --git a/proxy/tun/tun.go b/proxy/tun/tun.go
+index fd6777e..527432b 100644
+--- a/proxy/tun/tun.go
++++ b/proxy/tun/tun.go
+@@ -9,7 +9,8 @@ type Tun interface {
+ 	Close() error
+ 	Name() (string, error)
+ 	Index() (int, error)
+-	// ReadPacket waits for a packet, reads it into b and returns it
++	// ReadPacket waits for a packet, using b as scratch. The returned packet
++	// is valid until the next read. Keep a copy for asynchronous use.
+ 	ReadPacket(b []byte) ([]byte, error)
+ 	// WritePacket writes a packet that is in two parts, the second of which may be empty
+ 	WritePacket(header, payload []byte) error
+diff --git a/common/net/address.go b/common/net/address.go
+index 1567e4d..b199e28 100644
+--- a/common/net/address.go
++++ b/common/net/address.go
+@@ -4,6 +4,7 @@ import (
+ 	"bytes"
+ 	"context"
+ 	"net"
++	"net/netip"
+ 	"strings"
+ 
+ 	"github.com/xtls/xray-core/common/errors"
+@@ -120,6 +121,35 @@ func IPAddress(ip []byte) Address {
+ 	}
+ }
+ 
++// AddressFromIP keeps the same canonical representation as IPAddress
++// without allocating a temporary byte slice for a packet address.
++func AddressFromIP(ip netip.Addr) Address {
++	ip = ip.Unmap()
++	if ip.Is4() {
++		return ipv4Address(ip.As4())
++	}
++	if ip.Is6() {
++		return ipv6Address(ip.As16())
++	}
++	return nil
++}
++
++// IPFromAddress returns the address value without an intermediate net.IP.
++func IPFromAddress(address Address) netip.Addr {
++	switch ip := address.(type) {
++	case ipv4Address:
++		return netip.AddrFrom4(ip)
++	case ipv6Address:
++		return netip.AddrFrom16(ip)
++	default:
++		if address == nil || !address.Family().IsIP() {
++			return netip.Addr{}
++		}
++		a, _ := netip.AddrFromSlice(address.IP())
++		return a
++	}
++}
++
+ // DomainAddress creates an Address with given domain.
+ // This is an internal function that forcibly converts a string to domain.
+ // It's mainly used in test files and mux.
 diff --git a/app/dispatcher/default.go b/app/dispatcher/default.go
 index 879d922..5aad14e 100644
 --- a/app/dispatcher/default.go
@@ -10,9 +126,9 @@ index 879d922..5aad14e 100644
  	"github.com/xtls/xray-core/core"
  	"github.com/xtls/xray-core/features/dns"
  	"github.com/xtls/xray-core/features/outbound"
-@@ -28,11 +29,20 @@ var errSniffingTimeout = errors.New("timeout on sniffing")
- 
+@@ -29,11 +30,20 @@
  type cachedReader struct {
+ 	meter buf.WayrillMeter
  	sync.Mutex
 -	reader buf.TimeoutReader // *pipe.Reader or *buf.TimeoutWrapperReader
 -	cache  buf.MultiBuffer
@@ -265,10 +381,10 @@ diff --git a/proxy/tun/handler.go b/proxy/tun/handler.go
  		writer = &tunUDPStatsWriter{writer: writer, counter: t.downlinkCounter}
  	}
 diff --git a/proxy/tun/stack.go b/proxy/tun/stack.go
-index b6314bf..f6aa31c 100644
+index 5a071b3..8f92df8 100644
 --- a/proxy/tun/stack.go
 +++ b/proxy/tun/stack.go
-@@ -121,6 +121,7 @@ func NewStack(ctx context.Context, options StackOptions, handler ConnectionHandl
+@@ -122,6 +122,7 @@ func NewStack(ctx context.Context, options StackOptions, handler ConnectionHandl
  	}
  	if owner, ok := handler.(*Handler); ok {
  		s.icmp = newWayrillICMP(ctx, owner)
@@ -276,7 +392,7 @@ index b6314bf..f6aa31c 100644
  	}
  	return s, nil
  }
-@@ -133,6 +134,9 @@ func (s *stack) Start() error {
+@@ -134,6 +135,9 @@ func (s *stack) Start() error {
  
  // Close is called by Handler to shut down the stack
  func (s *stack) Close() error {
@@ -286,6 +402,38 @@ index b6314bf..f6aa31c 100644
  	if s.icmp != nil {
  		s.icmp.close()
  	}
+@@ -422,20 +426,24 @@ func (s *stack) handleUDP(p packet) {
+ 		}
+ 	}
+ 	// the packet waits for its reader, longer than read keeps it
+-	b := buf.NewWithSize(int32(size - udpHeaderSize))
+-	b.Write(u[udpHeaderSize:size])
+-	src := net.UDPDestination(net.IPAddress(p.src.AsSlice()), net.Port(binary.BigEndian.Uint16(u)))
++	b := buf.NewDatagram(u[udpHeaderSize:size])
++	src := net.UDPDestination(net.AddressFromIP(p.src), net.Port(binary.BigEndian.Uint16(u)))
+ 	if socket == nil {
+-		s.udp.HandlePacket(src, net.UDPDestination(net.IPAddress(p.dst.AsSlice()), net.Port(binary.BigEndian.Uint16(u[2:]))), b)
+-	} else if b.UDP = &src; !socket.queue.push(b) {
++		s.udp.HandlePacket(src, net.UDPDestination(net.AddressFromIP(p.dst), net.Port(binary.BigEndian.Uint16(u[2:]))), b)
++		return
++	}
++	// Only a socket opened by the stack retains the source pointer.
++	from := src
++	b.UDP = &from
++	if !socket.queue.push(b) {
+ 		b.Release()
+ 	}
+ }
+ 
+ // writeUDP writes a packet with the payload from src to dst to the tun
+ func (s *stack) writeUDP(payload []byte, src net.Destination, dst net.Destination) error {
+-	srcIP, _ := netip.AddrFromSlice(src.Address.IP())
+-	dstIP, _ := netip.AddrFromSlice(dst.Address.IP())
++	srcIP := net.IPFromAddress(src.Address)
++	dstIP := net.IPFromAddress(dst.Address)
+ 	return s.sendUDP(payload, netip.AddrPortFrom(srcIP, uint16(src.Port)), netip.AddrPortFrom(dstIP, uint16(dst.Port)))
+ }
+ 
 diff --git a/proxy/tun/udp_fullcone.go b/proxy/tun/udp_fullcone.go
 index 6a71f4b..6af95c9 100644
 --- a/proxy/tun/udp_fullcone.go
@@ -433,23 +581,33 @@ index 6a71f4b..6af95c9 100644
  	defer q.mu.Unlock()
 diff --git a/transport/internet/wayrill_datagram_windows.go b/transport/internet/wayrill_datagram_windows.go
 new file mode 100644
-index 0000000..2b431d3
+index 0000000..7cfebb9
 --- /dev/null
 +++ b/transport/internet/wayrill_datagram_windows.go
-@@ -0,0 +1,30 @@
+@@ -0,0 +1,69 @@
 +package internet
 +
-+import "net"
++import (
++	"net"
++	"net/netip"
 +
-+// WaitForDirectDatagram parks the sole reader of a Direct UDP socket before
-+// it borrows a full-size receive buffer. Other transports retain their own
-+// ReadFrom semantics, including any internally buffered data.
-+func WaitForDirectDatagram(conn net.PacketConn) error {
++	xnet "github.com/xtls/xray-core/common/net"
++)
++
++// Only the Direct IPv6 guard passes through every read unchanged. Other
++// transports can transform or buffer datagrams and must use their own I/O.
++func directUDPSocket(conn net.PacketConn) *net.UDPConn {
 +	if guarded, ok := conn.(*directIPv6PacketConn); ok {
 +		conn = guarded.PacketConn
 +	}
-+	udp, ok := conn.(*net.UDPConn)
-+	if !ok {
++	udp, _ := conn.(*net.UDPConn)
++	return udp
++}
++
++// WaitForDirectDatagram parks the sole reader before borrowing a full buffer.
++func WaitForDirectDatagram(conn net.PacketConn) error {
++	udp := directUDPSocket(conn)
++	if udp == nil {
 +		return nil
 +	}
 +	raw, err := udp.SyscallConn()
@@ -467,11 +625,40 @@ index 0000000..2b431d3
 +		return false
 +	})
 +}
++
++func ReadDirectDatagram(conn net.PacketConn, raw []byte) (int, netip.AddrPort, error) {
++	if udp := directUDPSocket(conn); udp != nil {
++		return udp.ReadFromUDPAddrPort(raw)
++	}
++	n, from, err := conn.ReadFrom(raw)
++	if err != nil {
++		return 0, netip.AddrPort{}, err
++	}
++	peer, ok := from.(*net.UDPAddr)
++	if !ok || peer == nil || !peer.AddrPort().IsValid() {
++		return 0, netip.AddrPort{}, net.InvalidAddrError("missing UDP sender")
++	}
++	return n, peer.AddrPort(), nil
++}
++
++// IPv6 sends always pass through the route guard, even on dual-stack sockets.
++func WriteDirectDatagram(conn net.PacketConn, data []byte, dst xnet.Destination) (int, error) {
++	if dst.Network == xnet.Network_UDP && dst.Address.Family().IsIPv4() {
++		ip := xnet.IPFromAddress(dst.Address)
++		if udp := directUDPSocket(conn); udp != nil && ip.Is4() {
++			return udp.WriteToUDPAddrPort(data, netip.AddrPortFrom(ip, uint16(dst.Port)))
++		}
++	}
++	if addr := dst.RawNetAddr(); addr != nil {
++		return conn.WriteTo(data, addr)
++	}
++	return 0, nil
++}
 diff --git a/proxy/freedom/freedom.go b/proxy/freedom/freedom.go
-index 8aaa5d2..9d9ef9a 100644
+index 4146e92..931e656 100644
 --- a/proxy/freedom/freedom.go
 +++ b/proxy/freedom/freedom.go
-@@ -557,55 +557,66 @@ var (
+@@ -549,55 +549,64 @@ var (
  const wsaMessageTooLong syscall.Errno = 10040 // WSAEMSGSIZE
  
  func (r *PacketReader) ReadMultiBuffer() (buf.MultiBuffer, error) {
@@ -522,7 +709,7 @@ index 8aaa5d2..9d9ef9a 100644
 +		defer udpLimitedReads.Put(b)
 +		raw = b[:]
 +	}
-+	n, d, err := r.PacketConnWrapper.ReadFrom(raw)
++	n, peer, err := internet.ReadDirectDatagram(r.PacketConn, raw)
 +	if err != nil {
 +		if runtime.GOOS == "windows" && stderrors.Is(err, wsaMessageTooLong) {
 +			return nil, nil
@@ -536,13 +723,11 @@ index 8aaa5d2..9d9ef9a 100644
 +	if !r.fullDatagrams && n > buf.Size {
 +		return nil, nil
 +	}
-+	udpAddr := d.(*net.UDPAddr)
-+	sourceAddr := net.IPAddress(udpAddr.IP)
-+	if rule := r.Handler.matchFinalRule(net.Network_UDP, sourceAddr, net.Port(udpAddr.Port), r.DefaultRule); rule != nil && rule.action == RuleAction_Block {
++	sourceAddr := net.AddressFromIP(peer.Addr())
++	if rule := r.Handler.matchFinalRule(net.Network_UDP, sourceAddr, net.Port(peer.Port()), r.DefaultRule); rule != nil && rule.action == RuleAction_Block {
 +		return nil, nil
 +	}
-+	b := buf.NewWithSize(int32(n))
-+	b.Write(raw[:n])
++	b := buf.NewDatagram(raw[:n])
  
 -		// if udp dest addr is changed, we are unable to get the correct src addr
 -		// so we don't attach src info to udp packet, break cone behavior, assuming the dial dest is the expected scr addr
@@ -565,7 +750,7 @@ index 8aaa5d2..9d9ef9a 100644
 -			r.Counter.Add(int64(n))
 +		b.UDP = &net.Destination{
 +			Address: sourceAddr,
-+			Port:    net.Port(udpAddr.Port),
++			Port:    net.Port(peer.Port()),
 +			Network: net.Network_UDP,
  		}
 -		return buf.MultiBuffer{b}, nil
@@ -577,12 +762,26 @@ index 8aaa5d2..9d9ef9a 100644
  }
  
  // DialDest means the dial target used in the dialer when creating conn
+@@ -698,12 +707,7 @@ func (w *PacketWriter) WriteMultiBuffer(mb buf.MultiBuffer) error {
+ 				b.Release()
+ 				continue
+ 			}
+-			destAddr := b.UDP.RawNetAddr()
+-			if destAddr == nil {
+-				b.Release()
+-				continue
+-			}
+-			n, err = w.PacketConnWrapper.WriteTo(b.Bytes(), destAddr)
++			n, err = internet.WriteDirectDatagram(w.PacketConn, b.Bytes(), *b.UDP)
+ 		} else {
+ 			n, err = w.PacketConnWrapper.Write(b.Bytes())
+ 		}
 diff --git a/proxy/freedom/wayrill_datagram_windows_test.go b/proxy/freedom/wayrill_datagram_windows_test.go
 new file mode 100644
-index 0000000..62decf7
+index 0000000..dc51279
 --- /dev/null
 +++ b/proxy/freedom/wayrill_datagram_windows_test.go
-@@ -0,0 +1,61 @@
+@@ -0,0 +1,65 @@
 +package freedom
 +
 +import (
@@ -614,12 +813,16 @@ index 0000000..62decf7
 +	r.fullDatagrams = true
 +	rx.SetReadDeadline(time.Now().Add(20 * time.Millisecond))
 +	if _, err := r.ReadMultiBuffer(); !errors.Is(err, os.ErrDeadlineExceeded) {
-+		t.Fatalf("idle receive: %v", err)
++		t.Fatalf("receive deadline: %v", err)
 +	}
++	target := xnet.DestinationFromAddr(rx.LocalAddr())
++	w := NewPacketWriter(&xnet.PacketConnWrapper{PacketConn: tx, Dest: rx.LocalAddr()}, &Handler{}, nil, xnet.Destination{}, target, nil)
 +	rx.SetReadDeadline(time.Now().Add(3 * time.Second))
 +	for _, size := range []int{0, 1, 65507, 17} {
 +		payload := bytes.Repeat([]byte{0x42}, size)
-+		if _, err := tx.WriteTo(payload, rx.LocalAddr()); err != nil {
++		packet := buf.FromBytes(payload)
++		packet.UDP = &target
++		if err := w.WriteMultiBuffer(buf.MultiBuffer{packet}); err != nil {
 +			t.Fatal(err)
 +		}
 +		packets, err := r.ReadMultiBuffer()

@@ -22,13 +22,14 @@ import (
 // One private pipe in each direction per adapter session. Handles come only
 // from the service's process creation allowlist, never from a graph.
 type packetDevice struct {
-	name    string
-	rx, tx  *os.File
-	reader  *bufio.Reader
-	config  *Config
-	stopDNS func()
-	mu      sync.Mutex
-	frame   [2 + 65535]byte
+	name     string
+	rx, tx   *os.File
+	reader   *bufio.Reader
+	borrowed int
+	config   *Config
+	stopDNS  func()
+	mu       sync.Mutex
+	frame    [2 + 65535]byte
 }
 
 func sharedInbound(tag string) bool {
@@ -161,20 +162,38 @@ func (d *packetDevice) Close() error {
 	}
 	return errors.Join(d.rx.Close(), d.tx.Close())
 }
+
+// ReadPacket lends one complete frame to the synchronous consumer. The next
+// read releases that view. Split frames use the caller's scratch space.
 func (d *packetDevice) ReadPacket(b []byte) ([]byte, error) {
 	// The service assigns fixed pipe names. Preserve the underlying error so
 	// the adapter can still distinguish a retiring router from device failure.
-	if _, err := io.ReadFull(d.reader, b[:2]); err != nil {
+	if d.borrowed != 0 {
+		// Discarding now keeps the previous Peek valid throughout delivery.
+		d.reader.Discard(d.borrowed)
+		d.borrowed = 0
+	}
+	prefix, err := d.reader.Peek(2)
+	if err != nil {
+		if len(prefix) > 0 && err == io.EOF {
+			err = io.ErrUnexpectedEOF
+		}
 		return nil, fmt.Errorf("%s frame header: %w", d.rx.Name(), err)
 	}
-	n := int(binary.BigEndian.Uint16(b))
+	n := int(binary.BigEndian.Uint16(prefix))
 	if n < ipv4HeaderSize || n > len(b) {
 		return nil, fmt.Errorf("%s invalid TUN frame length %d", d.rx.Name(), n)
 	}
+	if n+2 <= d.reader.Buffered() {
+		d.borrowed = n + 2
+		p, _ := d.reader.Peek(n + 2)
+		return p[2 : n+2 : n+2], nil
+	}
+	d.reader.Discard(2)
 	if _, err := io.ReadFull(d.reader, b[:n]); err != nil {
 		return nil, fmt.Errorf("%s frame payload: %w", d.rx.Name(), err)
 	}
-	return b[:n], nil
+	return b[:n:n], nil
 }
 func (d *packetDevice) WritePacket(header, payload []byte) error {
 	n := len(header) + len(payload)
@@ -187,6 +206,38 @@ func (d *packetDevice) WritePacket(header, payload []byte) error {
 	copy(d.frame[2:], header)
 	copy(d.frame[2+len(header):], payload)
 	_, err := d.tx.Write(d.frame[:2+n])
+	return err
+}
+
+func tcpBurstLimit(mss int) int {
+	return max(mss, min(8*mss, 16<<10))
+}
+
+// Send only contiguous bytes already admitted by the TCP window. Bound
+// both the bytes and segment count per pipe write so another flow can
+// proceed between bursts. Each frame still goes through reply validation.
+func (d *packetDevice) writeTCPBurst(header, payload []byte, ipSize, mss int) error {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	frames := d.frame[:0]
+	seq := binary.BigEndian.Uint32(header[ipSize+4:])
+	for len(payload) > 0 {
+		n := min(len(payload), mss)
+		frames = binary.BigEndian.AppendUint16(frames, uint16(len(header)+n))
+		start := len(frames)
+		frames = append(frames, header...)
+		ip, tcp := frames[start:start+ipSize], frames[start+ipSize:]
+		binary.BigEndian.PutUint32(tcp[4:], seq)
+		if n < len(payload) {
+			tcp[13] &^= tcpPsh
+		}
+		setIPLength(ip, len(header)+n)
+		binary.BigEndian.PutUint16(tcp[16:], transportChecksum(ip, protoTCP, tcp, payload[:n]))
+		frames = append(frames, payload[:n]...)
+		payload = payload[n:]
+		seq += uint32(n)
+	}
+	_, err := d.tx.Write(frames)
 	return err
 }
 

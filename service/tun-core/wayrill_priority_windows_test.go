@@ -19,16 +19,21 @@ import (
 
 func TestWayrillPriorityMatchesVerifiedBitsBeforePorts(t *testing.T) {
 	highBit, lowBit := 5, 0
-	p := trafficPriority{Rules: priorityPolicy{High: priorityClass{&highBit, [][2]uint16{{443, 443}}}, Background: priorityClass{&lowBit, [][2]uint16{{8000, 8099}}}, Sharing: "high"}, Ambiguous: "ff"}
+	p := trafficPriority{Rules: priorityPolicy{
+		High:       priorityClass{&highBit, [][2]uint16{{443, 443}, {8099, 8101}}},
+		Background: priorityClass{&lowBit, [][2]uint16{{8000, 8099}, {65534, 65535}}},
+		Sharing:    "high",
+	}, Ambiguous: "ff"}
 	for _, tc := range []struct {
 		shared bool
 		email  string
 		port   uint16
 		want   priorityLevel
 	}{
-		{false, "wr-20-auth", 8099, high}, {false, "wr-01-auth", 443, background},
+		{false, "wr-20-auth", 8098, high}, {false, "wr-01-auth", 443, background},
 		{false, "wr-21-auth", 80, high}, {true, "wr-ics6", 8000, high}, {true, "", 8000, high},
 		{false, "wr-ff-auth", 80, normal}, {false, "wr-nat", 8000, background}, {false, "", 443, high},
+		{false, "", 8099, high}, {false, "", 8102, normal}, {false, "", 65535, background},
 	} {
 		if got := p.level(tc.shared, tc.email, tc.port); got != tc.want {
 			t.Errorf("%+v: got %d", tc, got)
@@ -199,28 +204,40 @@ func TestWayrillBackgroundDialPressure(t *testing.T) {
 	if peer.WayrillTrackDial == nil || start(&shared, true).WayrillTrackDial != nil {
 		t.Fatal("background port rule did not respect the ICS priority")
 	}
+	rejected := new(stats.Counter)
+	host.pressure.classes[background].full = rejected
 	oldest, finish := peer.WayrillTrackDial(t.Context())
-	for i := 1; i < backgroundDialLimit; i++ {
+	_, second := peer.WayrillTrackDial(t.Context())
+	for i := 2; i < backgroundDialLimit; i++ {
 		_, done := peer.WayrillTrackDial(t.Context())
-		defer done()
+		defer done(nil)
 	}
 	// A cancelled caller must not evict a live attempt.
 	cancelled, cancel := context.WithCancel(t.Context())
 	cancel()
 	_, done := peer.WayrillTrackDial(cancelled)
-	done()
+	done(nil)
 	if oldest.Err() != nil {
 		t.Fatal("retired a connect before reaching the limit")
 	}
 	// Saturation crosses adapters. Finishing the evicted attempt must not
 	// remove its replacement, and neither operation cancels the parent.
 	next, release := shared.trackDial(t.Context())
-	finish()
+	finish(nil)
 	if oldest.Err() == nil || next.Err() != nil || t.Context().Err() != nil || p.dials.active.Len() != backgroundDialLimit {
 		t.Fatal("incorrect connect retirement")
 	}
-	release()
-	if p.dials.active.Len() != backgroundDialLimit-1 {
+	if rejected.Value() != 0 {
+		t.Fatal("successful dial counted as rejected")
+	}
+	_, third := shared.trackDial(t.Context())
+	second(context.Canceled)
+	if rejected.Value() != 1 {
+		t.Fatal("cancelled dial not counted once")
+	}
+	third(nil)
+	release(nil)
+	if p.dials.active.Len() != backgroundDialLimit-2 {
 		t.Fatal("completed dial retained a slot")
 	}
 }
@@ -232,7 +249,7 @@ func TestWayrillPortPressure(t *testing.T) {
 	p.Rules.Sharing = "high"
 	m := wayrillAttribution{priority: p}
 	now := time.Now()
-	p.dials.ports = portPressure{sampled: now, used: dynamicPorts * 3 / 4}
+	p.dials.ports.observe(now, dynamicPorts*3/4, dynamicPorts/2)
 	if !p.dials.allowStart(now) || p.dials.allowStart(now) || !p.dials.allowStart(now.Add(time.Second)) {
 		t.Fatal("severe port pressure must slow new background attempts without stopping them")
 	}
@@ -243,10 +260,10 @@ func TestWayrillPortPressure(t *testing.T) {
 	}
 	lease.finish()
 	oldest, done := m.trackDial(t.Context())
-	defer done()
+	defer done(nil)
 	for range backgroundDialLimit / 4 {
 		_, done := m.trackDial(t.Context())
-		defer done()
+		defer done(nil)
 	}
 	if oldest.Err() == nil {
 		t.Fatal("pressure did not reclaim pending dials")
@@ -254,6 +271,33 @@ func TestWayrillPortPressure(t *testing.T) {
 	p.dials.ports.sampled = now.Add(-time.Minute)
 	if !p.dials.allowStart(now) || !p.dials.allowStart(now) {
 		t.Fatal("stale pressure throttled new starts")
+	}
+}
+
+func TestWayrillCoolingPortsKeepBoundedBurst(t *testing.T) {
+	var ports portInventory
+	for i := 0; i < dynamicPorts*3/4; i++ {
+		ports.add(uint16(49152+i), 11)
+	}
+	ports.add(49152, 5)
+	if ports.live.count() != 1 || ports.used.count() != dynamicPorts*3/4 {
+		t.Fatal("duplicate live port lost in TIME_WAIT")
+	}
+	now := time.Now()
+	var d pendingDials
+	d.ports.duringRead = 5
+	d.ports.observe(now, ports.used.count(), ports.live.count())
+	for range dynamicPorts/16 - 5 {
+		if !d.allowStart(now) {
+			t.Fatal("closed ports throttled a safe burst")
+		}
+	}
+	if !d.allowStart(now) || d.allowStart(now) {
+		t.Fatal("burst spent the reserve")
+	}
+	d.ports.observe(now, dynamicPorts*7/8, 0)
+	if d.allowStart(now) {
+		t.Fatal("TIME_WAIT counted as free at the reserve")
 	}
 }
 
@@ -378,11 +422,14 @@ func TestWayrillMixedAliasQueuesKeepOrderAndBudget(t *testing.T) {
 			t.Fatal("unexpected order", b.UDP.Port, b.Bytes())
 		}
 	}
-	for i := range 5 {
+	// Split a one-packet FIFO, then grow both lanes independently.
+	push(5000, 0)
+	q.isolateAlias(f, 53)
+	push(53, 0)
+	for i := 1; i < 5; i++ {
 		push(5000, byte(i))
 	}
-	q.isolateAlias(f, 53)
-	for i := range 7 {
+	for i := 1; i < 7; i++ {
 		push(53, byte(i))
 	}
 	push(443, 0)
@@ -423,5 +470,69 @@ func TestWayrillMixedAliasQueuesKeepOrderAndBudget(t *testing.T) {
 	q.moveWayrillPackets(nil)
 	if flows.queuedBytes.Load() != 0 {
 		t.Fatal("leaked credit on teardown")
+	}
+}
+
+func TestWayrillQueuedDialRechecksWindowsPressure(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		p := new(trafficPriority)
+		p.streams.capacity[background] = 1
+		p.Rules.Background.Ports = [][2]uint16{{443, 443}}
+		m := wayrillAttribution{priority: p}
+		slot, err := p.streams.enter(t.Context(), background, &admissionStats{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		result := make(chan error, 1)
+		go func() {
+			in := &session.Inbound{User: &protocol.MemoryUser{}}
+			_, err := m.admit(t.Context(), in, net.TCPDestination(net.LocalHostIP, 443))
+			result <- err
+		}()
+		synctest.Wait()
+		now := time.Now()
+		p.dials.ports = portPressure{used: dynamicPorts, sampled: now, next: now.Add(time.Second)}
+		p.streams.leave(slot)
+		if err := <-result; err == nil || p.streams.used[slot] != 0 {
+			t.Fatal("stale port decision or leaked admission slot")
+		}
+	})
+}
+
+func TestWayrillDNSHeadroomAcrossSockets(t *testing.T) {
+	m := &wayrillAttribution{priority: new(trafficPriority)}
+	u := &wayrillUDPFlows{metadata: m, pending: wayrillUDPPendingLimit - 1}
+	key := func(port net.Port) udpFlowKey { return udpFlowKey{dst: net.UDPDestination(net.LocalHostIP, port)} }
+	for _, refresh := range []bool{false, true} {
+		if u.hasCapacity(key(443), refresh) || !u.hasCapacity(key(53), refresh) || !u.hasCapacity(key(853), refresh) {
+			t.Fatal("regular flow consumed DNS headroom")
+		}
+	}
+	u.pending++
+	if u.hasCapacity(key(53), false) {
+		t.Fatal("exceeded pending limit")
+	}
+	bulk, dns := u.newPendingQueue(), u.newPendingQueue()
+	payload := buf.New()
+	credit := int64(wayrillUDPQueuedByteLimit) - queuedUDPBytes(payload)
+	payload.Release()
+	u.queuedBytes.Store(credit)
+	push := func(q *packetQueue, port net.Port) bool {
+		b := buf.New()
+		target := key(port).dst
+		b.UDP = &target
+		return pushWayrillPacket(q, b)
+	}
+	if push(bulk, 443) || !push(dns, 53) || push(dns, 853) {
+		t.Fatal("incorrect shared byte budget")
+	}
+	dns.moveWayrillPackets(nil)
+	m.priority = nil
+	if !push(bulk, 443) {
+		t.Fatal("reserved space with priority disabled")
+	}
+	bulk.moveWayrillPackets(nil)
+	if u.queuedBytes.Load() != credit {
+		t.Fatal("queue credit leaked")
 	}
 }

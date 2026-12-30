@@ -180,13 +180,13 @@ func TestWayrillUDPDirectKeepsSocketWhenAliasesAreEvicted(t *testing.T) {
 
 			// Saturate the alias cache without opening thousands of real sockets.
 			flows.mu.Lock()
-			active := flows.flows[udpFlowKey{src: src, dst: primary}]
+			active := flows.routes[udpFlowKey{src: src, dst: primary}].primary
 			key := udpFlowKey{src: src, dst: alias}
 			otherAddr := net.ParseAddress("192.0.2.1")
 			for i := range wayrillUDPAliasLimit {
 				flows.addAliasLocked(udpFlowKey{src: src, dst: net.UDPDestination(otherAddr, net.Port(i+1))}, active, wayrillUDPBinding{})
 			}
-			evicted := flows.aliases[key] == nil
+			evicted := flows.routes[key].alias == nil
 			flows.mu.Unlock()
 			if !evicted {
 				t.Fatal("alias cache exceeded its capacity")
@@ -203,14 +203,14 @@ func TestWayrillUDPDirectKeepsSocketWhenAliasesAreEvicted(t *testing.T) {
 
 			// Simulate the deadline passing for the revalidated alias.
 			flows.mu.Lock()
-			oldEntry := flows.aliases[key]
+			oldEntry := flows.routes[key].alias
 			oldEntry.Value.(*wayrillUDPAlias).expires = time.Now()
 			flows.mu.Unlock()
 			if remote := exchange(src, alias, second); remote.Port != initial.Port {
 				t.Fatal("expiration replaced the shared socket")
 			}
 			flows.mu.RLock()
-			revalidated := flows.aliases[key] != oldEntry
+			revalidated := flows.routes[key].alias != oldEntry
 			flows.mu.RUnlock()
 			if !revalidated {
 				t.Fatal("expired alias skipped dispatch")
@@ -235,7 +235,7 @@ func TestWayrillUDPDequeueRequiresCurrentDestinationOwnership(t *testing.T) {
 				src:     src, dst: primary, queue: newPacketQueue(4),
 				wayrill: &wayrillUDPFlow{key: udpFlowKey{src: src, dst: primary}},
 			}
-			flows.flows[conn.wayrill.key] = conn
+			flows.attachLocked(conn)
 			until := time.Now().Add(-time.Second)
 			if paced {
 				// The first alias is valid on dequeue but expires during its
@@ -288,15 +288,23 @@ func TestWayrillUDPForwardedReplyExpiryAndAccounting(t *testing.T) {
 	flow := &wayrillUDPFlow{key: udpFlowKey{src: src, dst: primary}, binding: wayrillUDPBinding{user: "wr-nat", until: time.Now().Add(time.Minute)},
 		replies: &wayrillUDPReplyStats{downlink, unverified, full}}
 	conn := &udpConn{handler: h, src: src, dst: primary, queue: newPacketQueue(10), wayrill: flow}
-	flows.flows[flow.key] = conn
+	flows.attachLocked(conn)
 	key := udpFlowKey{src: src, dst: peer}
 	flows.addAliasLocked(key, conn, flow.binding)
-	entry := flows.aliases[key]
+	entry := flows.routes[key].alias
+	var route, inner atomic.Uint64
+	if !conn.SetWayrillDownload(&route) || !conn.SetWayrillDownload(&inner) {
+		t.Fatal("lost outer route")
+	}
 	reply := func() error {
 		p := buf.FromBytes([]byte("reply"))
 		p.UDP = &peer
 		return conn.WriteMultiBuffer(buf.MultiBuffer{p})
 	}
+	if err := reply(); err != nil {
+		t.Fatal(err)
+	}
+	sinkErr = windows.ERROR_BUFFER_OVERFLOW
 	if err := reply(); err != nil {
 		t.Fatal(err)
 	}
@@ -313,7 +321,10 @@ func TestWayrillUDPForwardedReplyExpiryAndAccounting(t *testing.T) {
 	if err := reply(); err != nil {
 		t.Fatal(err)
 	}
-	if writes != 1 || downlink.Value() != 5 || unverified.Value() != 2 || full.Value() != 0 {
+	if route.Load() != 5 || inner.Load() != 5 {
+		t.Fatalf("routes counted %d and %d bytes, expected one delivered reply", route.Load(), inner.Load())
+	}
+	if writes != 1 || downlink.Value() != 5 || unverified.Value() != 2 || full.Value() != 1 {
 		t.Fatalf("writes=%d bytes=%d ownership drops=%d ring drops=%d", writes, downlink.Value(), unverified.Value(), full.Value())
 	}
 }
@@ -344,6 +355,7 @@ func TestWayrillUDPFirstObservationWhileRetriesWait(t *testing.T) {
 				defer conn.Close()
 				var req struct {
 					FirstPass bool
+					Reuse     bool
 					UDP       [][4]json.RawMessage
 				}
 				_, responseAuth, err := readWayrillTestRequest(conn, secretText, &req)
@@ -530,12 +542,17 @@ func TestWayrillUDPRejectsRepliesFromRetiredFlow(t *testing.T) {
 	})
 	h.wayrill = flows
 	h.HandlePacket(src, dst, buf.FromBytes([]byte{1}))
-	var conn *udpConn
-	select {
-	case conn = <-connections:
-	case <-time.After(time.Second):
-		t.Fatal("no UDP flow")
+	receive := func() *udpConn {
+		t.Helper()
+		select {
+		case c := <-connections:
+			return c
+		case <-time.After(time.Second):
+			t.Fatal("no UDP flow")
+			return nil
+		}
 	}
+	conn := receive()
 	if _, err := conn.Write([]byte{1}); err != nil {
 		t.Fatal(err)
 	}
@@ -543,9 +560,15 @@ func TestWayrillUDPRejectsRepliesFromRetiredFlow(t *testing.T) {
 	if err := conn.WriteMultiBuffer(buf.MultiBuffer{buf.FromBytes([]byte{2})}); err == nil {
 		t.Fatal("reply survived a rule change")
 	}
+	// The old reader finishes after its exact endpoints have been reused.
+	h.HandlePacket(src, dst, buf.FromBytes([]byte{3}))
+	replacement := receive()
 	conn.Close()
 	if _, err := conn.Write([]byte{3}); err == nil || writes != 1 {
 		t.Fatalf("retired flow reached the packet sink: writes=%d err=%v", writes, err)
+	}
+	if _, err := replacement.Write([]byte{4}); err != nil || writes != 2 {
+		t.Fatalf("late close retired the replacement: writes=%d err=%v", writes, err)
 	}
 }
 
@@ -572,6 +595,7 @@ func TestWayrillUDPDispatchUsesAttributedRoute(t *testing.T) {
 				UDP         [][4]json.RawMessage `json:"udp"`
 				FirstPass   bool                 `json:"firstPass,omitempty"`
 				CheckClosed bool                 `json:"checkClosed,omitempty"`
+				Reuse       bool                 `json:"reuse,omitempty"`
 			}
 			_, responseAuth, err := readWayrillTestRequest(conn, secret, &batch)
 			if err != nil {
@@ -736,9 +760,9 @@ func TestWayrillUDPDispatchUsesAttributedRoute(t *testing.T) {
 	// Exercise a late cleanup response. The second route has since
 	// acquired an alias, and the third has renewed its binding.
 	flows.mu.Lock()
-	idle := flows.flows[udpFlowKey{src: src, dst: a.destination}]
-	cone := flows.flows[udpFlowKey{src: src, dst: direct.destination}]
-	renewed := flows.flows[udpFlowKey{src: src, dst: child.destination}]
+	idle := flows.routes[udpFlowKey{src: src, dst: a.destination}].primary
+	cone := flows.routes[udpFlowKey{src: src, dst: direct.destination}].primary
+	renewed := flows.routes[udpFlowKey{src: src, dst: child.destination}].primary
 	idle.wayrill.binding.until = time.Now().Add(-time.Second)
 	cone.wayrill.binding.until = idle.wayrill.binding.until
 	renewed.wayrill.binding.until = time.Now().Add(time.Second)
@@ -754,7 +778,7 @@ func TestWayrillUDPDispatchUsesAttributedRoute(t *testing.T) {
 	}
 	replaceNATAlias.Store(true)
 	flows.mu.Lock()
-	alias := flows.aliases[udpFlowKey{src: src, dst: natAlias.destination}].Value.(*wayrillUDPAlias)
+	alias := flows.routes[udpFlowKey{src: src, dst: natAlias.destination}].alias.Value.(*wayrillUDPAlias)
 	alias.binding.until = time.Now().Add(-time.Second)
 	flows.mu.Unlock()
 	late := buf.FromBytes([]byte("reply to previous NAT origin"))
@@ -772,7 +796,7 @@ func TestWayrillUDPDispatchUsesAttributedRoute(t *testing.T) {
 	expireDNSOwner := func() *udpConn {
 		flows.mu.Lock()
 		defer flows.mu.Unlock()
-		conn := flows.flows[key]
+		conn := flows.routes[key].primary
 		conn.wayrill.binding.until = time.Now().Add(-time.Second)
 		return conn
 	}
@@ -847,4 +871,49 @@ func TestWayrillUDPDispatchUsesAttributedRoute(t *testing.T) {
 			t.Fatal("completed UDP teardown retained a cleanup slot")
 		}
 	}
+}
+
+func TestWayrillUDPQueueWakeup(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		q := newPacketQueue(4)
+		peeked := make(chan string, 1)
+		go func() {
+			var data [2]byte
+			n, _ := q.peekWayrillPackets(data[:], 2, time.Second)
+			peeked <- string(data[:n])
+		}()
+		synctest.Wait()
+		for _, value := range []string{"a", "b"} {
+			q.push(buf.FromBytes([]byte(value)))
+			synctest.Wait()
+		}
+		select {
+		case s := <-peeked:
+			if s != "ab" {
+				t.Fatalf("peek returned %q", s)
+			}
+		default:
+			t.Fatal("peek did not wake on arrival")
+		}
+		to := newPacketQueue(4)
+		var got string
+		go func() {
+			for {
+				b, ok := to.pop()
+				if !ok {
+					return
+				}
+				got += string(b.Bytes())
+				b.Release()
+			}
+		}()
+		synctest.Wait()
+		q.moveWayrillPackets(to)
+		synctest.Wait()
+		to.close()
+		synctest.Wait()
+		if got != "ab" {
+			t.Fatalf("queue handoff delivered %q", got)
+		}
+	})
 }

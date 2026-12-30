@@ -36,8 +36,8 @@ func (u *wayrillUDPFlows) checkClosedSockets() {
 		u.mu.RLock()
 		now := time.Now()
 		var candidates []*udpConn
-		if len(u.flows) >= udpCleanupThreshold {
-			for _, c := range u.flows {
+		if len(u.active) >= udpCleanupThreshold {
+			for c := range u.active {
 				if c.wayrill.idleLocal(now) {
 					candidates = append(candidates, c)
 					if len(candidates) == wayrillBatchLimit {

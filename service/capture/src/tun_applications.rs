@@ -31,7 +31,7 @@ use std::{
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     net::{TcpListener, TcpStream},
-    sync::{oneshot, watch, Notify},
+    sync::{oneshot, watch, Notify, Semaphore},
     task::{JoinHandle, JoinSet},
     time::{timeout_at, Instant},
 };
@@ -230,10 +230,16 @@ enum LocalOwnership {
 }
 
 #[derive(Serialize)]
-struct BatchReply<'a> {
+struct BatchReply {
     index: usize,
-    identity: &'a Identity,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    identity: Option<Identity>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pending: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    reuse: bool,
 }
+
 // Verify every ordinary process generation, including unmatched ones: a PID
 // reused after the ownership sample must not inherit an old default identity.
 fn identity_for(
@@ -448,10 +454,13 @@ impl State {
         stream: &mut TcpStream,
         mode: BatchMode,
         proof: &RequestProof,
-    ) -> Result<()> {
+        reuse: bool,
+    ) -> Result<bool> {
+        let mut remaining = flows.len();
         let arrived = ObservationTime::now();
         let deadline = Instant::now() + OWNERSHIP_TIMEOUT;
         let mut encoded = Vec::new();
+        let mut payload = Vec::new();
         let mut pending = Vec::with_capacity(flows.len());
         while !flows.is_empty() {
             let ready = self.snapshot_ready.notified();
@@ -465,7 +474,7 @@ impl State {
                 self.log_rejection(
                     "Socket ownership could not be established for the remaining destinations.",
                 );
-                break;
+                return Ok(false);
             }
             if let Some(snapshot) = self.observation(tables, arrived, now)? {
                 if mode == BatchMode::CheckClosed {
@@ -478,7 +487,7 @@ impl State {
                         .collect();
                     proof.append_response(&mut encoded, &serde_json::to_vec(&closed)?);
                     stream.write_all(&encoded).await?;
-                    return Ok(());
+                    return Ok(false);
                 }
                 // All rows in this observation predate the generation check.
                 // Reuse that check, never a routing decision, across sockets.
@@ -512,35 +521,29 @@ impl State {
                             continue;
                         }
                     };
-                    if let Some(mut identity) = identity {
-                        let mut payload = Vec::new();
-                        serde_json::to_writer(
-                            &mut payload,
-                            &BatchReply {
-                                index,
-                                identity: &identity,
-                            },
-                        )?;
-                        if payload.len() >= 4096 {
-                            payload.clear();
-                            identity.application_proof = None;
-                            serde_json::to_writer(
-                                &mut payload,
-                                &BatchReply {
-                                    index,
-                                    identity: &identity,
-                                },
-                            )?;
-                        }
-                        proof.append_response(&mut encoded, &payload);
-                    } else if mode == BatchMode::FirstPass {
-                        let payload = serde_json::to_vec(
-                            &serde_json::json!({ "index": index, "pending": true }),
-                        )?;
-                        proof.append_response(&mut encoded, &payload);
-                    } else {
+                    if identity.is_none() && mode != BatchMode::FirstPass {
                         pending.push((index, flow));
+                        continue;
                     }
+                    // Only the last reply of a complete batch can grant another
+                    // request. This permission is covered by the response MAC.
+                    remaining -= 1;
+                    let mut reply = BatchReply {
+                        index,
+                        pending: identity.is_none(),
+                        identity,
+                        reuse: reuse && remaining == 0,
+                    };
+                    payload.clear();
+                    serde_json::to_writer(&mut payload, &reply)?;
+                    if payload.len() >= 4096 {
+                        if let Some(identity) = &mut reply.identity {
+                            identity.application_proof = None;
+                            payload.clear();
+                            serde_json::to_writer(&mut payload, &reply)?;
+                        }
+                    }
+                    proof.append_response(&mut encoded, &payload);
                 }
                 if !encoded.is_empty() {
                     stream.write_all(&encoded).await?;
@@ -553,7 +556,7 @@ impl State {
                 let _ = timeout_at(deadline, ready).await;
             }
         }
-        Ok(())
+        Ok(reuse && remaining == 0)
     }
 
     fn log_rejection(&self, error: impl std::fmt::Display) {
@@ -942,6 +945,8 @@ enum BatchMode {
 #[serde(deny_unknown_fields)]
 struct Batch {
     #[serde(default)]
+    reuse: bool,
+    #[serde(default)]
     udp: Vec<(String, u16, String, u16)>,
     #[serde(default)]
     tcp: Vec<(String, u16, String, u16)>,
@@ -1026,10 +1031,6 @@ fn constant_time_eq(left: &[u8; 32], right: &[u8; 32]) -> bool {
         == 0
 }
 
-fn hex(value: &[u8]) -> String {
-    value.iter().map(|byte| format!("{byte:02x}")).collect()
-}
-
 struct RequestProof {
     key: [u8; 32],
     nonce: [u8; 32],
@@ -1053,7 +1054,12 @@ impl RequestProof {
         output.extend_from_slice(b"{\"payload\":");
         output.extend_from_slice(payload);
         output.extend_from_slice(b",\"auth\":\"");
-        output.extend_from_slice(hex(&auth).as_bytes());
+        const HEX: &[u8; 16] = b"0123456789abcdef";
+        output.reserve(auth.len() * 2 + 3);
+        for byte in auth {
+            output.push(HEX[usize::from(byte >> 4)]);
+            output.push(HEX[usize::from(byte & 15)]);
+        }
         output.extend_from_slice(b"\"}\n");
     }
 }
@@ -1105,21 +1111,23 @@ const AUTHENTICATION_SLOTS: usize = REQUEST_SLOTS * 2;
 const AUTHENTICATION_TIMEOUT: Duration = Duration::from_millis(250);
 const REQUEST_TIMEOUT: Duration = Duration::from_millis(1800);
 
-struct AuthenticatedClient {
-    stream: TcpStream,
-    request: Request,
-    proof: RequestProof,
-    deadline: Instant,
+const IDLE_TIMEOUT: Duration = Duration::from_secs(10);
+
+// Idle workers must never hold an authentication or a lookup permit.
+struct BridgeLimits {
+    authenticating: Semaphore,
+    requests: Semaphore,
+    idle: Semaphore,
 }
 
 async fn authenticate(
-    mut stream: TcpStream,
+    stream: &mut BufReader<TcpStream>,
     key: [u8; 32],
-    accepted: Instant,
-) -> Result<AuthenticatedClient> {
+) -> Result<(Request, RequestProof)> {
     let mut bytes = Vec::with_capacity(1024);
-    // JSON escaping can expand an envelope around a full UDP batch.
-    BufReader::new((&mut stream).take(128 * 1024))
+    // Limit one frame, not the lifetime of the connection.
+    stream
+        .take(128 * 1024)
         .read_until(b'\n', &mut bytes)
         .await?;
     if bytes.last() != Some(&b'\n') {
@@ -1162,110 +1170,144 @@ async fn authenticate(
         }
         _ => {}
     }
-    Ok(AuthenticatedClient {
-        stream,
+    Ok((
         request,
-        proof: RequestProof {
+        RequestProof {
             key,
             nonce,
             request_auth,
         },
-        deadline: accepted + REQUEST_TIMEOUT,
-    })
+    ))
+}
+
+async fn serve_request(
+    stream: &mut TcpStream,
+    state: &State,
+    request: Request,
+    proof: RequestProof,
+    allow_reuse: bool,
+) -> Result<bool> {
+    let query = match request {
+        Request::Single(query) => query,
+        Request::Resolver(query) => {
+            let key = tokio::task::spawn_blocking(move || {
+                native::owners::resolver_owner(query.listener, query.tcp)
+            })
+            .await
+            .map_err(|_| Error::invalid("Resolver ownership lookup failed."))??;
+            let response = serde_json::to_vec(&key.map(|key| SocketOwner {
+                pid: key.pid,
+                started: key.started,
+                endpoint: 0,
+            }))?;
+            proof.reply(stream, &response).await?;
+            return Ok(false);
+        }
+        Request::Batch(batch) => {
+            let (protocol, entries) = if batch.tcp.is_empty() {
+                (17, batch.udp)
+            } else {
+                (6, batch.tcp)
+            };
+            let count = entries.len();
+            let flows: Vec<_> = entries
+                .into_iter()
+                .enumerate()
+                .filter_map(|(index, (source, port, target, target_port))| {
+                    query_flow(protocol, &source, port, &target, target_port)
+                        .ok()
+                        .map(|flow| (index, flow))
+                })
+                .collect();
+            let mode = if batch.check_closed {
+                BatchMode::CheckClosed
+            } else if batch.first_pass {
+                BatchMode::FirstPass
+            } else {
+                BatchMode::Retry
+            };
+            let reuse = allow_reuse && batch.reuse && flows.len() == count;
+            return state.serve_batch(flows, stream, mode, &proof, reuse).await;
+        }
+    };
+    let protocol = match query.network.as_str() {
+        "tcp" => 6,
+        "udp" => 17,
+        _ => return Err(Error::invalid("Invalid TUN query protocol.")),
+    };
+    let flow = query_flow(
+        protocol,
+        &query.source,
+        query.source_port,
+        &query.destination,
+        query.destination_port,
+    )?;
+    let mut result = state.find(flow).await.inspect_err(|error| {
+        // Only authenticated, valid ownership requests reach this point.
+        // Bound repeated reports; never log the secret or destinations.
+        state.log_rejection(error);
+    })?;
+    if !query.include_application_proof {
+        result.application_proof = None;
+        result.socket_owner = None;
+    }
+    let mut response = serde_json::to_vec(&result)?;
+    // Keep diagnostics within both the private reply and Xray log readers.
+    // Oversized evidence must never prevent dispatch.
+    if response.len() >= 4096 {
+        result.application_proof = None;
+        response = serde_json::to_vec(&result)?;
+    }
+    proof.reply(stream, &response).await?;
+    Ok(false)
 }
 
 async fn serve(
-    client: AuthenticatedClient,
+    stream: TcpStream,
     state: Arc<State>,
-    mut stopping: watch::Receiver<bool>,
+    key: [u8; 32],
+    limits: Arc<BridgeLimits>,
+    mut arrived: Instant,
 ) {
-    if *stopping.borrow() {
-        return;
-    }
-    let AuthenticatedClient {
-        mut stream,
-        request,
-        proof,
-        deadline,
-    } = client;
-    let request = async {
-        let query = match request {
-            Request::Single(query) => query,
-            Request::Resolver(query) => {
-                let key = tokio::task::spawn_blocking(move || {
-                    native::owners::resolver_owner(query.listener, query.tcp)
-                })
+    let mut reader = BufReader::new(stream);
+    loop {
+        // A connection authenticates no future requests. Each batch starts
+        // its own deadline and obtains a fresh observation in serve_batch.
+        let authenticate_frame = async {
+            let admission = limits.authenticating.acquire().await.ok()?;
+            let (query, proof) = authenticate(&mut reader, key).await.ok()?;
+            Some((admission, query, proof))
+        };
+        let Ok(Some((admission, request, proof))) =
+            timeout_at(arrived + AUTHENTICATION_TIMEOUT, authenticate_frame).await
+        else {
+            return;
+        };
+        // Reserve space before promising reuse. A busy bridge can still
+        // serve a one-shot batch without retaining another idle socket.
+        let idle = limits.idle.try_acquire().ok();
+        let process = async {
+            let Ok(_slot) = limits.requests.acquire().await else {
+                return false;
+            };
+            drop(admission);
+            serve_request(reader.get_mut(), &state, request, proof, idle.is_some())
                 .await
-                .map_err(|_| Error::invalid("Resolver ownership lookup failed."))??;
-                let response = serde_json::to_vec(&key.map(|key| SocketOwner {
-                    pid: key.pid,
-                    started: key.started,
-                    endpoint: 0,
-                }))?;
-                return proof.reply(&mut stream, &response).await;
-            }
-            Request::Batch(batch) => {
-                let (protocol, entries) = if batch.tcp.is_empty() {
-                    (17, batch.udp)
-                } else {
-                    (6, batch.tcp)
-                };
-                let flows = entries
-                    .into_iter()
-                    .enumerate()
-                    .filter_map(|(index, (source, port, target, target_port))| {
-                        query_flow(protocol, &source, port, &target, target_port)
-                            .ok()
-                            .map(|flow| (index, flow))
-                    })
-                    .collect();
-                let mode = if batch.check_closed {
-                    BatchMode::CheckClosed
-                } else if batch.first_pass {
-                    BatchMode::FirstPass
-                } else {
-                    BatchMode::Retry
-                };
-                return state.serve_batch(flows, &mut stream, mode, &proof).await;
-            }
+                .unwrap_or(false)
         };
-        let protocol = match query.network.as_str() {
-            "tcp" => 6,
-            "udp" => 17,
-            _ => return Err(Error::invalid("Invalid TUN query protocol.")),
-        };
-        let flow = query_flow(
-            protocol,
-            &query.source,
-            query.source_port,
-            &query.destination,
-            query.destination_port,
-        )?;
-        let mut result = state.find(flow).await.inspect_err(|error| {
-            // Only authenticated, valid ownership requests reach this point.
-            // Bound repeated reports; never log the secret or destinations.
-            state.log_rejection(error);
-        })?;
-        if !query.include_application_proof {
-            result.application_proof = None;
-            result.socket_owner = None;
+        if !matches!(
+            timeout_at(arrived + REQUEST_TIMEOUT, process).await,
+            Ok(true)
+        ) {
+            return;
         }
-        let mut response = serde_json::to_vec(&result)?;
-        // Keep diagnostics within both the private reply and Xray log readers.
-        // Oversized evidence must never prevent dispatch.
-        if response.len() >= 4096 {
-            result.application_proof = None;
-            response = serde_json::to_vec(&result)?;
+        match tokio::time::timeout(IDLE_TIMEOUT, reader.fill_buf()).await {
+            Ok(Ok(bytes)) if !bytes.is_empty() => arrived = Instant::now(),
+            _ => return,
         }
-        proof.reply(&mut stream, &response).await
-    };
-    tokio::select! {
-        biased;
-        _ = stopping.changed() => {},
-        _ = timeout_at(deadline, request) => {},
     }
-    // Invalid/expired/unresolved queries are closed without a fallback identity.
 }
+
 async fn accept_loop(
     listener: TcpListener,
     state: Arc<State>,
@@ -1275,9 +1317,11 @@ async fn accept_loop(
         return Ok(());
     }
     let key = hmac_sha256(&state.secret, AUTHENTICATION_KEY_DOMAIN, &[]);
-    // Completed authentication tasks waiting for a request slot also count
-    // against the admission limit.
-    let mut authentications: JoinSet<Option<AuthenticatedClient>> = JoinSet::new();
+    let limits = Arc::new(BridgeLimits {
+        authenticating: Semaphore::new(AUTHENTICATION_SLOTS),
+        requests: Semaphore::new(REQUEST_SLOTS),
+        idle: Semaphore::new(REQUEST_SLOTS),
+    });
     let mut clients = JoinSet::new();
     let result = async {
         loop {
@@ -1288,22 +1332,9 @@ async fn accept_loop(
                     result.map_err(|_| Error::invalid("TUN bridge client panicked."))?;
                     continue;
                 },
-                Some(result) = authentications.join_next(), if clients.len() < REQUEST_SLOTS => {
-                    let authenticated = result.map_err(|_| Error::invalid("TUN bridge authentication panicked."))?;
-                    if let Some(client) = authenticated.filter(|client| Instant::now() < client.deadline) {
-                        clients.spawn(serve(client, state.clone(), stopping.clone()));
-                    }
-                    continue;
-                },
-                result = listener.accept(), if authentications.len() < AUTHENTICATION_SLOTS => result?,
+                result = listener.accept(), if clients.len() < AUTHENTICATION_SLOTS + 2 * REQUEST_SLOTS => result?,
             };
-            let accepted = Instant::now();
-            authentications.spawn(async move {
-                timeout_at(accepted + AUTHENTICATION_TIMEOUT, authenticate(stream, key, accepted))
-                    .await
-                    .ok()?
-                    .ok()
-            });
+            clients.spawn(serve(stream, state.clone(), key, limits.clone(), Instant::now()));
         }
         Ok::<_, Error>(())
     }
@@ -1311,7 +1342,6 @@ async fn accept_loop(
     if let Err(error) = &result {
         state.fail(error.clone());
     }
-    authentications.shutdown().await;
     clients.shutdown().await;
     result
 }
@@ -1319,6 +1349,10 @@ async fn accept_loop(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn hex(value: &[u8]) -> String {
+        value.iter().map(|byte| format!("{byte:02x}")).collect()
+    }
 
     #[test]
     fn watchdog_distinguishes_idle_inventory_from_failure_under_demand() {
@@ -1783,40 +1817,121 @@ mod tests {
         check_mixed_batch(6, BatchMode::FirstPass).await;
     }
 
-    async fn check_mixed_batch(protocol: u8, mode: BatchMode) {
-        let first_pass = mode == BatchMode::FirstPass;
+    fn owner_snapshot(protocol: u8, bind_port: u16, read_at: u64) -> Arc<AttributionSnapshot> {
         use crate::attribution::OwnerRow;
-        let state = lifecycle_state();
         let local = address("127.0.0.1").unwrap();
         let key = native::processes::read_key(std::process::id()).unwrap();
         let tcp = protocol == 6;
-        let snapshot = |bind_port, read_at| {
-            let rows = [OwnerRow {
-                local,
-                port: bind_port,
-                remote: address("192.0.2.1"),
-                remote_port: 53,
-                pid: key.pid,
-                module: None,
-                udp_bound: 1234567,
-                state: 5,
-            }];
-            Arc::new(
-                AttributionSnapshot::new(
-                    if tcp { &rows } else { &[] },
-                    if tcp { &[] } else { &rows },
-                    |_, _| {
-                        let mut decision = Decision::new(Kind::Unselected);
-                        decision.process = Some(key);
-                        Ok(decision)
-                    },
-                    read_at,
-                )
-                .unwrap(),
+        let rows = [OwnerRow {
+            local,
+            port: bind_port,
+            remote: address("192.0.2.1"),
+            remote_port: 53,
+            pid: key.pid,
+            module: None,
+            udp_bound: 1234567,
+            state: 5,
+        }];
+        Arc::new(
+            AttributionSnapshot::new(
+                if tcp { &rows } else { &[] },
+                if tcp { &[] } else { &rows },
+                |_, _| {
+                    let mut decision = Decision::new(Kind::Unselected);
+                    decision.process = Some(key);
+                    Ok(decision)
+                },
+                read_at,
             )
+            .unwrap(),
+        )
+    }
+
+    #[tokio::test]
+    async fn reused_connection_rechecks_authentication_and_socket_ownership() {
+        let state = lifecycle_state();
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let mut client = BufReader::new(
+            TcpStream::connect(listener.local_addr().unwrap())
+                .await
+                .unwrap(),
+        );
+        let (stop, stopping) = watch::channel(false);
+        let server = tokio::spawn(accept_loop(listener, state.clone(), stopping));
+        let key = hmac_sha256(&state.secret, AUTHENTICATION_KEY_DOMAIN, &[]);
+        let payload =
+            r#"{"firstPass":true,"reuse":true,"udp":[["127.0.0.1",12002,"192.0.2.1",53]]}"#;
+        let frame = |nonce: u8, sign_with: &[u8; 32]| {
+            let auth = hmac_sha256(
+                sign_with,
+                REQUEST_AUTH_DOMAIN,
+                &[&[nonce; 32], payload.as_bytes()],
+            );
+            let signed =
+                serde_json::json!({"nonce":hex(&[nonce;32]),"payload":payload,"auth":hex(&auth)});
+            format!("{signed}\n")
         };
+
+        for (nonce, port) in [(1, 12002), (2, 12003)] {
+            client
+                .get_mut()
+                .write_all(frame(nonce, &key).as_bytes())
+                .await
+                .unwrap();
+            tokio::time::timeout(Duration::from_secs(1), state.ownership_changed.notified())
+                .await
+                .unwrap();
+            let request = state.take_requests().unwrap();
+            state
+                .publish(Published::Observing(
+                    request.tables,
+                    owner_snapshot(17, port, clock::milliseconds() + 1),
+                ))
+                .unwrap();
+            let mut line = String::new();
+            tokio::time::timeout(Duration::from_secs(1), client.read_line(&mut line))
+                .await
+                .unwrap()
+                .unwrap();
+            let response: serde_json::Value = serde_json::from_str(&line).unwrap();
+            let reply = &response["payload"];
+            assert_eq!(reply["reuse"], true);
+            if nonce == 1 {
+                assert_eq!(reply["identity"]["socketOwner"]["pid"], std::process::id());
+            } else {
+                assert_eq!(
+                    reply,
+                    &serde_json::json!({"index":0,"pending":true,"reuse":true})
+                );
+            }
+        }
+        client
+            .get_mut()
+            .write_all(frame(3, &[1; 32]).as_bytes())
+            .await
+            .unwrap();
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(1), client.read(&mut [0]))
+                .await
+                .unwrap()
+                .unwrap(),
+            0
+        );
+        assert!(state.take_requests().unwrap().tables == SocketTables::default());
+        stop.send(true).unwrap();
+        server.await.unwrap().unwrap();
+    }
+
+    async fn check_mixed_batch(protocol: u8, mode: BatchMode) {
+        let first_pass = mode == BatchMode::FirstPass;
+        let state = lifecycle_state();
+        let tcp = protocol == 6;
+        let key = native::processes::read_key(std::process::id()).unwrap();
         state
-            .publish(Published::Observing(SocketTables::ALL, snapshot(12001, 0)))
+            .publish(Published::Observing(
+                SocketTables::ALL,
+                owner_snapshot(protocol, 12001, 0),
+            ))
             .unwrap();
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
         let mut client = TcpStream::connect(listener.local_addr().unwrap())
@@ -1866,7 +1981,7 @@ mod tests {
         state
             .publish(Published::Observing(
                 requested,
-                snapshot(12002, clock::milliseconds() + 1),
+                owner_snapshot(protocol, 12002, clock::milliseconds() + 1),
             ))
             .unwrap();
         // The fixture knows every valid reply. Check the authenticated wire
