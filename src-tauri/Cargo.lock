@@ -4013,7 +4013,7 @@ dependencies = [
 
 [[package]]
 name = "wayrill"
-version = "0.43.8"
+version = "0.43.9"
 dependencies = [
  "hex",
  "reqwest",
@@ -4039,7 +4039,7 @@ dependencies = [
 
 [[package]]
 name = "wayrill-diagnostics"
-version = "0.43.8"
+version = "0.43.9"
 dependencies = [
  "regex",
  "serde_json",
@@ -4047,7 +4047,7 @@ dependencies = [
 
 [[package]]
 name = "wayrill-ipc"
-version = "0.43.8"
+version = "0.43.9"
 dependencies = [
  "serde_json",
  "tokio",
@@ -4078,7 +4078,7 @@ dependencies = [
 
 [[package]]
 name = "wayrill-protocol"
-version = "0.43.8"
+version = "0.43.9"
 dependencies = [
  "serde",
  "serde_json",
