@@ -22,14 +22,20 @@ import (
 // One private pipe in each direction per adapter session. Handles come only
 // from the service's process creation allowlist, never from a graph.
 type packetDevice struct {
-	name     string
-	rx, tx   *os.File
-	reader   *bufio.Reader
-	borrowed int
-	config   *Config
-	stopDNS  func()
-	mu       sync.Mutex
-	frame    [2 + 65535]byte
+	name    string
+	rx, tx  *os.File
+	reader  *bufio.Reader
+	frames  []byte
+	config  *Config
+	stopDNS func()
+	mu      sync.Mutex
+	frame   [2 + 65535]byte
+
+	// Frame a burst independently so single packets can reach the pipe
+	// without waiting for every busy download. The Windows os.File write
+	// lock serializes each complete write, including partial write retries.
+	burstMu sync.Mutex
+	burst   []byte
 }
 
 func sharedInbound(tag string) bool {
@@ -163,38 +169,46 @@ func (d *packetDevice) Close() error {
 	return errors.Join(d.rx.Close(), d.tx.Close())
 }
 
-// ReadPacket lends one complete frame to the synchronous consumer. The next
-// read releases that view. Split frames use the caller's scratch space.
+// Discard only consumed bytes before the reader can refill its buffer.
+// The remainder may start with half a length prefix or a split payload.
+func (d *packetDevice) releaseFrames() {
+	if d.frames != nil {
+		d.reader.Discard(d.reader.Buffered() - len(d.frames))
+		d.frames = nil
+	}
+}
+
+// ReadPacket lends one frame until the next read. Walk complete frames in
+// place, returning to bufio only at a buffer boundary.
 func (d *packetDevice) ReadPacket(b []byte) ([]byte, error) {
-	// The service assigns fixed pipe names. Preserve the underlying error so
-	// the adapter can still distinguish a retiring router from device failure.
-	if d.borrowed != 0 {
-		// Discarding now keeps the previous Peek valid throughout delivery.
-		d.reader.Discard(d.borrowed)
-		d.borrowed = 0
-	}
-	prefix, err := d.reader.Peek(2)
-	if err != nil {
-		if len(prefix) > 0 && err == io.EOF {
-			err = io.ErrUnexpectedEOF
+	if len(d.frames) < 2 {
+		d.releaseFrames()
+		prefix, err := d.reader.Peek(2)
+		if err != nil {
+			if len(prefix) > 0 && err == io.EOF {
+				err = io.ErrUnexpectedEOF
+			}
+			return nil, fmt.Errorf("%s frame header: %w", d.rx.Name(), err)
 		}
-		return nil, fmt.Errorf("%s frame header: %w", d.rx.Name(), err)
+		d.frames, _ = d.reader.Peek(d.reader.Buffered())
 	}
-	n := int(binary.BigEndian.Uint16(prefix))
+	n := int(binary.BigEndian.Uint16(d.frames))
 	if n < ipv4HeaderSize || n > len(b) {
 		return nil, fmt.Errorf("%s invalid TUN frame length %d", d.rx.Name(), n)
 	}
-	if n+2 <= d.reader.Buffered() {
-		d.borrowed = n + 2
-		p, _ := d.reader.Peek(n + 2)
-		return p[2 : n+2 : n+2], nil
+	d.frames = d.frames[2:]
+	if n <= len(d.frames) {
+		p := d.frames[:n:n]
+		d.frames = d.frames[n:]
+		return p, nil
 	}
-	d.reader.Discard(2)
+	d.releaseFrames()
 	if _, err := io.ReadFull(d.reader, b[:n]); err != nil {
 		return nil, fmt.Errorf("%s frame payload: %w", d.rx.Name(), err)
 	}
 	return b[:n:n], nil
 }
+
 func (d *packetDevice) WritePacket(header, payload []byte) error {
 	n := len(header) + len(payload)
 	if n < ipv4HeaderSize || n > 65535 {
@@ -217,9 +231,9 @@ func tcpBurstLimit(mss int) int {
 // both the bytes and segment count per pipe write so another flow can
 // proceed between bursts. Each frame still goes through reply validation.
 func (d *packetDevice) writeTCPBurst(header, payload []byte, ipSize, mss int) error {
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	frames := d.frame[:0]
+	d.burstMu.Lock()
+	defer d.burstMu.Unlock()
+	frames := d.burst[:0]
 	seq := binary.BigEndian.Uint32(header[ipSize+4:])
 	for len(payload) > 0 {
 		n := min(len(payload), mss)
@@ -237,8 +251,21 @@ func (d *packetDevice) writeTCPBurst(header, payload []byte, ipSize, mss int) er
 		payload = payload[n:]
 		seq += uint32(n)
 	}
+	d.burst = frames[:0]
 	_, err := d.tx.Write(frames)
 	return err
+}
+
+// This pump owns the Wintun session until process exit. Submit the validated
+// frame directly, without taking a per-packet lock against concurrent close.
+func submitReply(session wintun.Session, packet []byte) error {
+	slot, err := session.AllocateSendPacket(len(packet))
+	if err != nil {
+		return err
+	}
+	copy(slot, packet)
+	session.SendPacket(slot)
+	return nil
 }
 
 // Open only the adapter already acquired by the service. In particular, a
@@ -283,7 +310,10 @@ func WayrillRunAdapter(config *Config, index int) error {
 			if !replies.accept(packet) {
 				continue
 			}
-			err = device.WritePacket(packet, nil)
+			err = submitReply(device.session, packet)
+			if err == nil {
+				continue
+			}
 			if errors.Is(err, windows.ERROR_BUFFER_OVERFLOW) {
 				// AllocateSendPacket failed before submission. Give Windows a
 				// chance to drain a burst, but never sleep for every packet
@@ -291,7 +321,7 @@ func WayrillRunAdapter(config *Config, index int) error {
 				if time.Since(lastRetry) >= 10*time.Millisecond {
 					lastRetry = time.Now()
 					time.Sleep(time.Millisecond)
-					err = device.WritePacket(packet, nil)
+					err = submitReply(device.session, packet)
 				}
 				if errors.Is(err, windows.ERROR_BUFFER_OVERFLOW) {
 					dropped++

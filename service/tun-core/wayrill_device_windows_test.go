@@ -10,6 +10,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -57,7 +58,8 @@ func TestPacketDeviceInheritedHandles(t *testing.T) {
 // A batched frame can be followed by a partial frame in the very same read.
 // Consumers may mutate their own bytes but must not overwrite the next frame.
 func TestPacketDeviceFrameBoundaries(t *testing.T) {
-	sizes := []int{20, 39, 1500, 65535, 23}
+	// The first three frames leave one byte of the next length prefix.
+	sizes := []int{20, 39, 62, 1500, 65535, 23}
 	var stream bytes.Buffer
 	for _, size := range sizes {
 		stream.Write(binary.BigEndian.AppendUint16(nil, uint16(size)))
@@ -203,6 +205,71 @@ func TestWayrillTCPBurstMatchesIndividualFrames(t *testing.T) {
 			if !bytes.Equal(write(true), write(false)) {
 				t.Fatalf("frame bytes changed for %s, MSS %d", pair[0], mss)
 			}
+		}
+	}
+}
+
+// A burst and a single frame can be prepared in parallel. Exercise the
+// Windows pipe under backpressure and verify each stream on the wire.
+func TestPacketDeviceConcurrentWriters(t *testing.T) {
+	rx, tx, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rx.Close()
+	d := &packetDevice{tx: tx, rx: rx, reader: bufio.NewReaderSize(rx, 65536)}
+	s := &stack{tun: d, mtu: 1500, window: tcpWindow}
+	const streams, rounds, size = 8, 8, 4096
+	var writers sync.WaitGroup
+	for id := range uint16(streams) {
+		writers.Go(func() {
+			c := newTCPConn(s, flow{
+				src: netip.AddrPortFrom(netip.MustParseAddr("192.0.2.10"), 50000+id),
+				dst: netip.MustParseAddrPort("198.51.100.7:443"),
+			})
+			c.armed = true // capture only, no ACKs or retransmission timers
+			c.sndUna, c.sndNxt, c.sndBase = 0, 0, 0
+			c.cwnd, c.sndWnd = tcpWindow, tcpWindow
+			data := bytes.Repeat([]byte{byte(id)}, size)
+			for range rounds {
+				for _, p := range [][]byte{data, data[:1]} {
+					if _, err := c.Write(p); err != nil {
+						t.Error(err)
+						return
+					}
+				}
+			}
+			c.sndUna = c.sndNxt
+			c.release()
+		})
+	}
+	go func() {
+		writers.Wait()
+		tx.Close()
+	}()
+	var next [streams]uint32
+	scratch := make([]byte, 65535)
+	for {
+		raw, err := d.ReadPacket(scratch)
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		p, ok := parsePacket(raw, 0)
+		if !ok || len(p.payload) <= tcpHeaderSize || !p.verified() {
+			t.Fatal("corrupt TCP frame")
+		}
+		id := binary.BigEndian.Uint16(p.payload[2:]) - 50000
+		if id >= streams || binary.BigEndian.Uint32(p.payload[4:]) != next[id] || p.payload[tcpHeaderSize] != byte(id) {
+			t.Fatal("interleaved or out-of-order payload")
+		}
+		next[id] += uint32(len(p.payload) - tcpHeaderSize)
+	}
+	for id, n := range next {
+		if n != rounds*(size+1) {
+			t.Fatalf("stream %d received %d bytes", id, n)
 		}
 	}
 }
